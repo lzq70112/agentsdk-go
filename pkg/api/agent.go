@@ -75,6 +75,9 @@ type Runtime struct {
 	crons     *cronEngine
 	questions *questionRegistry
 	memory    *memoryRuntime
+	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
+	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
+	fileStates *sessionFileStates
 	// commands 是插件贡献的斜杠命令（名称排序，跨插件先到先得），只读快照；
 	// 触发时机由宿主决定（SDK 不做 / 消息拦截）。
 	commands []plugin.Command
@@ -220,18 +223,22 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts.SystemPrompt = builder.Build()
 
 	histories := newHistoryStore(opts.MaxSessions, opts.HistoryLoader)
+	fileStates := newSessionFileStates()
+	// 会话被历史容量淘汰时同步释放其文件状态表，防泄漏。
+	histories.onEvict = fileStates.release
 
 	rt := &Runtime{
-		opts:      opts,
-		sbRoot:    sbRoot,
-		registry:  registry,
-		executor:  executor,
-		hooks:     hooks,
-		histories: histories,
-		compactor: compactor,
-		deferred:  newDeferredToolState(registry),
-		reminders: newReminderEngine(),
-		commands:  pluginCommands(plugins),
+		opts:       opts,
+		sbRoot:     sbRoot,
+		registry:   registry,
+		executor:   executor,
+		hooks:      hooks,
+		histories:  histories,
+		compactor:  compactor,
+		deferred:   newDeferredToolState(registry),
+		reminders:  newReminderEngine(),
+		commands:   pluginCommands(plugins),
+		fileStates: fileStates,
 	}
 	if subagent != nil {
 		subagent.bindRuntime(rt)
@@ -833,6 +840,8 @@ func (rt *Runtime) ClearSession(sessionID string) bool {
 	if rt == nil || rt.histories == nil {
 		return false
 	}
+	// 历史清空即会话终止：文件状态表一并释放，新会话从干净状态开始。
+	rt.fileStates.release(sessionID)
 	return rt.histories.Clear(sessionID)
 }
 

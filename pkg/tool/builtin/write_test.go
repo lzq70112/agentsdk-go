@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 func TestWriteToolCreatesFile(t *testing.T) {
@@ -105,5 +107,72 @@ func TestWriteToolHelperErrors(t *testing.T) {
 	}
 	if _, err := tool.parseContent(map[string]any{"content": 1}); err == nil {
 		t.Fatalf("expected error for non-string content")
+	}
+}
+
+func TestWriteToolOverwriteRequiresRead(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	w := NewWriteToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+
+	// 覆盖已存在文件必须先读过（zcode 语义），防止模型盲写覆盖未知内容。
+	_, err := w.Execute(ctx, map[string]any{"file_path": path, "content": "new"})
+	if err == nil || !strings.Contains(err.Error(), "has not been read yet") {
+		t.Fatalf("expected not-read error, got %v", err)
+	}
+
+	// 新建文件不受先读后写约束。
+	if _, err := w.Execute(ctx, map[string]any{"file_path": filepath.Join(dir, "new.txt"), "content": "x"}); err != nil {
+		t.Fatalf("creating new file should not require read: %v", err)
+	}
+
+	// 读过之后可以覆盖，且写完指纹已更新：连续写无需重读。
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+	if _, err := w.Execute(ctx, map[string]any{"file_path": path, "content": "new"}); err != nil {
+		t.Fatalf("overwrite after read failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("unexpected content: %q", string(data))
+	}
+	if _, err := w.Execute(ctx, map[string]any{"file_path": path, "content": "newer"}); err != nil {
+		t.Fatalf("second write without re-read failed: %v", err)
+	}
+}
+
+func TestWriteToolRejectsStaleOverwrite(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "stale.txt")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	w := NewWriteToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+
+	// 读之后文件被外部改动：拒绝覆盖，防止基于过期视图写丢他人修改。
+	if err := os.WriteFile(path, []byte("externally modified"), 0o600); err != nil {
+		t.Fatalf("external write: %v", err)
+	}
+	_, err = w.Execute(ctx, map[string]any{"file_path": path, "content": "mine"})
+	if err == nil || !strings.Contains(err.Error(), "modified since read") {
+		t.Fatalf("expected stale-file error, got %v", err)
 	}
 }

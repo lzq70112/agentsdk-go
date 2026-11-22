@@ -2,6 +2,7 @@ package toolbuiltin
 
 import (
 	"bytes"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -95,7 +96,10 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 	return string(data), nil
 }
 
-func (f *fileSandbox) writeFile(path string, content string) error {
+// writeFile 原子写入文件：先写同目录 temp 再 rename 到位，进程崩溃不会留下
+// 半截文件。mode 非 0 表示覆盖已存在文件并保留其权限（rename 后显式 chmod，
+// 不受 umask 影响）；mode 为 0 表示新建，权限取 0666 经 umask 修剪。
+func (f *fileSandbox) writeFile(path string, content string, mode os.FileMode) error {
 	if f == nil {
 		return errors.New("file sandbox is not initialised")
 	}
@@ -103,11 +107,63 @@ func (f *fileSandbox) writeFile(path string, content string) error {
 	if f.maxBytes > 0 && int64(len(data)) > f.maxBytes {
 		return fmt.Errorf("content exceeds %d bytes limit", f.maxBytes)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("ensure directory: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o666); err != nil { //nolint:gosec // respect umask for created files
+	if err := writeFileAtomicRaw(path, data, mode); err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomicRaw 执行 temp+rename 原子发布（os.Rename 在 Windows 走
+// MoveFileEx REPLACE_EXISTING，可覆盖已存在目标）。
+func writeFileAtomicRaw(path string, data []byte, mode os.FileMode) error {
+	tmpName, err := uniqueTempName(path)
+	if err != nil {
+		return err
+	}
+	perm := mode
+	if perm == 0 {
+		perm = 0o666 //nolint:gosec // respect umask for created files
+	}
+	fh, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = fh.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := fh.Write(data); err != nil {
+		return err
+	}
+	if err := fh.Sync(); err != nil {
+		return err
+	}
+	if err := fh.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if mode != 0 {
+		return os.Chmod(path, mode)
+	}
+	success = true
+	return nil
+}
+
+// uniqueTempName 生成与目标同目录的唯一 temp 名（O_EXCL 创建防碰撞）。
+func uniqueTempName(path string) (string, error) {
+	var rnd [4]byte
+	if _, err := crand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	base := fmt.Sprintf(".%s.%x.tmp", filepath.Base(path), rnd)
+	return filepath.Join(filepath.Dir(path), base), nil
 }

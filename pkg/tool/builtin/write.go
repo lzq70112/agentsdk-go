@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
@@ -75,10 +76,45 @@ func (w *WriteTool) Execute(ctx context.Context, params map[string]interface{}) 
 		return nil, err
 	}
 
-	if err := w.base.writeFile(path, content); err != nil {
+	state := tool.FileStateFromContext(ctx)
+	var result *tool.ToolResult
+	apply := func() error {
+		var applyErr error
+		result, applyErr = w.applyWrite(path, content, state)
+		return applyErr
+	}
+	// 会话状态表存在时，"覆盖前置校验→原子写→更新指纹"整体在 per-path 锁内执行；
+	// 未注入状态表时行为与历史版本一致（无前置校验）。
+	if state != nil {
+		if err := state.WithLock(path, apply); err != nil {
+			return nil, err
+		}
+	} else if err := apply(); err != nil {
 		return nil, err
 	}
+	return result, nil
+}
 
+// applyWrite 在 per-path 锁内完成一次写入：覆盖已存在文件要求先读过（zcode
+// 语义），新建文件不需要；写回保留原文件权限，成功后更新会话指纹。
+func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*tool.ToolResult, error) {
+	mode := os.FileMode(0)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode()
+		if state != nil {
+			if err := state.Guard(path); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := w.base.writeFile(path, content, mode); err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if info, err := os.Stat(path); err == nil {
+			state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+		}
+	}
 	return &tool.ToolResult{
 		Success: true,
 		Output:  fmt.Sprintf("wrote %d bytes to %s", len(content), displayPath(path, w.base.root)),

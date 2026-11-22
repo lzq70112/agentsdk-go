@@ -11,7 +11,11 @@ import (
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
-const editDescription = `Performs exact string replacements within the configured sandbox (old_string must be unique unless replace_all).`
+const editDescription = `Performs exact string replacements within the configured sandbox (old_string must be unique unless replace_all).
+Usage:
+- old_string must match the file content exactly; read-line-number prefixes and straight/curly quote differences are tolerated as fallbacks.
+- old_string must be unique in the file unless replace_all is true; keep it minimal but include enough surrounding context to be unique.
+- To create a new file, pass old_string as an empty string and the full content in new_string (existing non-empty files reject an empty old_string).`
 
 var editSchema = &tool.JSONSchema{
 	Type: "object",
@@ -22,7 +26,7 @@ var editSchema = &tool.JSONSchema{
 		},
 		"old_string": map[string]interface{}{
 			"type":        "string",
-			"description": "The text to replace",
+			"description": "The text to replace (empty string creates a new file)",
 		},
 		"new_string": map[string]interface{}{
 			"type":        "string",
@@ -82,9 +86,6 @@ func (e *EditTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if err != nil {
 		return nil, err
 	}
-	if oldString == "" {
-		return nil, errors.New("old_string cannot be empty")
-	}
 	newString, err := e.parseRequiredString(params, "new_string")
 	if err != nil {
 		return nil, err
@@ -100,12 +101,45 @@ func (e *EditTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
+	state := tool.FileStateFromContext(ctx)
+	var result *tool.ToolResult
+	apply := func() error {
+		var applyErr error
+		result, applyErr = e.applyEdit(path, oldString, newString, replaceAll, state)
+		return applyErr
+	}
+	// 会话状态表存在时，"校验前置→替换→写回→更新指纹"整体在 per-path 锁内
+	// 执行，避免并发写同一文件时指纹判定互踩；未注入状态表时行为与历史版本一致。
+	if state != nil {
+		if err := state.WithLock(path, apply); err != nil {
+			return nil, err
+		}
+	} else if err := apply(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// applyEdit 在 per-path 锁内完成一次替换：前置校验 → 多级匹配降级 → 原子写 →
+// 记录新指纹。
+func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool, state *tool.FileState) (*tool.ToolResult, error) {
 	info, err := os.Stat(path)
 	if err != nil {
+		if os.IsNotExist(err) && oldString == "" {
+			return e.createNewFile(path, newString, state)
+		}
 		return nil, fmt.Errorf("stat file: %w", err)
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", path)
+	}
+	if oldString == "" {
+		return e.fillEmptyFile(path, info, newString, state)
+	}
+	if state != nil {
+		if err := state.Guard(path); err != nil {
+			return nil, err
+		}
 	}
 
 	content, err := e.base.readFile(path)
@@ -113,28 +147,63 @@ func (e *EditTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
-	matches := strings.Count(content, oldString)
-	if matches == 0 {
+	// 匹配统一在 LF 归一形态上进行；new_string 同步归一，写回前按原文件风格恢复 CRLF。
+	working := normalizeLineEndings(content)
+	oldNorm := normalizeLineEndings(oldString)
+	newNorm := normalizeLineEndings(newString)
+
+	strategy := matchExact
+	ranges := matchRanges(working, oldNorm)
+	if len(ranges) == 0 {
+		// 降级 1：模型把 read 输出的行号前缀原样带回了 old_string。
+		if stripped := stripReadLineNumberPrefixes(oldNorm); stripped != "" {
+			if r := matchRanges(working, stripped); len(r) > 0 {
+				ranges, strategy = r, matchLineNumber
+			}
+		}
+	}
+	if len(ranges) == 0 {
+		// 降级 2：引号风格差异（弯引号 ↔ 直引号）。
+		if r := buildRuneText(working).findNormalizedRanges(oldNorm); len(r) > 0 {
+			ranges, strategy = r, matchQuoteNorm
+		}
+	}
+	if len(ranges) == 0 {
 		return nil, fmt.Errorf("old_string not found in %s", displayPath(path, e.base.root))
 	}
-	if !replaceAll && matches != 1 {
-		return nil, fmt.Errorf("old_string must be unique when replace_all is false (found %d matches)", matches)
+	if !replaceAll && len(ranges) > 1 {
+		return nil, ambiguousEditError(working, ranges, len(ranges))
 	}
 
-	replacements := matches
-	var updated string
-	if replaceAll {
-		updated = strings.ReplaceAll(content, oldString, newString)
-	} else {
-		updated = strings.Replace(content, oldString, newString, 1)
+	useRanges := ranges
+	replacements := len(ranges)
+	if !replaceAll {
+		useRanges = ranges[:1]
 		replacements = 1
+	}
+	var updated string
+	if strategy == matchQuoteNorm {
+		// 文件里是弯引号时，new_string 写回保持弯引号（开/闭按上下文）。
+		updated, _ = replaceRanges(working, useRanges, func(actual string) string {
+			return preserveQuoteStyle(actual, newNorm)
+		})
+	} else {
+		updated, _ = replaceRanges(working, useRanges, func(string) string { return newNorm })
+	}
+	if detectCRLFStyle(content) {
+		updated = strings.ReplaceAll(updated, "\n", "\r\n")
 	}
 
 	if e.base.maxBytes > 0 && int64(len(updated)) > e.base.maxBytes {
 		return nil, fmt.Errorf("edited content exceeds %d bytes limit", e.base.maxBytes)
 	}
-	if err := os.WriteFile(path, []byte(updated), info.Mode()); err != nil {
-		return nil, fmt.Errorf("write file: %w", err)
+	if err := e.base.writeFile(path, updated, info.Mode()); err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if newInfo, statErr := os.Stat(path); statErr == nil {
+			state.Observe(path, tool.FingerprintFromFileInfo(newInfo), true)
+		}
 	}
 
 	return &tool.ToolResult{
@@ -142,9 +211,59 @@ func (e *EditTool) Execute(ctx context.Context, params map[string]interface{}) (
 		Output:  fmt.Sprintf("applied %d replacement(s)", replacements),
 		Data: map[string]interface{}{
 			"path":        displayPath(path, e.base.root),
-			"matches":     matches,
+			"matches":     len(ranges),
 			"replaced":    replacements,
 			"replace_all": replaceAll,
+			"strategy":    string(strategy),
+		},
+	}, nil
+}
+
+// createNewFile 处理 old_string 为空且文件不存在的情形（edit 兼作建新文件）。
+func (e *EditTool) createNewFile(path, newString string, state *tool.FileState) (*tool.ToolResult, error) {
+	if err := e.base.writeFile(path, newString, 0); err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if info, statErr := os.Stat(path); statErr == nil {
+			state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+		}
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output:  "created file",
+		Data: map[string]interface{}{
+			"path":    displayPath(path, e.base.root),
+			"created": true,
+		},
+	}, nil
+}
+
+// fillEmptyFile 处理 old_string 为空且文件存在的情形：仅允许填充实空文件，
+// 非空文件必须给出真实的 old_string（防止模型用空 old_string 绕过前置）。
+func (e *EditTool) fillEmptyFile(path string, info os.FileInfo, newString string, state *tool.FileState) (*tool.ToolResult, error) {
+	if info.Size() > 0 {
+		return nil, fmt.Errorf("old_string is empty but %s already exists with content; read the file first and pass the text to replace in old_string", displayPath(path, e.base.root))
+	}
+	if state != nil {
+		if err := state.Guard(path); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.base.writeFile(path, newString, info.Mode()); err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if newInfo, statErr := os.Stat(path); statErr == nil {
+			state.Observe(path, tool.FingerprintFromFileInfo(newInfo), true)
+		}
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output:  "filled empty file",
+		Data: map[string]interface{}{
+			"path":    displayPath(path, e.base.root),
+			"created": false,
 		},
 	}, nil
 }

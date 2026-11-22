@@ -135,6 +135,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deferred:  rt.deferred,
 		questions: rt.questions,
 		deny:      rt.opts.permissionDeny,
+		fileState: rt.fileStates.forSession(prep.normalized.SessionID),
 	}
 	if rt.memory != nil {
 		// 主 runtime 才记账防双写标志；抽取子代理的 Memory 为 nil 不记账。

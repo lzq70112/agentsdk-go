@@ -57,6 +57,9 @@ type runtimeToolExecutor struct {
 	// memoryWrites 是 auto memory 的防双写记账（Memory 禁用时为 nil）：
 	// write/edit 成功落记忆目录时置位，回合结束抽取时消费。
 	memoryWrites *memoryRuntime
+	// fileState 是本会话的文件状态表（read/edit/write 的先读后写前置与外部
+	// 修改检测），跨回合共享；nil 表示未启用守卫（直连 Executor 的调用方）。
+	fileState *tool.FileState
 }
 
 func (t *runtimeToolExecutor) withoutHistory() *runtimeToolExecutor {
@@ -210,6 +213,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 
 	ctx = WithToolSessionID(ctx, t.sessionID)
+	// 会话文件状态表：内置 read/edit/write 据此做"先读后写"前置与外部修改
+	// 检测；fileState 为 nil 时工具侧跳过守卫（行为与历史版本一致）。
+	if t.fileState != nil {
+		ctx = tool.WithFileState(ctx, t.fileState)
+	}
 	// 提问挂起原语：ask_user_question 工具经它登记问题并阻塞等待答案。
 	// emit 可能为 nil（非流式运行），适配器内部自行跳过事件推送。
 	if t.questions != nil {

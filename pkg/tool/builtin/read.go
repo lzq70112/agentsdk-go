@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 
@@ -118,6 +119,14 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	lines := splitFileLines(content)
 	totalLines := len(lines)
 	formatted, returned, truncatedLineCount, truncated := r.formatLines(lines, offset, limit)
+	// 会话状态表记录本次观察：完整读到文末才算"读全"（满足 edit/write 前置），
+	// truncated / 空范围都标记为部分读；空文件无更多内容可读，视为读全。
+	// 未注入状态表时跳过（向后兼容）。
+	if state := tool.FileStateFromContext(ctx); state != nil {
+		if info, statErr := os.Stat(path); statErr == nil {
+			state.Observe(path, tool.FingerprintFromFileInfo(info), !truncated && (returned > 0 || totalLines == 0))
+		}
+	}
 	if returned == 0 {
 		message := fmt.Sprintf("no content in requested range (file has %d lines)", totalLines)
 		return &tool.ToolResult{

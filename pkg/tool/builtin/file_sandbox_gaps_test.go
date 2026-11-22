@@ -43,7 +43,7 @@ func TestFileSandboxWriteFile_MkdirAndWriteErrors(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if err := fs.writeFile(filepath.Join(blocker, "child.txt"), "hello"); err == nil || !strings.Contains(err.Error(), "ensure directory") {
+	if err := fs.writeFile(filepath.Join(blocker, "child.txt"), "hello", 0); err == nil || !strings.Contains(err.Error(), "ensure directory") {
 		t.Fatalf("expected mkdir error, got %v", err)
 	}
 
@@ -56,7 +56,7 @@ func TestFileSandboxWriteFile_MkdirAndWriteErrors(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(noPerm, 0o700) })
 
-	if err := fs.writeFile(filepath.Join(noPerm, "x.txt"), "hi"); err == nil || !strings.Contains(err.Error(), "write file") {
+	if err := fs.writeFile(filepath.Join(noPerm, "x.txt"), "hi", 0); err == nil || !strings.Contains(err.Error(), "write file") {
 		t.Fatalf("expected write error, got %v", err)
 	}
 }

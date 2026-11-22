@@ -2,10 +2,13 @@ package toolbuiltin
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 func TestEditToolSingleReplacement(t *testing.T) {
@@ -120,7 +123,7 @@ func TestEditToolRejectsBinaryFiles(t *testing.T) {
 	}
 }
 
-func TestEditToolWriteFilePermissionError(t *testing.T) {
+func TestEditToolAtomicWritePreservesMode(t *testing.T) {
 	skipIfWindows(t)
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "readonly.txt")
@@ -133,12 +136,28 @@ func TestEditToolWriteFilePermissionError(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 
 	tool := NewEditToolWithRoot(dir)
+	// 原子写走 temp+rename：目录可写即可替换只读文件（POSIX rename 语义），
+	// 关键约束是替换后权限保持不变、崩溃不留半截文件。
 	if _, err := tool.Execute(context.Background(), map[string]any{
 		"file_path":  path,
 		"old_string": "hello",
 		"new_string": "HELLO",
-	}); err == nil || !strings.Contains(err.Error(), "write file") {
-		t.Fatalf("expected write error, got %v", err)
+	}); err != nil {
+		t.Fatalf("atomic edit of read-only file should succeed: %v", err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back file: %v", err)
+	}
+	if string(updated) != "HELLO world" {
+		t.Fatalf("edit not applied: %q", string(updated))
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat file: %v", err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("mode not preserved: %v", info.Mode())
 	}
 }
 
@@ -274,5 +293,248 @@ func TestEditToolHelperErrors(t *testing.T) {
 	}
 	if _, err := tool.parseReplaceAll(map[string]any{"replace_all": []int{1}}); err == nil {
 		t.Fatalf("expected type error for replace_all helper")
+	}
+}
+
+func TestEditToolRequiresReadBeforeEdit(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("hello world"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+	ctx := tool.WithFileState(context.Background(), tool.NewFileState())
+
+	// 未读过就编辑：拒绝——先读后写前置，防止模型盲改文件。
+	_, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "hello", "new_string": "HELLO"})
+	if err == nil || !strings.Contains(err.Error(), "has not been read yet") {
+		t.Fatalf("expected not-read error, got %v", err)
+	}
+}
+
+func TestEditToolRejectsPartialRead(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(path, []byte("line1\nline2\nline3\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), false)
+
+	// 只读了前半部分（limit 截断）：拒绝编辑，防止基于不完整视图改错位置。
+	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "line2", "new_string": "LINE2"})
+	if err == nil || !strings.Contains(err.Error(), "partially read") {
+		t.Fatalf("expected partial-read error, got %v", err)
+	}
+}
+
+func TestEditToolRejectsStaleFile(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "stale.txt")
+	if err := os.WriteFile(path, []byte("original content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+
+	// 读之后文件被外部（用户/linter）改动：拒绝编辑，防止基于过期内容覆盖他人修改。
+	if err := os.WriteFile(path, []byte("externally modified content"), 0o600); err != nil {
+		t.Fatalf("external write: %v", err)
+	}
+	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "content", "new_string": "CONTENT"})
+	if err == nil || !strings.Contains(err.Error(), "modified since read") {
+		t.Fatalf("expected stale-file error, got %v", err)
+	}
+}
+
+func TestEditToolFreshAfterEdit(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "fresh.txt")
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "a", "new_string": "A"}); err != nil {
+		t.Fatalf("first edit failed: %v", err)
+	}
+	// edit 成功后指纹已更新：连续编辑无需重读（freshness 语义）。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "b", "new_string": "B"}); err != nil {
+		t.Fatalf("second edit without re-read failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if string(data) != "A\nB\nc\n" {
+		t.Fatalf("unexpected content: %q", string(data))
+	}
+}
+
+func TestEditToolEmptyOldStringCreatesNewFile(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "created.txt")
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+
+	// old_string 为空 + 文件不存在：建新文件（zcode 语义）。
+	res, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "", "new_string": "brand new\n"})
+	if err != nil {
+		t.Fatalf("create via empty old_string failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read created file: %v", err)
+	}
+	if string(data) != "brand new\n" {
+		t.Fatalf("unexpected created content: %q", string(data))
+	}
+	if res.Data.(map[string]any)["created"] != true {
+		t.Fatalf("expected created flag: %#v", res.Data)
+	}
+
+	// 建好之后再对非空文件传空 old_string：拒绝，防止绕过先读后写。
+	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "", "new_string": "overwrite"})
+	if err == nil || !strings.Contains(err.Error(), "old_string is empty") {
+		t.Fatalf("expected empty-old rejection on non-empty file, got %v", err)
+	}
+}
+
+func TestEditToolEmptyOldStringFillsEmptyFile(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+
+	// 空文件读过之后：允许填充（等同于把空文件当作可创建状态）。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "", "new_string": "filled"}); err != nil {
+		t.Fatalf("fill empty file failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if string(data) != "filled" {
+		t.Fatalf("unexpected content: %q", string(data))
+	}
+}
+
+func TestEditToolMatchesCRLFAndPreservesStyle(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "crlf.txt")
+	if err := os.WriteFile(path, []byte("first\r\nsecond\r\nthird\r\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+
+	// 模型给的是 LF 形态的 old_string：CRLF 文件也能匹配，且写回保持 CRLF 风格。
+	if _, err := ed.Execute(context.Background(), map[string]any{
+		"file_path":  path,
+		"old_string": "second\nthird",
+		"new_string": "SECOND\nTHIRD",
+	}); err != nil {
+		t.Fatalf("CRLF edit failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if want := "first\r\nSECOND\r\nTHIRD\r\n"; string(data) != want {
+		t.Fatalf("CRLF style not preserved: got %q want %q", string(data), want)
+	}
+}
+
+func TestEditToolStripsReadLineNumberPrefixes(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "numbered.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+
+	// 模型把 read 输出的行号前缀原样带回了 old_string：剥离后仍能匹配。
+	old := fmt.Sprintf("%6d\talpha\n%6d\tbeta", 1, 2)
+	if _, err := ed.Execute(context.Background(), map[string]any{
+		"file_path":  path,
+		"old_string": old,
+		"new_string": "ALPHA\nBETA",
+	}); err != nil {
+		t.Fatalf("line-number prefixed edit failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if string(data) != "ALPHA\nBETA\ngamma\n" {
+		t.Fatalf("unexpected content: %q", string(data))
+	}
+}
+
+func TestEditToolQuoteNormalizationKeepsCurlyStyle(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "quotes.txt")
+	if err := os.WriteFile(path, []byte("say “hello” now\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+
+	// 模型给直引号、文件里是弯引号：归一匹配命中，且写回保持弯引号风格。
+	if _, err := ed.Execute(context.Background(), map[string]any{
+		"file_path":  path,
+		"old_string": "say \"hello\" now",
+		"new_string": "say \"goodbye\" now",
+	}); err != nil {
+		t.Fatalf("quote-normalized edit failed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if want := "say “goodbye” now\n"; string(data) != want {
+		t.Fatalf("curly quote style not preserved: got %q want %q", string(data), want)
+	}
+}
+
+func TestEditToolAmbiguousReportsMatchLines(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "ambiguous.txt")
+	if err := os.WriteFile(path, []byte("dup\nmid\ndup\ntail\ndup\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	ed := NewEditToolWithRoot(dir)
+
+	// 多匹配且未指定 replace_all：报错带前 5 处行号，模型补上下文后一次改对。
+	_, err := ed.Execute(context.Background(), map[string]any{"file_path": path, "old_string": "dup", "new_string": "X"})
+	if err == nil || !strings.Contains(err.Error(), "found 3 matches, at lines 1, 3, 5") {
+		t.Fatalf("expected ambiguous error with line numbers, got %v", err)
 	}
 }

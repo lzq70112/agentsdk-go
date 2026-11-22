@@ -32,7 +32,7 @@ func TestFileSandboxResolveReadWrite(t *testing.T) {
 		t.Fatalf("resolve failed: %v", err)
 	}
 
-	if err := fs.writeFile(path, "hello"); err != nil {
+	if err := fs.writeFile(path, "hello", 0); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 	read, err := fs.readFile(path)
@@ -79,7 +79,7 @@ func TestFileSandboxWriteLimits(t *testing.T) {
 	fs.maxBytes = 3
 
 	path := filepath.Join(root, "tiny.txt")
-	if err := fs.writeFile(path, "toolong"); err == nil {
+	if err := fs.writeFile(path, "toolong", 0); err == nil {
 		t.Fatalf("expected size error")
 	}
 }
@@ -91,7 +91,7 @@ func TestFileSandboxNilAndDirErrors(t *testing.T) {
 	if _, err := (*fileSandbox)(nil).readFile("x"); err == nil {
 		t.Fatalf("expected nil sandbox read error")
 	}
-	if err := (*fileSandbox)(nil).writeFile("x", "y"); err == nil {
+	if err := (*fileSandbox)(nil).writeFile("x", "y", 0); err == nil {
 		t.Fatalf("expected nil sandbox write error")
 	}
 
