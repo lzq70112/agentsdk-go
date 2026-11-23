@@ -47,7 +47,7 @@ func TestRegisterMCPServersNotBlockedByBuiltinWhitelist(t *testing.T) {
 
 	reg := tool.NewRegistry()
 	// Builtins disabled; MCP should still attempt registration.
-	if _, err := registerTools(reg, Options{ProjectRoot: t.TempDir(), EnabledBuiltinTools: []string{}}, nil, nil); err != nil {
+	if _, _, err := registerTools(reg, Options{ProjectRoot: t.TempDir(), EnabledBuiltinTools: []string{}}, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 

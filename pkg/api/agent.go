@@ -17,6 +17,7 @@ import (
 	"github.com/lzq70112/agentsdk-go/pkg/runtime/skills"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
+	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
 var newTracer = NewTracer
@@ -71,6 +72,9 @@ type Runtime struct {
 	compactor *compactor
 	deferred  *deferredToolState
 	subagent  *subagentTool
+	// bash 是内置 bash 工具实例（tools 自定义时为 nil）：后台 job 注册表挂
+	// 在其上，Close 时经它终止全部在跑后台 job。
+	bash      *toolbuiltin.BashTool
 	reminders *reminderEngine
 	crons     *cronEngine
 	questions *questionRegistry
@@ -184,7 +188,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	registry := tool.NewRegistry()
-	subagent, err := registerTools(registry, opts, settings, opts.skReg)
+	subagent, bash, err := registerTools(registry, opts, settings, opts.skReg)
 	if err != nil {
 		return nil, err
 	}
@@ -236,6 +240,8 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		histories:  histories,
 		compactor:  compactor,
 		deferred:   newDeferredToolState(registry),
+		subagent:   subagent,
+		bash:       bash,
 		reminders:  newReminderEngine(),
 		commands:   pluginCommands(plugins),
 		fileStates: fileStates,
@@ -465,6 +471,11 @@ func (rt *Runtime) Close() error {
 		rt.subagent.clearSubSessions()
 		// 清空后台任务注册表：在 shutdownAsync 等待全部在途任务退出之后释放。
 		rt.subagent.clearTasks()
+
+		// 终止全部在跑后台 bash job（整树杀+限时等待），先于会话目录清理。
+		if rt.bash != nil {
+			rt.bash.ShutdownJobs()
+		}
 
 		// 停掉 auto memory 的后台工作（异步召回预取 + 抽取子代理）并等待退出。
 		rt.memory.shutdown()

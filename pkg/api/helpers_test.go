@@ -204,11 +204,11 @@ func TestProjectConfigFromSettings(t *testing.T) {
 func TestRegisterToolsUsesDefaultImplementations(t *testing.T) {
 	registry := tool.NewRegistry()
 	opts := Options{ProjectRoot: t.TempDir()}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
-	expected := []string{"bash", "read", "write", "edit", "glob", "grep", "skill", "task", "ask_user_question", "subagent", "subagent_status", "subagent_stop", "subagent_output"}
+	expected := []string{"bash", "job_output", "job_stop", "read", "write", "edit", "glob", "grep", "skill", "task", "ask_user_question", "subagent", "subagent_status", "subagent_stop", "subagent_output"}
 	if len(tools) != len(expected) {
 		t.Fatalf("expected %d default tools, got %d", len(expected), len(tools))
 	}
@@ -230,18 +230,19 @@ func TestRegisterToolsRespectsEnabledWhitelist(t *testing.T) {
 	registry := tool.NewRegistry()
 	root := t.TempDir()
 	opts := Options{ProjectRoot: root, EnabledBuiltinTools: []string{"bash", "grep"}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
-	if len(tools) != 2 {
-		t.Fatalf("expected 2 tools, got %d", len(tools))
+	// bash 特判注册会连带其后台 job 查询/停止工具。
+	if len(tools) != 4 {
+		t.Fatalf("expected 4 tools, got %d", len(tools))
 	}
 	seen := map[string]struct{}{}
 	for _, impl := range tools {
 		seen[strings.ToLower(impl.Name())] = struct{}{}
 	}
-	for _, want := range []string{"bash", "grep"} {
+	for _, want := range []string{"bash", "job_output", "job_stop", "grep"} {
 		if _, ok := seen[want]; !ok {
 			t.Fatalf("missing tool %s", want)
 		}
@@ -252,7 +253,7 @@ func TestRegisterToolsDisablesAllBuiltinsWhenEmptyWhitelist(t *testing.T) {
 	registry := tool.NewRegistry()
 	root := t.TempDir()
 	opts := Options{ProjectRoot: root, EnabledBuiltinTools: []string{}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	if got := len(registry.List()); got != 0 {
@@ -265,7 +266,7 @@ func TestRegisterToolsSkipsDuplicateNames(t *testing.T) {
 	root := t.TempDir()
 	dup := &namedTool{name: "Bash"}
 	opts := Options{ProjectRoot: root, CustomTools: []tool.Tool{dup}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
@@ -281,7 +282,7 @@ func TestRegisterToolsSkipsDuplicateNames(t *testing.T) {
 func TestRegisterToolsWhitelistCaseInsensitive(t *testing.T) {
 	registry := tool.NewRegistry()
 	opts := Options{ProjectRoot: t.TempDir(), EnabledBuiltinTools: []string{"BASH", "GrEp", "READ"}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	seen := map[string]struct{}{}
@@ -293,15 +294,16 @@ func TestRegisterToolsWhitelistCaseInsensitive(t *testing.T) {
 			t.Fatalf("missing tool %s", want)
 		}
 	}
-	if len(seen) != 3 {
-		t.Fatalf("expected 3 tools, got %d", len(seen))
+	// bash 特判注册连带 job_output/job_stop，共 5 个。
+	if len(seen) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(seen))
 	}
 }
 
 func TestRegisterToolsIgnoresUnknownWhitelistEntries(t *testing.T) {
 	registry := tool.NewRegistry()
 	opts := Options{ProjectRoot: t.TempDir(), EnabledBuiltinTools: []string{"missing"}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	if got := len(registry.List()); got != 0 {
@@ -313,7 +315,7 @@ func TestRegisterToolsAppendsCustomTools(t *testing.T) {
 	registry := tool.NewRegistry()
 	custom := &namedTool{name: "custom"}
 	opts := Options{ProjectRoot: t.TempDir(), EnabledBuiltinTools: []string{}, CustomTools: []tool.Tool{nil, custom}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
@@ -331,7 +333,7 @@ func TestRegisterToolsLegacyToolsOverride(t *testing.T) {
 		EnabledBuiltinTools: []string{"bash"},
 		CustomTools:         []tool.Tool{&namedTool{name: "custom"}},
 	}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
@@ -343,7 +345,7 @@ func TestRegisterToolsLegacyToolsOverride(t *testing.T) {
 func TestRegisterToolsSkipsNilEntries(t *testing.T) {
 	registry := tool.NewRegistry()
 	opts := Options{ProjectRoot: t.TempDir(), Tools: []tool.Tool{nil, &namedTool{name: "echo"}}}
-	if _, err := registerTools(registry, opts, nil, nil); err != nil {
+	if _, _, err := registerTools(registry, opts, nil, nil); err != nil {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()

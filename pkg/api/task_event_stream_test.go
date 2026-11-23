@@ -76,7 +76,7 @@ func TestRunStreamEmitsTodoUpdated(t *testing.T) {
 // TestBuiltinRegistrationIncludesTask 验证默认工具面注册 task 工具。
 func TestBuiltinRegistrationIncludesTask(t *testing.T) {
 	reg := tool.NewRegistry()
-	if _, err := registerTools(reg, Options{}, nil, nil); err != nil {
+	if _, _, err := registerTools(reg, Options{}, nil, nil); err != nil {
 		t.Fatalf("registerTools: %v", err)
 	}
 	impl, err := reg.Get("task")

@@ -15,10 +15,11 @@ import (
 	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
-func registerTools(registry *tool.Registry, opts Options, settings *config.Settings, skReg *skills.Registry) (*subagentTool, error) {
+func registerTools(registry *tool.Registry, opts Options, settings *config.Settings, skReg *skills.Registry) (*subagentTool, *toolbuiltin.BashTool, error) {
 	entry := effectiveEntryPoint(opts)
 	tools := opts.Tools
 	var subagent *subagentTool
+	var bash *toolbuiltin.BashTool
 
 	if len(tools) == 0 {
 		sandboxDisabled := settings != nil && settings.Sandbox != nil && settings.Sandbox.Enabled != nil && !*settings.Sandbox.Enabled
@@ -39,6 +40,22 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 					&subagentStatusTool{owner: subagent, disabled: opts.subagentDisabled},
 					&subagentStopTool{owner: subagent, disabled: opts.subagentDisabled},
 					&subagentOutputTool{owner: subagent, disabled: opts.subagentDisabled})
+				continue
+			}
+			// bash 实例需在顶层可见：job 查询/停止工具共享其后台任务注册表，
+			// 主 runtime 关闭时经它终止全部在跑 job。
+			if canonicalToolName(name) == "bash" {
+				if sandboxDisabled {
+					bash = toolbuiltin.NewBashToolWithSandbox(opts.ProjectRoot, nil)
+				} else {
+					bash = toolbuiltin.NewBashToolWithRoot(opts.ProjectRoot)
+				}
+				if entry == EntryPointCLI {
+					bash.AllowShellMetachars(true)
+				}
+				tools = append(tools, bash,
+					toolbuiltin.NewBashJobOutputTool(bash),
+					toolbuiltin.NewBashJobStopTool(bash))
 				continue
 			}
 			ctor := factories[name]
@@ -72,6 +89,11 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			disallowed = nil
 		}
 	}
+	// bash 被禁用时其后台 job 查询/停止工具一并禁用（无启动来源）。
+	if _, blocked := disallowed["bash"]; blocked {
+		disallowed[canonicalToolName("job_output")] = struct{}{}
+		disallowed[canonicalToolName("job_stop")] = struct{}{}
+	}
 
 	seen := make(map[string]struct{})
 	for _, impl := range tools {
@@ -95,11 +117,11 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 		}
 		seen[canon] = struct{}{}
 		if err := registry.Register(impl); err != nil {
-			return nil, fmt.Errorf("api: register tool %s: %w", impl.Name(), err)
+			return nil, nil, fmt.Errorf("api: register tool %s: %w", impl.Name(), err)
 		}
 	}
 
-	return subagent, nil
+	return subagent, bash, nil
 }
 
 func withToolSearch(tools []tool.Tool) []tool.Tool {
@@ -120,19 +142,6 @@ func withToolSearch(tools []tool.Tool) []tool.Tool {
 
 func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, settings *config.Settings, skReg *skills.Registry) map[string]func() tool.Tool {
 	factories := map[string]func() tool.Tool{}
-
-	bashCtor := func() tool.Tool {
-		var bash *toolbuiltin.BashTool
-		if sandboxDisabled {
-			bash = toolbuiltin.NewBashToolWithSandbox(root, nil)
-		} else {
-			bash = toolbuiltin.NewBashToolWithRoot(root)
-		}
-		if entry == EntryPointCLI {
-			bash.AllowShellMetachars(true)
-		}
-		return bash
-	}
 
 	readCtor := func() tool.Tool {
 		if sandboxDisabled {
@@ -180,7 +189,6 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 		glob.SetRespectGitignore(globRespect)
 		return glob
 	}
-	factories["bash"] = bashCtor
 	factories["read"] = readCtor
 	factories["write"] = writeCtor
 	factories["edit"] = editCtor

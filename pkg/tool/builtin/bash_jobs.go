@@ -1,0 +1,548 @@
+package toolbuiltin
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
+)
+
+// 后台 job 生命周期与主 runtime 绑定（不随单次工具调用结束取消），注册表
+// 挂在 BashTool 实例上：主 runtime 关闭时经 ShutdownJobs 整树终止全部在跑
+// job。自建注册表而非复用 subagent 的 asyncTask——那是 agent 会话语义，
+// 这里是进程句柄语义。
+const (
+	bashJobRunning   = "running"
+	bashJobCompleted = "completed"
+	bashJobStopped   = "stopped"
+	bashJobFailed    = "failed"
+
+	// bashJobShutdownGrace 关闭/停止等待单个 job 退出的上限：树杀 +
+	// WaitDelay(5s) 兜底应在此内完成。
+	bashJobShutdownGrace = 10 * time.Second
+
+	// bashJobReadLimit job_output 单次读取的增量上限，超出部分经 cursor 分页。
+	bashJobReadLimit = maxBashOutputLen
+)
+
+type bashJob struct {
+	id         string
+	command    string
+	outputPath string
+	startedAt  time.Time
+
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	overflow atomic.Bool
+
+	mu       sync.Mutex
+	status   string
+	exitCode int
+	errMsg   string
+	duration time.Duration
+}
+
+// snapshot 返回状态快照；done 已关闭时必取终态（goroutine 写终态先于 close）。
+func (j *bashJob) snapshot() (status string, exitCode int, errMsg string, duration time.Duration) {
+	select {
+	case <-j.done:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		return j.status, j.exitCode, j.errMsg, j.duration
+	default:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if j.status == bashJobRunning {
+			return bashJobRunning, 0, "", time.Since(j.startedAt)
+		}
+		return j.status, j.exitCode, j.errMsg, j.duration
+	}
+}
+
+// readFrom 从 cursor 偏移读取增量输出，单次上限 bashJobReadLimit。
+func (j *bashJob) readFrom(cursor int64) (chunk string, newCursor int64, hasMore bool, err error) {
+	f, err := os.Open(j.outputPath)
+	if err != nil {
+		return "", cursor, false, err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.Seek(cursor, io.SeekStart); err != nil {
+		return "", cursor, false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, bashJobReadLimit+1))
+	if err != nil {
+		return "", cursor, false, err
+	}
+	if len(data) > bashJobReadLimit {
+		return string(data[:bashJobReadLimit]), cursor + bashJobReadLimit, true, nil
+	}
+	return string(data), cursor + int64(len(data)), false, nil
+}
+
+// stop 终止 job 的整棵进程树并限时等待退出，返回是否由 running 转出。
+func (j *bashJob) stop() bool {
+	j.mu.Lock()
+	running := j.status == bashJobRunning
+	j.mu.Unlock()
+	if !running {
+		return false
+	}
+	j.cancel()
+	select {
+	case <-j.done:
+	case <-time.After(bashJobShutdownGrace):
+	}
+	return true
+}
+
+type bashJobRegistry struct {
+	mu   sync.Mutex
+	jobs map[string]*bashJob
+}
+
+func newBashJobRegistry() *bashJobRegistry {
+	return &bashJobRegistry{jobs: map[string]*bashJob{}}
+}
+
+func (r *bashJobRegistry) add(job *bashJob) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.jobs[job.id] = job
+}
+
+func (r *bashJobRegistry) get(id string) (*bashJob, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	job, ok := r.jobs[id]
+	return job, ok
+}
+
+func (r *bashJobRegistry) runningJobs() []*bashJob {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*bashJob
+	for _, j := range r.jobs {
+		j.mu.Lock()
+		running := j.status == bashJobRunning
+		j.mu.Unlock()
+		if running {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+func bashJobID() string {
+	var randBuf [4]byte
+	ts := time.Now().UnixNano()
+	if _, err := bashRandRead(randBuf[:]); err == nil {
+		return fmt.Sprintf("job-%d-%s", ts, hex.EncodeToString(randBuf[:]))
+	}
+	return fmt.Sprintf("job-%d", ts)
+}
+
+// executeBackground 启动后台 job 并立即返回。后台 job 不受默认超时约束
+// （长命令本就跑得久），仅在显式传 timeout 参数时生效。
+func (b *BashTool) executeBackground(ctx context.Context, command, workdir string, params map[string]interface{}) (*tool.ToolResult, error) {
+	var jobTimeout time.Duration
+	if raw, ok := params["timeout"]; ok && raw != nil {
+		dur, err := b.resolveTimeout(params)
+		if err != nil {
+			return nil, err
+		}
+		jobTimeout = dur
+	}
+	job, err := b.startBackgroundJob(ctx, command, workdir, jobTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output: fmt.Sprintf("后台任务已启动：job_id=%s。命令在后台继续运行，用 job_output 带 cursor 读取增量输出，用 job_stop 停止；runtime 关闭时会终止在跑任务。",
+			job.id),
+		Data: map[string]interface{}{
+			"job_id":            job.id,
+			"run_in_background": true,
+			"output_file":       job.outputPath,
+		},
+	}, nil
+}
+
+func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir string, timeout time.Duration) (*bashJob, error) {
+	sessionDir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(bashSessionID(ctx)))
+	if err := ensureBashOutputDir(sessionDir); err != nil {
+		return nil, err
+	}
+	outputPath := filepath.Join(sessionDir, bashOutputFilename())
+	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+
+	scriptPath, cleanupScript, err := bashMaterializeScript(command)
+	if err != nil {
+		_ = bashFileClose(file)
+		_ = os.Remove(outputPath)
+		return nil, err
+	}
+	// 脚本文件由 job 结束时清理：bash 流式读取脚本，工具调用返回时命令
+	// 可能仍在解析多行脚本，提前删除会让后台命令中途失败。
+
+	bashPath, _ := ResolveBashExecutable()
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	jobCtx := rootCtx
+	var timeoutCancel context.CancelFunc
+	if timeout > 0 {
+		jobCtx, timeoutCancel = context.WithTimeout(rootCtx, timeout)
+	}
+	cancel := func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+		rootCancel()
+	}
+
+	cmd := exec.CommandContext(jobCtx, bashPath, scriptPath)
+	cmd.Env = bashChildEnv(os.Environ())
+	cmd.Dir = workdir
+	// 超时/停止整树终止 + WaitDelay 兜底，与前台 Execute 同一套语义。
+	bashConfigureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		_ = bashKillProcessTree(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	// stdout/stderr 指向同一文件：子进程 fd 1/2 同源，交错顺序天然保留，
+	// cursor 续读按单文件偏移推进。
+	cmd.Stdout = file
+	cmd.Stderr = file
+
+	job := &bashJob{
+		id:         bashJobID(),
+		command:    command,
+		outputPath: outputPath,
+		startedAt:  time.Now(),
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		status:     bashJobRunning,
+	}
+	b.jobs.add(job)
+
+	limit := b.effectiveMaxDiskOutputBytes()
+	go func() {
+		defer close(job.done)
+		defer cleanupScript()
+		defer func() { _ = bashFileClose(file) }()
+
+		stopWatch := watchFileLimit(jobCtx, []*os.File{file}, func() { _ = bashKillProcessTree(cmd.Process) }, limit, &job.overflow)
+		start := time.Now()
+		runErr := cmd.Run()
+		stopWatch()
+		duration := time.Since(start)
+
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		job.duration = duration
+		job.exitCode = bashExitCode(runErr)
+		switch {
+		case job.overflow.Load():
+			job.status = bashJobFailed
+			job.errMsg = fmt.Sprintf("command output exceeded disk limit of %d bytes", limit)
+		case errors.Is(jobCtx.Err(), context.Canceled):
+			job.status = bashJobStopped
+		case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
+			job.status = bashJobFailed
+			job.errMsg = fmt.Sprintf("command timeout after %s", timeout)
+		case runErr == nil, job.exitCode > 0:
+			// 非零退出不算失败（与前台语义一致），注解由 job_output 输出。
+			job.status = bashJobCompleted
+		default:
+			job.status = bashJobFailed
+			job.errMsg = fmt.Sprintf("command failed: %v", runErr)
+		}
+	}()
+	return job, nil
+}
+
+// ShutdownJobs 终止全部在跑后台 job 并限时等待退出（主 runtime 关闭时调用）。
+func (b *BashTool) ShutdownJobs() {
+	if b == nil || b.jobs == nil {
+		return
+	}
+	running := b.jobs.runningJobs()
+	if len(running) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, job := range running {
+		wg.Add(1)
+		go func(j *bashJob) {
+			defer wg.Done()
+			j.stop()
+		}(job)
+	}
+	wg.Wait()
+}
+
+func bashRunInBackground(params map[string]interface{}) bool {
+	raw, ok := params["run_in_background"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		return err == nil && b
+	}
+	return false
+}
+
+func jobIDParam(params map[string]interface{}) (string, error) {
+	raw, ok := params["job_id"]
+	if !ok || raw == nil {
+		return "", errors.New("job_id is required")
+	}
+	id, err := coerceString(raw)
+	if err != nil {
+		return "", fmt.Errorf("job_id must be string: %w", err)
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("job_id cannot be empty")
+	}
+	return id, nil
+}
+
+func cursorParam(params map[string]interface{}) (int64, error) {
+	raw, ok := params["cursor"]
+	if !ok || raw == nil {
+		return 0, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		if v < 0 {
+			return 0, errors.New("cursor must be a non-negative integer")
+		}
+		return int64(v), nil
+	case int64:
+		if v < 0 {
+			return 0, errors.New("cursor must be a non-negative integer")
+		}
+		return v, nil
+	case float64:
+		if v < 0 || v != float64(int64(v)) {
+			return 0, errors.New("cursor must be a non-negative integer")
+		}
+		return int64(v), nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil || n < 0 {
+			return 0, errors.New("cursor must be a non-negative integer")
+		}
+		return n, nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || n < 0 {
+			return 0, errors.New("cursor must be a non-negative integer")
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("cursor must be a non-negative integer, got %T", raw)
+	}
+}
+
+// BashJobOutputTool 读取后台 job 的增量输出（cursor 消费式续读）与状态。
+type BashJobOutputTool struct {
+	owner *BashTool
+}
+
+func NewBashJobOutputTool(owner *BashTool) *BashJobOutputTool {
+	return &BashJobOutputTool{owner: owner}
+}
+
+func (t *BashJobOutputTool) Name() string { return "job_output" }
+
+func (t *BashJobOutputTool) Description() string {
+	return `读取后台 bash 任务（run_in_background 启动）的增量输出与状态。
+带 cursor 消费式续读：每次返回自上次 cursor 以来的新增输出；任务完成后返回最终状态与退出码注解（非零退出不算失败）。`
+}
+
+func (t *BashJobOutputTool) Schema() *tool.JSONSchema {
+	return &tool.JSONSchema{
+		Type: "object",
+		Properties: map[string]interface{}{
+			"job_id": map[string]interface{}{
+				"type":        "string",
+				"description": "后台任务标识（启动返回的 job_id）",
+			},
+			"cursor": map[string]interface{}{
+				"type":        "number",
+				"description": "上次读取返回的 cursor（默认 0，从头读取）",
+			},
+		},
+		Required: []string{"job_id"},
+	}
+}
+
+func (t *BashJobOutputTool) Metadata() tool.Metadata { return tool.Metadata{} }
+
+func (t *BashJobOutputTool) Execute(ctx context.Context, params map[string]interface{}) (*tool.ToolResult, error) {
+	if t == nil || t.owner == nil || t.owner.jobs == nil {
+		return nil, errors.New("job_output tool is not initialised")
+	}
+	id, err := jobIDParam(params)
+	if err != nil {
+		return nil, err
+	}
+	cursor, err := cursorParam(params)
+	if err != nil {
+		return nil, err
+	}
+	job, ok := t.owner.jobs.get(id)
+	if !ok {
+		return nil, fmt.Errorf("background job %s not found (already cleaned up or never started)", id)
+	}
+
+	status, exitCode, errMsg, duration := job.snapshot()
+	chunk, newCursor, hasMore, readErr := job.readFrom(cursor)
+	if readErr != nil {
+		return nil, fmt.Errorf("read job output: %w", readErr)
+	}
+
+	data := map[string]interface{}{
+		"job_id":      id,
+		"status":      status,
+		"cursor":      newCursor,
+		"output_file": job.outputPath,
+	}
+
+	var bld strings.Builder
+	switch status {
+	case bashJobRunning:
+		fmt.Fprintf(&bld, "后台任务 %s 仍在运行（已运行 %s）。", id, duration.Truncate(time.Second))
+	case bashJobCompleted:
+		fmt.Fprintf(&bld, "后台任务 %s 已完成（耗时 %s）。", id, duration.Truncate(time.Millisecond))
+		data["exit_code"] = exitCode
+	case bashJobStopped:
+		fmt.Fprintf(&bld, "后台任务 %s 已停止。", id)
+	case bashJobFailed:
+		fmt.Fprintf(&bld, "后台任务 %s 失败：%s。", id, errMsg)
+		data["exit_code"] = exitCode
+	}
+
+	if chunk != "" {
+		fmt.Fprintf(&bld, "\n新增输出（cursor %d → %d）：\n%s", cursor, newCursor, chunk)
+	} else if status == bashJobRunning {
+		bld.WriteString("\n暂无新增输出。")
+	}
+	if hasMore {
+		fmt.Fprintf(&bld, "\n输出未读完：用 cursor=%d 继续读取。", newCursor)
+	}
+	if status == bashJobCompleted && exitCode > 0 {
+		// 与前台一致：非零退出不是工具失败，附注解交模型判断。
+		fmt.Fprintf(&bld, "\nExit code: %d", exitCode)
+	}
+
+	return &tool.ToolResult{
+		Success: status != bashJobFailed,
+		Output:  bld.String(),
+		Data:    data,
+	}, nil
+}
+
+// BashJobStopTool 停止一个在跑的后台 job（整树终止，可附带原因）。
+type BashJobStopTool struct {
+	owner *BashTool
+}
+
+func NewBashJobStopTool(owner *BashTool) *BashJobStopTool {
+	return &BashJobStopTool{owner: owner}
+}
+
+func (t *BashJobStopTool) Name() string { return "job_stop" }
+
+func (t *BashJobStopTool) Description() string {
+	return `停止一个在跑的后台 bash 任务（run_in_background 启动）。
+整树终止任务的全部进程（含后代），已产出输出保留在盘，可继续用 job_output 读取。`
+}
+
+func (t *BashJobStopTool) Schema() *tool.JSONSchema {
+	return &tool.JSONSchema{
+		Type: "object",
+		Properties: map[string]interface{}{
+			"job_id": map[string]interface{}{
+				"type":        "string",
+				"description": "要停止的后台任务标识",
+			},
+			"reason": map[string]interface{}{
+				"type":        "string",
+				"description": "可选的停止原因，随结果回传",
+			},
+		},
+		Required: []string{"job_id"},
+	}
+}
+
+func (t *BashJobStopTool) Metadata() tool.Metadata { return tool.Metadata{IsDestructive: true} }
+
+func (t *BashJobStopTool) Execute(ctx context.Context, params map[string]interface{}) (*tool.ToolResult, error) {
+	if t == nil || t.owner == nil || t.owner.jobs == nil {
+		return nil, errors.New("job_stop tool is not initialised")
+	}
+	id, err := jobIDParam(params)
+	if err != nil {
+		return nil, err
+	}
+	reason := ""
+	if raw, ok := params["reason"]; ok && raw != nil {
+		if text, cerr := coerceString(raw); cerr == nil {
+			reason = strings.TrimSpace(text)
+		}
+	}
+
+	job, ok := t.owner.jobs.get(id)
+	if !ok {
+		return nil, fmt.Errorf("background job %s not found (already cleaned up or never started)", id)
+	}
+
+	status, _, _, _ := job.snapshot()
+	if status != bashJobRunning {
+		return &tool.ToolResult{
+			Success: true,
+			Output:  fmt.Sprintf("后台任务 %s 已结束（status=%s），无需停止。", id, status),
+		}, nil
+	}
+	job.stop()
+
+	status, _, _, _ = job.snapshot()
+	if status == bashJobRunning {
+		// 树杀后仍未退出：等待超时（极罕见，taskkill/kill 失败），如实报告。
+		return &tool.ToolResult{
+			Success: false,
+			Output:  fmt.Sprintf("已请求停止后台任务 %s，但进程在宽限期内未退出，稍后用 job_output 复核。", id),
+		}, nil
+	}
+
+	var bld strings.Builder
+	fmt.Fprintf(&bld, "已停止后台任务 %s。", id)
+	if reason != "" {
+		fmt.Fprintf(&bld, "原因：%s。", reason)
+	}
+	fmt.Fprintf(&bld, "已产出输出保留在 %s，可用 job_output 读取。", job.outputPath)
+	return &tool.ToolResult{Success: true, Output: bld.String()}, nil
+}

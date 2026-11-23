@@ -37,6 +37,7 @@ const (
 	Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked.
 	An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}.
 	A non-zero exit code is not a tool failure: the result returns normally with an "Exit code: N" note appended to the output (grep exit 1 = no match, diff exit 1 = differences, scripts use their own codes). Read the output and the note to decide what to do next; do not retry blindly. Timeouts and commands that fail to start are still reported as errors.
+	Set run_in_background to true for long-running commands (builds, watchers, training): the call returns a job_id immediately and the command keeps running; poll job_output for incremental output and stop it with job_stop.
 	`
 )
 
@@ -67,6 +68,10 @@ var bashSchema = &tool.JSONSchema{
 			"type":        "string",
 			"description": "Optional working directory relative to the sandbox root.",
 		},
+		"run_in_background": map[string]interface{}{
+			"type":        "boolean",
+			"description": "Run the command in the background: returns a job_id immediately; read incremental output with job_output and stop with job_stop. Background jobs ignore the default timeout unless timeout is set explicitly.",
+		},
 	},
 	Required: []string{"command"},
 }
@@ -81,6 +86,7 @@ type BashTool struct {
 
 	outputThresholdBytes int
 	diskLimitBytes       int64
+	jobs                 *bashJobRegistry
 	openPipes            func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error)
 }
 
@@ -101,6 +107,7 @@ func NewBashToolWithRoot(root string) *BashTool {
 
 		outputThresholdBytes: maxBashOutputLen,
 		diskLimitBytes:       bashDiskLimitFromEnv(),
+		jobs:                 newBashJobRegistry(),
 	}
 }
 
@@ -117,6 +124,7 @@ func NewBashToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *BashT
 
 		outputThresholdBytes: maxBashOutputLen,
 		diskLimitBytes:       bashDiskLimitFromEnv(),
+		jobs:                 newBashJobRegistry(),
 	}
 }
 
@@ -219,6 +227,12 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	timeout, err := b.resolveTimeout(params)
 	if err != nil {
 		return nil, err
+	}
+
+	// 后台执行：启动即返回 jobId，命令生命周期与主 runtime 绑定（Close 时
+	// 整树终止全部在跑 job），不受默认超时约束（显式传 timeout 才生效）。
+	if bashRunInBackground(params) {
+		return b.executeBackground(ctx, command, workdir, params)
 	}
 
 	execCtx := ctx
@@ -576,13 +590,13 @@ func (s *bashOutputSpool) Append(text string, isStderr bool) error {
 	return err
 }
 
-// watchDiskLimit 轮询两路输出落盘体量，超限即置 overflow 并整树终止命令
-// 止损；已产出内容留在临时文件，由 Finalize 拼合落盘后随错误报告路径。
-func (s *bashOutputSpool) watchDiskLimit(ctx context.Context, kill func(), limit int64) (stop func()) {
-	if s == nil || limit <= 0 {
+// watchFileLimit 轮询 files 落盘体量，合计超限即置 overflow 并调用 kill
+// 整树止损；已产出内容留在盘上由调用方收尾。返回 stop 供结束后停表。
+// Stat 只读元数据，不动共享打开描述的写偏移（fork 继承的 fd 不受干扰）。
+func watchFileLimit(ctx context.Context, files []*os.File, kill func(), limit int64, overflow *atomic.Bool) (stop func()) {
+	if limit <= 0 || overflow == nil {
 		return func() {}
 	}
-	stdout, stderr := s.stdoutFile, s.stderrFile
 	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
@@ -595,13 +609,16 @@ func (s *bashOutputSpool) watchDiskLimit(ctx context.Context, kill func(), limit
 				return
 			case <-ticker.C:
 				var total int64
-				for _, f := range []*os.File{stdout, stderr} {
+				for _, f := range files {
+					if f == nil {
+						continue
+					}
 					if info, err := f.Stat(); err == nil {
 						total += info.Size()
 					}
 				}
 				if total > limit {
-					s.overflow.Store(true)
+					overflow.Store(true)
 					if kill != nil {
 						kill()
 					}
@@ -612,6 +629,15 @@ func (s *bashOutputSpool) watchDiskLimit(ctx context.Context, kill func(), limit
 	}()
 	var once sync.Once
 	return func() { once.Do(func() { close(done) }) }
+}
+
+// watchDiskLimit 轮询两路输出落盘体量，超限即置 overflow 并整树终止命令
+// 止损；已产出内容留在临时文件，由 Finalize 拼合落盘后随错误报告路径。
+func (s *bashOutputSpool) watchDiskLimit(ctx context.Context, kill func(), limit int64) (stop func()) {
+	if s == nil {
+		return func() {}
+	}
+	return watchFileLimit(ctx, []*os.File{s.stdoutFile, s.stderrFile}, kill, limit, &s.overflow)
 }
 
 // cleanup 兜底：正常路径 Finalize 已关文件并删临时文件；这里覆盖未走到
