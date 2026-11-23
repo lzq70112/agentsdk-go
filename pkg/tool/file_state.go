@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 )
@@ -89,6 +90,42 @@ func (s *FileState) Guard(path string) error {
 		return fmt.Errorf("file has been modified since read, either by the user or by a linter. Read it again before attempting to write it: %s", path)
 	}
 	return nil
+}
+
+// StaleFiles 返回状态表中已观察、但当前指纹与磁盘不一致的文件（被外部改
+// 动或已删除——模型缓存的视图过期）。供 runtime 在 bash 执行前后 diff 出
+// "本次命令改了哪些已读文件"。未观察文件不列入；stat 出错（非不存在）时
+// 跳过该文件（不因权限等瞬时错误误报）。列表按路径排序，输出稳定。
+func (s *FileState) StaleFiles() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	paths := make([]string, 0, len(s.entries))
+	for path := range s.entries {
+		paths = append(paths, path)
+	}
+	entries := make(map[string]fileStateEntry, len(s.entries))
+	for path, entry := range s.entries {
+		entries[path] = entry
+	}
+	s.mu.Unlock()
+	sort.Strings(paths)
+
+	var stale []string
+	for _, path := range paths {
+		current, err := fingerprintOf(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				stale = append(stale, path)
+			}
+			continue
+		}
+		if !entries[path].fingerprint.equal(current) {
+			stale = append(stale, path)
+		}
+	}
+	return stale
 }
 
 // WithLock 在 path 的互斥锁内执行 fn，使"比对指纹→写入→更新记录"窗口对同

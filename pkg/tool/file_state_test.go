@@ -116,3 +116,56 @@ func TestFileStateWithLockSerializes(t *testing.T) {
 		t.Fatalf("expected all closures to run, got %d", counter)
 	}
 }
+
+// TestFileStateStaleFiles StaleFiles 列出"已观察但磁盘已变"的文件：外部
+// 改动与删除均算 stale，未观察文件与比对错误不列入——runtime 据此在 bash
+// 执行前后 diff 出"本次命令改了哪些已读文件"。
+func TestFileStateStaleFiles(t *testing.T) {
+	state := NewFileState()
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fingerprintOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Observe(path, fp, true)
+
+	// 未改动：无 stale。
+	if got := state.StaleFiles(); len(got) != 0 {
+		t.Fatalf("expected no stale files, got %v", got)
+	}
+
+	// 外部改动：列入 stale。
+	if err := os.WriteFile(path, []byte("v2-changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := state.StaleFiles()
+	if len(got) != 1 || got[0] != path {
+		t.Fatalf("expected [%s], got %v", path, got)
+	}
+
+	// 未观察的文件不列入。
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "b.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.StaleFiles(); len(got) != 1 {
+		t.Fatalf("expected unobserved files excluded, got %v", got)
+	}
+
+	// 文件被删除：也算 stale（模型缓存的更旧了）。
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	got = state.StaleFiles()
+	if len(got) != 1 || got[0] != path {
+		t.Fatalf("expected deleted file stale, got %v", got)
+	}
+
+	// nil 安全。
+	var nilState *FileState
+	if got := nilState.StaleFiles(); got != nil {
+		t.Fatalf("nil state must return nil, got %v", got)
+	}
+}

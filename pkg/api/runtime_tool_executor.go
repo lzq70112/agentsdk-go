@@ -227,7 +227,24 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			emit:      streamEmitFromContext(ctx),
 		})
 	}
+	// stale 文件提示：bash 执行前后对比会话文件状态表，本次命令改动了
+	// 已读文件时在结果附加重读注记（状态表在 runtime 层，bash 工具不感知；
+	// before 集合排除 bash 之前就已 stale 的文件，避免把旧账算到本次头上）。
+	watchStale := canonicalToolName(call.Name) == "bash" && t.fileState != nil
+	var staleBefore map[string]struct{}
+	if watchStale {
+		staleBefore = stalePathSet(t.fileState.StaleFiles())
+	}
 	result, err := t.executor.Execute(ctx, callSpec)
+	if watchStale {
+		if hint := staleFileHint(t.fileState.StaleFiles(), staleBefore); hint != "" && result != nil && result.Result != nil {
+			if result.Result.Output == "" {
+				result.Result.Output = hint
+			} else {
+				result.Result.Output += "\n" + hint
+			}
+		}
+	}
 	if err != nil {
 		runtimeLogger.warnf("[api:toolExec] tool=%s id=%s session=%s failed: %v", call.Name, call.ID, t.sessionID, err)
 	} else {
@@ -279,6 +296,33 @@ func toolCallResultContent(result *tool.CallResult, err error) string {
 		return result.Result.Output
 	}
 	return ""
+}
+
+func stalePathSet(paths []string) map[string]struct{} {
+	if len(paths) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		set[path] = struct{}{}
+	}
+	return set
+}
+
+// staleFileHint 对比 bash 执行前后的 stale 文件集合，为本次命令新改动的
+// 已读文件生成一行重读注记（文案与 FileState.Guard 的 stale 错误同族）；
+// 无命中返回空串（结果不附加任何内容）。
+func staleFileHint(after []string, before map[string]struct{}) string {
+	var changed []string
+	for _, path := range after {
+		if _, ok := before[path]; !ok {
+			changed = append(changed, path)
+		}
+	}
+	if len(changed) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Note: files read earlier were modified by this command: %s. Re-read them before further edits.", strings.Join(changed, ", "))
 }
 
 func coreToolUsePayload(call model.ToolCall) hooks.ToolUsePayload {
