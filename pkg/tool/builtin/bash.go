@@ -38,6 +38,7 @@ const (
 	An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}.
 	A non-zero exit code is not a tool failure: the result returns normally with an "Exit code: N" note appended to the output (grep exit 1 = no match, diff exit 1 = differences, scripts use their own codes). Read the output and the note to decide what to do next; do not retry blindly. Timeouts and commands that fail to start are still reported as errors.
 	Set run_in_background to true for long-running commands (builds, watchers, training): the call returns a job_id immediately and the command keeps running; poll job_output for incremental output and stop it with job_stop.
+	When the runtime enables promote-on-timeout, a foreground command that hits its timeout is promoted to a background job (returns a job_id and the output produced so far) instead of being killed.
 	`
 )
 
@@ -51,6 +52,10 @@ var (
 
 	// bashMaxDiskOutputEnv 覆盖磁盘输出上限（字节，正整数），无设置时用默认。
 	bashMaxDiskOutputEnv = "AGENTSDK_BASH_MAX_OUTPUT_BYTES"
+
+	// bashPromoteOnTimeoutEnv 开启前台超时转后台（"1"/"true"/"yes"/"on"），
+	// 默认关闭——宿主按需渐进启用，默认超时行为与历史版本一致。
+	bashPromoteOnTimeoutEnv = "AGENTSDK_BASH_PROMOTE_ON_TIMEOUT"
 )
 
 var bashSchema = &tool.JSONSchema{
@@ -86,6 +91,7 @@ type BashTool struct {
 
 	outputThresholdBytes int
 	diskLimitBytes       int64
+	promoteOnTimeout     bool
 	jobs                 *bashJobRegistry
 	openPipes            func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error)
 }
@@ -107,6 +113,7 @@ func NewBashToolWithRoot(root string) *BashTool {
 
 		outputThresholdBytes: maxBashOutputLen,
 		diskLimitBytes:       bashDiskLimitFromEnv(),
+		promoteOnTimeout:     bashPromoteOnTimeoutFromEnv(),
 		jobs:                 newBashJobRegistry(),
 	}
 }
@@ -124,6 +131,7 @@ func NewBashToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *BashT
 
 		outputThresholdBytes: maxBashOutputLen,
 		diskLimitBytes:       bashDiskLimitFromEnv(),
+		promoteOnTimeout:     bashPromoteOnTimeoutFromEnv(),
 		jobs:                 newBashJobRegistry(),
 	}
 }
@@ -175,6 +183,23 @@ func bashDiskLimitFromEnv() int64 {
 		return 0
 	}
 	return v
+}
+
+// SetPromoteOnTimeout 开启前台超时转后台：超时不杀树，命令转后台 job 继续
+// 跑并返回 jobId+已有输出（默认关闭，超时行为与现状一致）。
+func (b *BashTool) SetPromoteOnTimeout(enable bool) {
+	if b == nil {
+		return
+	}
+	b.promoteOnTimeout = enable
+}
+
+func bashPromoteOnTimeoutFromEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(bashPromoteOnTimeoutEnv))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // SetCommandLimits overrides the maximum command length (bytes) and argument count
@@ -233,6 +258,12 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	// 整树终止全部在跑 job），不受默认超时约束（显式传 timeout 才生效）。
 	if bashRunInBackground(params) {
 		return b.executeBackground(ctx, command, workdir, params)
+	}
+
+	// 超时转后台（默认关闭）：命令以后台 job 形态执行，同步等待到超时点——
+	// 超时不杀树而是转注册表继续跑，返回 jobId+已有输出。
+	if b.promoteOnTimeout && timeout > 0 {
+		return b.executeWithPromotion(ctx, command, workdir, timeout)
 	}
 
 	execCtx := ctx

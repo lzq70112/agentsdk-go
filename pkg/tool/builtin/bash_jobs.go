@@ -297,6 +297,132 @@ func (b *BashTool) ShutdownJobs() {
 	wg.Wait()
 }
 
+// executeWithPromotion 超时转后台（默认关闭）：命令以后台 job 形态启动，
+// 同步等待到超时点——超时不杀树而是转注册表继续跑，返回 jobId 与已产出
+// 输出；正常完成按前台语义收尾，调用方取消则终止命令（不转后台）。
+func (b *BashTool) executeWithPromotion(ctx context.Context, command, workdir string, timeout time.Duration) (*tool.ToolResult, error) {
+	job, err := b.startBackgroundJob(ctx, command, workdir, 0)
+	if err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+		return b.foregroundResultFromJob(job, timeout)
+	case <-ctx.Done():
+		job.stop()
+		text, path, readErr := jobForegroundOutput(job, b.effectiveOutputThresholdBytes())
+		if readErr != nil {
+			text, path = "", ""
+		}
+		data := map[string]interface{}{
+			"job_id":      job.id,
+			"duration_ms": time.Since(job.startedAt).Milliseconds(),
+			"timeout_ms":  timeout.Milliseconds(),
+		}
+		if path != "" {
+			data["output_file"] = path
+		}
+		return &tool.ToolResult{Success: false, Output: text, Data: data}, fmt.Errorf("command canceled: %w", ctx.Err())
+	case <-timer.C:
+		return b.promotedResult(job, timeout), nil
+	}
+}
+
+// foregroundResultFromJob job 在超时点前自然结束：按前台语义组装结果
+// （completed 非零退出附注解不算失败、failed 报错、stopped 如实报告）。
+func (b *BashTool) foregroundResultFromJob(job *bashJob, timeout time.Duration) (*tool.ToolResult, error) {
+	status, exitCode, errMsg, duration := job.snapshot()
+	text, path, readErr := jobForegroundOutput(job, b.effectiveOutputThresholdBytes())
+	if readErr != nil {
+		text, path = "", ""
+	}
+	data := map[string]interface{}{
+		"duration_ms": duration.Milliseconds(),
+		"timeout_ms":  timeout.Milliseconds(),
+		"exit_code":   exitCode,
+	}
+	if path != "" {
+		data["output_file"] = path
+	}
+	result := &tool.ToolResult{Output: text, Data: data}
+	switch status {
+	case bashJobCompleted:
+		result.Success = true
+		if exitCode > 0 {
+			result.Output = appendExitCodeNote(text, exitCode)
+		}
+		return result, nil
+	case bashJobFailed:
+		result.Success = false
+		return result, errors.New(errMsg)
+	default:
+		result.Success = false
+		return result, errors.New("command stopped before completion")
+	}
+}
+
+// promotedResult 超时点组装转后台结果：jobId+已产出输出（超阈值给头部
+// 预览并标注体量）+续读/停止指引，命令在注册表里继续跑。
+func (b *BashTool) promotedResult(job *bashJob, timeout time.Duration) *tool.ToolResult {
+	threshold := b.effectiveOutputThresholdBytes()
+	var preview string
+	var total int64
+	if f, err := os.Open(job.outputPath); err == nil {
+		data, readErr := io.ReadAll(io.LimitReader(f, int64(threshold)))
+		if readErr == nil {
+			preview = strings.TrimRight(string(data), "\r\n")
+		}
+		if info, statErr := f.Stat(); statErr == nil {
+			total = info.Size()
+		}
+		_ = bashFileClose(f)
+	}
+
+	var bld strings.Builder
+	fmt.Fprintf(&bld, "命令在 %s 超时，已转为后台任务继续运行：job_id=%s。", timeout, job.id)
+	if preview != "" {
+		if total > int64(threshold) {
+			fmt.Fprintf(&bld, "\n已产出输出（前 %d 字节，共 %d 字节）：\n%s", threshold, total, preview)
+		} else {
+			fmt.Fprintf(&bld, "\n已产出输出：\n%s", preview)
+		}
+	}
+	bld.WriteString("\n之后用 job_output 读取增量输出（cursor 续读），用 job_stop 停止。")
+	return &tool.ToolResult{
+		Success: true,
+		Output:  bld.String(),
+		Data: map[string]interface{}{
+			"job_id":                 job.id,
+			"promoted_to_background": true,
+			"output_file":            job.outputPath,
+		},
+	}
+}
+
+// jobForegroundOutput job 结束后的前台语义输出：体量超阈值给盘上引用，
+// 否则全文读回（尾部换行规整与 combineOutput 一致）。
+func jobForegroundOutput(job *bashJob, threshold int) (string, string, error) {
+	f, err := os.Open(job.outputPath)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", "", err
+	}
+	if info.Size() > int64(threshold) {
+		return formatBashOutputReference(job.outputPath), job.outputPath, nil
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", "", err
+	}
+	return strings.TrimRight(string(data), "\r\n"), "", nil
+}
+
 func bashRunInBackground(params map[string]interface{}) bool {
 	raw, ok := params["run_in_background"]
 	if !ok || raw == nil {
