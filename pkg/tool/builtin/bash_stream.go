@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -81,11 +82,16 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 		return nil, err
 	}
 
-	spool := newBashOutputSpool(ctx, b.effectiveOutputThresholdBytes())
+	sessionDir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(bashSessionID(ctx)))
+	spool := newBashOutputSpool(b.effectiveOutputThresholdBytes(), sessionDir)
+	defer spool.cleanup()
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start command: %w", err)
 	}
+
+	diskLimit := b.effectiveMaxDiskOutputBytes()
+	stopWatch := spool.watchDiskLimit(execCtx, func() { _ = bashKillProcessTree(cmd.Process) }, diskLimit)
 
 	readCtx, stopReads := context.WithCancel(execCtx)
 	defer stopReads()
@@ -131,6 +137,7 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	wg.Wait()
 	close(cancelWatcherDone)
 	waitErr := cmd.Wait()
+	stopWatch()
 
 	duration := time.Since(start)
 
@@ -163,6 +170,12 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 		Success: runErr == nil,
 		Output:  output,
 		Data:    data,
+	}
+
+	if spool.overflow.Load() {
+		// 磁盘上限触发：watcher 已整树终止命令，输出按失败处理并报告已
+		// 落盘路径（优先于超时/取消/非零退出判定——根因是输出失控）。
+		return result, fmt.Errorf("command output exceeded disk limit of %d bytes; persisted output: %s", diskLimit, outputFile)
 	}
 
 	if runErr != nil {

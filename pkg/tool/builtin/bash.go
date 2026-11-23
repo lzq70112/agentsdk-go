@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -27,6 +28,9 @@ const (
 	defaultBashTimeout = 10 * time.Minute
 	maxBashTimeout     = 60 * time.Minute
 	maxBashOutputLen   = 30000
+	// defaultBashMaxDiskOutput 磁盘输出上限：输出累计超限时杀树止损、已产出
+	// 内容保留在盘（对齐 comate 的 100MB 防炸盘保护），env 可覆盖。
+	defaultBashMaxDiskOutput = 100 * 1024 * 1024
 	bashDescript = `
 	Execute a bash command with a configurable timeout.
 	Prefer dedicated file tools (read/write/edit/glob/grep) over shell pipelines.
@@ -41,9 +45,11 @@ var (
 	bashFilepathAbs = filepath.Abs
 
 	bashFileClose = func(f *os.File) error { return f.Close() }
-	bashFileSeek  = func(f *os.File, offset int64, whence int) (int64, error) { return f.Seek(offset, whence) }
 
 	bashRandRead = rand.Read
+
+	// bashMaxDiskOutputEnv 覆盖磁盘输出上限（字节，正整数），无设置时用默认。
+	bashMaxDiskOutputEnv = "AGENTSDK_BASH_MAX_OUTPUT_BYTES"
 )
 
 var bashSchema = &tool.JSONSchema{
@@ -74,6 +80,7 @@ type BashTool struct {
 	timeout time.Duration
 
 	outputThresholdBytes int
+	diskLimitBytes       int64
 	openPipes            func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error)
 }
 
@@ -93,6 +100,7 @@ func NewBashToolWithRoot(root string) *BashTool {
 		timeout: defaultBashTimeout,
 
 		outputThresholdBytes: maxBashOutputLen,
+		diskLimitBytes:       bashDiskLimitFromEnv(),
 	}
 }
 
@@ -108,6 +116,7 @@ func NewBashToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *BashT
 		timeout: defaultBashTimeout,
 
 		outputThresholdBytes: maxBashOutputLen,
+		diskLimitBytes:       bashDiskLimitFromEnv(),
 	}
 }
 
@@ -124,6 +133,40 @@ func (b *BashTool) effectiveOutputThresholdBytes() int {
 		return maxBashOutputLen
 	}
 	return b.outputThresholdBytes
+}
+
+// SetMaxDiskOutputBytes 覆盖磁盘输出上限（字节，>0 生效；0 恢复默认来源）。
+// 输出累计超限时整树终止命令止损，已产出内容保留在盘随错误报告路径。
+func (b *BashTool) SetMaxDiskOutputBytes(limit int64) {
+	if b == nil {
+		return
+	}
+	b.diskLimitBytes = limit
+}
+
+func (b *BashTool) effectiveMaxDiskOutputBytes() int64 {
+	if b == nil {
+		return defaultBashMaxDiskOutput
+	}
+	if b.diskLimitBytes > 0 {
+		return b.diskLimitBytes
+	}
+	if v := bashDiskLimitFromEnv(); v > 0 {
+		return v
+	}
+	return defaultBashMaxDiskOutput
+}
+
+func bashDiskLimitFromEnv() int64 {
+	raw := strings.TrimSpace(os.Getenv(bashMaxDiskOutputEnv))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
 }
 
 // SetCommandLimits overrides the maximum command length (bytes) and argument count
@@ -210,12 +253,18 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	}
 	cmd.WaitDelay = 5 * time.Second
 
-	spool := newBashOutputSpool(ctx, b.effectiveOutputThresholdBytes())
+	sessionDir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(bashSessionID(ctx)))
+	spool := newBashOutputSpool(b.effectiveOutputThresholdBytes(), sessionDir)
+	defer spool.cleanup()
 	cmd.Stdout = spool.StdoutWriter()
 	cmd.Stderr = spool.StderrWriter()
 
+	diskLimit := b.effectiveMaxDiskOutputBytes()
+	stopWatch := spool.watchDiskLimit(execCtx, func() { _ = bashKillProcessTree(cmd.Process) }, diskLimit)
+
 	start := time.Now()
 	runErr := cmd.Run()
+	stopWatch()
 	duration := time.Since(start)
 
 	output, outputFile, spoolErr := spool.Finalize()
@@ -239,6 +288,12 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 		Success: runErr == nil,
 		Output:  output,
 		Data:    data,
+	}
+
+	if spool.overflow.Load() {
+		// 磁盘上限触发：watcher 已整树终止命令，输出按失败处理并报告已
+		// 落盘路径（优先于超时/取消/非零退出判定——根因是输出失控）。
+		return result, fmt.Errorf("command output exceeded disk limit of %d bytes; persisted output: %s", diskLimit, outputFile)
 	}
 
 	if runErr != nil {
@@ -443,179 +498,272 @@ func resolveRoot(dir string) string {
 
 type bashOutputSpool struct {
 	threshold  int
+	dir        string
 	outputPath string
-	stdout     *tool.SpoolWriter
-	stderr     *tool.SpoolWriter
+
+	stdoutFile *os.File
+	stderrFile *os.File
+	stdoutPath string
+	stderrPath string
+
+	initErr  error
+	overflow atomic.Bool
 }
 
-func newBashOutputSpool(ctx context.Context, threshold int) *bashOutputSpool {
-	sessionID := bashSessionID(ctx)
-	dir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(sessionID))
-	filename := bashOutputFilename()
-	outputPath := filepath.Join(dir, filename)
-
-	spool := &bashOutputSpool{
+// newBashOutputSpool 直写 fd：构造即建两路临时文件，stdout/stderr 由 exec
+// 直传（无 pipe、无 copy goroutine、零内存缓冲），磁盘上限保护因此成立。
+// 建档失败不报错、记入 initErr，由 Finalize 上抛进 data["spool_error"]。
+func newBashOutputSpool(threshold int, sessionDir string) *bashOutputSpool {
+	s := &bashOutputSpool{
 		threshold:  threshold,
-		outputPath: outputPath,
+		dir:        sessionDir,
+		outputPath: filepath.Join(sessionDir, bashOutputFilename()),
 	}
-	spool.stdout = tool.NewSpoolWriter(threshold, func() (io.WriteCloser, string, error) {
-		return openBashOutputFile(outputPath)
-	})
-	spool.stderr = tool.NewSpoolWriter(threshold, func() (io.WriteCloser, string, error) {
-		if err := ensureBashOutputDir(dir); err != nil {
-			return nil, "", err
-		}
-		f, err := os.CreateTemp(dir, "stderr-*.tmp")
-		if err != nil {
-			return nil, "", err
-		}
-		return f, f.Name(), nil
-	})
-	return spool
+	if err := ensureBashOutputDir(sessionDir); err != nil {
+		s.initErr = err
+		return s
+	}
+	stdout, err := os.CreateTemp(sessionDir, "stdout-*.tmp")
+	if err != nil {
+		s.initErr = err
+		return s
+	}
+	s.stdoutFile = stdout
+	s.stdoutPath = stdout.Name()
+	stderr, err := os.CreateTemp(sessionDir, "stderr-*.tmp")
+	if err != nil {
+		s.initErr = err
+		_ = bashFileClose(stdout)
+		_ = os.Remove(s.stdoutPath)
+		s.stdoutFile = nil
+		s.stdoutPath = ""
+		return s
+	}
+	s.stderrFile = stderr
+	s.stderrPath = stderr.Name()
+	return s
 }
 
-func (s *bashOutputSpool) StdoutWriter() io.Writer { return s.stdout }
-
-func (s *bashOutputSpool) StderrWriter() io.Writer { return s.stderr }
-
-func (s *bashOutputSpool) Append(text string, isStderr bool) error {
-	if isStderr {
-		_, err := s.stderr.WriteString(text)
-		return err
+// StdoutWriter/StderrWriter 返回 *os.File（exec 直传 fd）。未建档时退化为
+// io.Discard，输出丢弃但命令照常执行，错误经 data["spool_error"] 上报。
+func (s *bashOutputSpool) StdoutWriter() io.Writer {
+	if s == nil || s.stdoutFile == nil {
+		return io.Discard
 	}
-	_, err := s.stdout.WriteString(text)
+	return s.stdoutFile
+}
+
+func (s *bashOutputSpool) StderrWriter() io.Writer {
+	if s == nil || s.stderrFile == nil {
+		return io.Discard
+	}
+	return s.stderrFile
+}
+
+// Append 供 StreamExecute 逐行写入（Execute 走直写 fd 不经此方法）。
+func (s *bashOutputSpool) Append(text string, isStderr bool) error {
+	if s == nil {
+		return nil
+	}
+	f := s.stdoutFile
+	if isStderr {
+		f = s.stderrFile
+	}
+	if f == nil {
+		return nil
+	}
+	_, err := f.WriteString(text)
 	return err
 }
 
-func (s *bashOutputSpool) Finalize() (string, string, error) {
+// watchDiskLimit 轮询两路输出落盘体量，超限即置 overflow 并整树终止命令
+// 止损；已产出内容留在临时文件，由 Finalize 拼合落盘后随错误报告路径。
+func (s *bashOutputSpool) watchDiskLimit(ctx context.Context, kill func(), limit int64) (stop func()) {
+	if s == nil || limit <= 0 {
+		return func() {}
+	}
+	stdout, stderr := s.stdoutFile, s.stderrFile
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				var total int64
+				for _, f := range []*os.File{stdout, stderr} {
+					if info, err := f.Stat(); err == nil {
+						total += info.Size()
+					}
+				}
+				if total > limit {
+					s.overflow.Store(true)
+					if kill != nil {
+						kill()
+					}
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
+}
+
+// cleanup 兜底：正常路径 Finalize 已关文件并删临时文件；这里覆盖未走到
+// Finalize 的提前返回（如 cmd.Start 失败），防临时文件泄漏。
+func (s *bashOutputSpool) cleanup() {
+	if s == nil {
+		return
+	}
+	_ = s.closeFiles()
+	s.removeTempFiles()
+}
+
+// Finalize 按体量收尾：总量 ≤ threshold 读回合并文本（无引用）；超限或
+// overflow 流式拼合到 outputPath 返回引用。内容语义与内存版 combineOutput
+// 一致（去尾部换行、单换行分隔）。
+func (s *bashOutputSpool) Finalize() (output string, outputPath string, err error) {
 	if s == nil {
 		return "", "", nil
 	}
-	stdoutCloseErr := s.stdout.Close()
-	stderrCloseErr := s.stderr.Close()
-	closeErr := errors.Join(stdoutCloseErr, stderrCloseErr)
-
-	if s.stdout.Truncated() || s.stderr.Truncated() {
-		combined := combineOutput(s.stdout.String(), s.stderr.String())
-		return combined, "", closeErr
+	if s.initErr != nil {
+		return "", "", s.initErr
 	}
+	defer s.removeTempFiles()
+	defer func() { err = errors.Join(err, s.closeFiles()) }()
 
-	stdoutPath := s.stdout.Path()
-	stderrPath := s.stderr.Path()
-	defer func() {
-		if stderrPath == "" {
-			return
+	if s.overflow.Load() {
+		path, perr := s.persistCombined()
+		if perr != nil {
+			return "", "", perr
 		}
-		_ = os.Remove(stderrPath)
-	}()
-
-	if stdoutPath == "" && stderrPath == "" {
-		combined := combineOutput(s.stdout.String(), s.stderr.String())
-		if len(combined) <= s.threshold {
-			return combined, "", closeErr
-		}
-		if err := ensureBashOutputDir(filepath.Dir(s.outputPath)); err != nil {
-			return combined, "", errors.Join(closeErr, err)
-		}
-		if err := os.WriteFile(s.outputPath, []byte(combined), 0o600); err != nil {
-			return combined, "", errors.Join(closeErr, err)
-		}
-		return formatBashOutputReference(s.outputPath), s.outputPath, closeErr
+		return formatBashOutputReference(path), path, nil
 	}
 
-	if stdoutPath == "" {
-		if err := ensureBashOutputDir(filepath.Dir(s.outputPath)); err != nil {
-			combined := combineOutput(s.stdout.String(), s.stderr.String())
-			return combined, "", errors.Join(closeErr, err)
+	if s.totalSize() <= int64(s.threshold) {
+		stdoutText, rerr := s.readAll(s.stdoutFile)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		out, err := os.OpenFile(s.outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-		if err != nil {
-			combined := combineOutput(s.stdout.String(), s.stderr.String())
-			return combined, "", errors.Join(closeErr, err)
+		stderrText, rerr := s.readAll(s.stderrFile)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		if err := writeCombinedOutput(out, s.stdout.String(), stderrPath, s.stderr.String()); err != nil {
-			_ = bashFileClose(out)
-			return "", "", errors.Join(closeErr, err)
-		}
-		if err := bashFileClose(out); err != nil {
-			return "", "", errors.Join(closeErr, err)
-		}
-		return formatBashOutputReference(s.outputPath), s.outputPath, closeErr
+		return combineOutput(stdoutText, stderrText), "", nil
 	}
 
-	out, err := os.OpenFile(s.outputPath, os.O_RDWR, 0)
-	if err != nil {
-		return "", "", errors.Join(closeErr, err)
+	path, perr := s.persistCombined()
+	if perr != nil {
+		return "", "", perr
 	}
-	stdoutLen, err := trimRightNewlinesInFile(out)
-	if err != nil {
-		_ = bashFileClose(out)
-		return "", "", errors.Join(closeErr, err)
-	}
-	if err := appendStderr(out, stdoutLen, stderrPath, s.stderr.String()); err != nil {
-		_ = bashFileClose(out)
-		return "", "", errors.Join(closeErr, err)
-	}
-	if err := bashFileClose(out); err != nil {
-		return "", "", errors.Join(closeErr, err)
-	}
-	return formatBashOutputReference(s.outputPath), s.outputPath, closeErr
+	return formatBashOutputReference(path), path, nil
 }
 
-func writeCombinedOutput(out *os.File, stdoutText, stderrPath, stderrText string) error {
-	stdoutTrim := strings.TrimRight(stdoutText, "\r\n")
-	if stdoutTrim != "" {
-		if _, err := out.WriteString(stdoutTrim); err != nil {
-			return err
+func (s *bashOutputSpool) closeFiles() error {
+	var errs []error
+	for _, f := range []*os.File{s.stdoutFile, s.stderrFile} {
+		if f == nil {
+			continue
+		}
+		if err := bashFileClose(f); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return appendStderr(out, int64(len(stdoutTrim)), stderrPath, stderrText)
+	s.stdoutFile = nil
+	s.stderrFile = nil
+	return errors.Join(errs...)
 }
 
-func appendStderr(out *os.File, stdoutLen int64, stderrPath, stderrText string) error {
-	stderrTrim := strings.TrimRight(stderrText, "\r\n")
-	hasStderr := stderrTrim != "" || stderrPath != ""
-	if !hasStderr {
-		return nil
+func (s *bashOutputSpool) removeTempFiles() {
+	for _, path := range []string{s.stdoutPath, s.stderrPath} {
+		if path != "" {
+			_ = os.Remove(path)
+		}
 	}
-	stderrLen := int64(len(stderrTrim))
-	if stderrPath != "" {
-		f, err := os.Open(stderrPath)
-		if err != nil {
-			return err
+}
+
+func (s *bashOutputSpool) totalSize() int64 {
+	var total int64
+	for _, f := range []*os.File{s.stdoutFile, s.stderrFile} {
+		if f == nil {
+			continue
 		}
-		defer func() { _ = bashFileClose(f) }()
-		size, err := trimmedFileSize(f)
-		if err != nil {
-			return err
+		if info, err := f.Stat(); err == nil {
+			total += info.Size()
 		}
-		stderrLen = size
-		if _, err := bashFileSeek(f, 0, io.SeekStart); err != nil {
-			return err
-		}
-		if stdoutLen > 0 && stderrLen > 0 {
-			if _, err := out.WriteString("\n"); err != nil {
-				return err
-			}
-		}
-		if stderrLen > 0 {
-			if _, err := io.CopyN(out, f, stderrLen); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
-	if stdoutLen > 0 && stderrLen > 0 {
+	return total
+}
+
+func (s *bashOutputSpool) readAll(f *os.File) (string, error) {
+	if f == nil {
+		return "", nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (s *bashOutputSpool) persistCombined() (string, error) {
+	if err := ensureBashOutputDir(s.dir); err != nil {
+		return "", err
+	}
+	out, err := os.OpenFile(s.outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", err
+	}
+	perr := s.writeCombined(out)
+	cerr := bashFileClose(out)
+	if perr != nil || cerr != nil {
+		return "", errors.Join(perr, cerr)
+	}
+	return s.outputPath, nil
+}
+
+// writeCombined 流式拼合：stdout 去尾换行 + 单换行分隔 + stderr 去尾换行，
+// 全程 io.CopyN 不经内存（体量可达磁盘上限量级）。
+func (s *bashOutputSpool) writeCombined(out *os.File) error {
+	stdoutSize, err := trimmedFileSize(s.stdoutFile)
+	if err != nil {
+		return err
+	}
+	stderrSize, err := trimmedFileSize(s.stderrFile)
+	if err != nil {
+		return err
+	}
+	if stdoutSize > 0 {
+		if _, err := copyFrom(out, s.stdoutFile, stdoutSize); err != nil {
+			return err
+		}
+	}
+	if stdoutSize > 0 && stderrSize > 0 {
 		if _, err := out.WriteString("\n"); err != nil {
 			return err
 		}
 	}
-	if stderrLen > 0 {
-		if _, err := out.WriteString(stderrTrim); err != nil {
+	if stderrSize > 0 {
+		if _, err := copyFrom(out, s.stderrFile, stderrSize); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func copyFrom(out *os.File, src *os.File, size int64) (int64, error) {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	return io.CopyN(out, src, size)
 }
 
 func bashSessionID(ctx context.Context) string {
@@ -693,18 +841,6 @@ func ensureBashOutputDir(dir string) error {
 	return os.MkdirAll(dir, 0o700)
 }
 
-func openBashOutputFile(path string) (*os.File, string, error) {
-	dir := filepath.Dir(path)
-	if err := ensureBashOutputDir(dir); err != nil {
-		return nil, "", err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, "", err
-	}
-	return f, path, nil
-}
-
 func formatBashOutputReference(path string) string {
 	return fmt.Sprintf("[Output saved to: %s]", path)
 }
@@ -747,23 +883,6 @@ func trimmedFileSize(f *os.File) (int64, error) {
 			break
 		}
 		offset -= readSize
-	}
-	return trimmed, nil
-}
-
-func trimRightNewlinesInFile(f *os.File) (int64, error) {
-	if f == nil {
-		return 0, nil
-	}
-	trimmed, err := trimmedFileSize(f)
-	if err != nil {
-		return 0, err
-	}
-	if err := f.Truncate(trimmed); err != nil {
-		return 0, err
-	}
-	if _, err := bashFileSeek(f, trimmed, io.SeekStart); err != nil {
-		return 0, err
 	}
 	return trimmed, nil
 }

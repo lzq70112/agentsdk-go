@@ -1,165 +1,169 @@
 package toolbuiltin
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
-func TestBashOutputSpoolFinalizeTruncated(t *testing.T) {
-	stdout := tool.NewSpoolWriter(2, nil)
-	_, _ = stdout.WriteString("a")
-	_, _ = stdout.WriteString("bc")
-	stderr := tool.NewSpoolWriter(2, nil)
-	_, _ = stderr.WriteString("x")
-
-	spool := &bashOutputSpool{
-		threshold:  10,
-		outputPath: filepath.Join(t.TempDir(), "out.txt"),
-		stdout:     stdout,
-		stderr:     stderr,
-	}
-	out, path, err := spool.Finalize()
-	if err == nil {
-		t.Fatalf("expected close error for truncated spool")
-	}
-	if path != "" {
-		t.Fatalf("expected empty path for truncated spool, got %q", path)
-	}
-	if out == "" {
-		t.Fatalf("expected combined output")
-	}
-}
-
+// TestBashOutputSpoolFinalizeCombinedInMemory 小输出读回合并文本、无引用、
+// 临时文件删净——直写 fd 重构的核心行为契约。
 func TestBashOutputSpoolFinalizeCombinedInMemory(t *testing.T) {
-	stdout := tool.NewSpoolWriter(100, nil)
-	_, _ = stdout.WriteString("hello")
-	stderr := tool.NewSpoolWriter(100, nil)
-	_, _ = stderr.WriteString("world")
-
-	spool := &bashOutputSpool{
-		threshold:  50,
-		outputPath: filepath.Join(t.TempDir(), "out.txt"),
-		stdout:     stdout,
-		stderr:     stderr,
+	spool := newBashOutputSpool(50, t.TempDir())
+	if spool.initErr != nil {
+		t.Fatalf("init: %v", spool.initErr)
 	}
+	if _, err := spool.stdoutFile.WriteString("hello\n"); err != nil {
+		t.Fatalf("write stdout: %v", err)
+	}
+	if _, err := spool.stderrFile.WriteString("world\n"); err != nil {
+		t.Fatalf("write stderr: %v", err)
+	}
+
 	out, path, err := spool.Finalize()
 	if err != nil {
-		t.Fatalf("unexpected finalize error: %v", err)
+		t.Fatalf("finalize: %v", err)
 	}
 	if path != "" {
 		t.Fatalf("expected no output file, got %q", path)
 	}
-	if !strings.Contains(out, "hello") || !strings.Contains(out, "world") {
+	if out != "hello\nworld" {
 		t.Fatalf("unexpected output %q", out)
 	}
+	assertNoTempFiles(t, spool.dir)
 }
 
-func TestBashOutputSpoolFinalizeWritesFile(t *testing.T) {
-	stdout := tool.NewSpoolWriter(100, nil)
-	_, _ = stdout.WriteString("hello")
-
-	tmp := t.TempDir()
-	outPath := filepath.Join(tmp, "out.txt")
-	spool := &bashOutputSpool{
-		threshold:  2,
-		outputPath: outPath,
-		stdout:     stdout,
-		stderr:     tool.NewSpoolWriter(100, nil),
+func TestBashOutputSpoolFinalizePersistsLargeOutput(t *testing.T) {
+	spool := newBashOutputSpool(2, t.TempDir())
+	if _, err := spool.stdoutFile.WriteString("hello"); err != nil {
+		t.Fatalf("write stdout: %v", err)
 	}
+	if _, err := spool.stderrFile.WriteString("stderr-line\n"); err != nil {
+		t.Fatalf("write stderr: %v", err)
+	}
+
 	out, path, err := spool.Finalize()
 	if err != nil {
-		t.Fatalf("finalize error: %v", err)
+		t.Fatalf("finalize: %v", err)
 	}
-	if path == "" || path != outPath {
-		t.Fatalf("expected output path %q, got %q", outPath, path)
+	if path != spool.outputPath {
+		t.Fatalf("expected output path %q, got %q", spool.outputPath, path)
 	}
 	if !strings.Contains(out, "Output saved") {
 		t.Fatalf("expected output reference, got %q", out)
 	}
-	if _, err := os.Stat(outPath); err != nil {
-		t.Fatalf("expected output file: %v", err)
-	}
-}
-
-func TestBashOutputSpoolFinalizeStderrFileOnly(t *testing.T) {
-	tmp := t.TempDir()
-	outPath := filepath.Join(tmp, "combined.txt")
-
-	stdout := tool.NewSpoolWriter(100, nil)
-	_, _ = stdout.WriteString("out")
-
-	stderr := tool.NewSpoolWriter(1, func() (io.WriteCloser, string, error) {
-		f, err := os.CreateTemp(tmp, "stderr-*.tmp")
-		if err != nil {
-			return nil, "", err
-		}
-		return f, f.Name(), nil
-	})
-	_, _ = stderr.WriteString("stderr-line")
-
-	spool := &bashOutputSpool{
-		threshold:  10,
-		outputPath: outPath,
-		stdout:     stdout,
-		stderr:     stderr,
-	}
-	out, path, err := spool.Finalize()
-	if err != nil {
-		t.Fatalf("finalize error: %v", err)
-	}
-	if path == "" || path != outPath {
-		t.Fatalf("expected output path %q, got %q", outPath, path)
-	}
-	if !strings.Contains(out, "Output saved") {
-		t.Fatalf("expected output reference")
-	}
-	if _, err := os.Stat(outPath); err != nil {
-		t.Fatalf("expected output file: %v", err)
-	}
-}
-
-func TestBashOutputSpoolFinalizeStdoutFile(t *testing.T) {
-	tmp := t.TempDir()
-	outPath := filepath.Join(tmp, "stdout.txt")
-
-	stdout := tool.NewSpoolWriter(1, func() (io.WriteCloser, string, error) {
-		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-		if err != nil {
-			return nil, "", err
-		}
-		return f, outPath, nil
-	})
-	_, _ = stdout.WriteString("stdout-line")
-
-	stderr := tool.NewSpoolWriter(100, nil)
-	_, _ = stderr.WriteString("stderr")
-
-	spool := &bashOutputSpool{
-		threshold:  10,
-		outputPath: outPath,
-		stdout:     stdout,
-		stderr:     stderr,
-	}
-	out, path, err := spool.Finalize()
-	if err != nil {
-		t.Fatalf("finalize error: %v", err)
-	}
-	if path == "" || path != outPath {
-		t.Fatalf("expected output path %q, got %q", outPath, path)
-	}
-	if !strings.Contains(out, "Output saved") {
-		t.Fatalf("expected output reference")
-	}
-	data, err := os.ReadFile(outPath)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read output: %v", err)
 	}
-	if !strings.Contains(string(data), "stdout-line") {
-		t.Fatalf("expected stdout in file")
+	if string(data) != "hello\nstderr-line" {
+		t.Fatalf("unexpected combined content %q", string(data))
+	}
+	assertNoTempFiles(t, spool.dir)
+}
+
+func TestBashOutputSpoolFinalizeStderrOnly(t *testing.T) {
+	spool := newBashOutputSpool(10, t.TempDir())
+	if _, err := spool.stderrFile.WriteString("stderr-line\n"); err != nil {
+		t.Fatalf("write stderr: %v", err)
+	}
+
+	out, path, err := spool.Finalize()
+	if err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if path == "" || !strings.Contains(out, "Output saved") {
+		t.Fatalf("expected persisted reference, got out=%q path=%q", out, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	// stdout 为空时不得有前导分隔符。
+	if string(data) != "stderr-line" {
+		t.Fatalf("expected stderr-only content, got %q", string(data))
+	}
+}
+
+func TestBashOutputSpoolFinalizeOverflowPersists(t *testing.T) {
+	spool := newBashOutputSpool(10, t.TempDir())
+	if _, err := spool.stdoutFile.WriteString("out\n"); err != nil {
+		t.Fatalf("write stdout: %v", err)
+	}
+	spool.overflow.Store(true)
+
+	out, path, err := spool.Finalize()
+	if err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if path == "" || !strings.Contains(out, "Output saved") {
+		t.Fatalf("expected persisted reference on overflow, got out=%q path=%q", out, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if string(data) != "out" {
+		t.Fatalf("unexpected content %q", string(data))
+	}
+}
+
+// initErr 契约：建档失败不报工具错误，Finalize 上抛错误进 data["spool_error"]。
+func TestBashOutputSpoolFinalizeInitError(t *testing.T) {
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	spool := newBashOutputSpool(10, blocker)
+	if spool.initErr == nil {
+		t.Fatal("expected initErr when session dir is not a directory")
+	}
+	if spool.stdoutFile != nil || spool.stderrFile != nil {
+		t.Fatal("expected no temp files on init error")
+	}
+	if _, _, err := spool.Finalize(); err == nil {
+		t.Fatal("expected finalize error to surface initErr")
+	}
+}
+
+// Append 供 StreamExecute 逐行写入：直写临时文件，Finalize 语义与直写路径一致。
+func TestBashOutputSpoolAppendWritesFiles(t *testing.T) {
+	spool := newBashOutputSpool(3, t.TempDir())
+	if err := spool.Append("hello", false); err != nil {
+		t.Fatalf("append stdout: %v", err)
+	}
+	if err := spool.Append("oops", true); err != nil {
+		t.Fatalf("append stderr: %v", err)
+	}
+
+	out, path, err := spool.Finalize()
+	if err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if path == "" || !strings.Contains(out, "Output saved") {
+		t.Fatalf("expected persisted reference, got out=%q path=%q", out, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if string(data) != "hello\noops" {
+		t.Fatalf("unexpected content %q", string(data))
+	}
+}
+
+func assertNoTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("temp file left behind: %s", entry.Name())
+		}
 	}
 }
