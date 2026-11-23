@@ -30,6 +30,8 @@ const (
 	bashDescript = `
 	Execute a bash command with a configurable timeout.
 	Prefer dedicated file tools (read/write/edit/glob/grep) over shell pipelines.
+	Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked.
+	An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}.
 	A non-zero exit code is not a tool failure: the result returns normally with an "Exit code: N" note appended to the output (grep exit 1 = no match, diff exit 1 = differences, scripts use their own codes). Read the output and the note to decide what to do next; do not retry blindly. Timeouts and commands that fail to start are still reported as errors.
 	`
 )
