@@ -198,6 +198,16 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	cmd.Env = bashChildEnv(os.Environ())
 	cmd.Dir = workdir
 
+	// 超时/取消整树终止：Cancel 钩子对整组（Unix 进程组）或整树（Windows
+	// taskkill /T）终止 bash 及其全部后代；WaitDelay 兜底树杀未竟的场景——
+	// 后代继承的管道写端不再挂死 Wait。软杀宽限期内 Wait 正常等待组退出。
+	bashConfigureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		_ = bashKillProcessTree(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+
 	spool := newBashOutputSpool(ctx, b.effectiveOutputThresholdBytes())
 	cmd.Stdout = spool.StdoutWriter()
 	cmd.Stderr = spool.StderrWriter()
@@ -230,7 +240,13 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	}
 
 	if runErr != nil {
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		if execCtx.Err() != nil {
+			// 超时与用户取消按失败处理（树杀已完成，无残留进程）；强杀产生
+			// 的非零退出码/信号不得落入下方非零退出语义，否则取消会被当成
+			// 正常结果返回。WaitDelay 兜底触发的 ErrWaitDelay 同理归入此路径。
+			if errors.Is(execCtx.Err(), context.Canceled) {
+				return result, fmt.Errorf("command canceled: %w", execCtx.Err())
+			}
 			return result, fmt.Errorf("command timeout after %s", timeout)
 		}
 		// 非零退出码全量统一（对齐 Claude Code）：POSIX 的非零只表示「有话
