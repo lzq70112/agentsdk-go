@@ -21,6 +21,7 @@ import (
 	"github.com/lzq70112/agentsdk-go/pkg/middleware"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
+	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
@@ -94,6 +95,48 @@ type BashTool struct {
 	promoteOnTimeout     bool
 	jobs                 *bashJobRegistry
 	openPipes            func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error)
+	// childEnvAllowlist 非空时 bash 子进程环境按名单过滤（nil/空 = 全量继承）。
+	childEnvAllowlist []string
+}
+
+// SetCommandAllowlist 设置 bash 命令白名单。语义：
+//   - nil（未配置）= 不启用白名单，命令校验保持旧行为（灰度期兜底）；
+//   - 非空（含空切片）= 启用，命令必须命中至少一条模式（段级全命中）才放行，
+//     空切片即全禁。
+//
+// 模式语法与 permissions.deny 的 Bash selector 一致（"dws:*" 前缀 /
+// "docker ps" 精确 / "docker * ps" 通配），匹配语义见 pkg/shellmatch。
+// 启用后引号外的命令替换/进程替换（$(..)/`..`/<(..)）与变量间接执行恒拒绝。
+func (b *BashTool) SetCommandAllowlist(patterns []string) {
+	if b == nil || b.validator == nil {
+		return
+	}
+	b.validator.SetAllowlist(patterns)
+}
+
+// SetChildEnvAllowlist 设置 bash 子进程环境白名单：非空时子进程环境仅保留
+// 名单内变量（外加系统必需项），封死模型经 printenv/env 直读宿主凭据的通道；
+// nil/空 = 保持旧行为（全量继承宿主环境）。运行期设置对后续命令生效。
+func (b *BashTool) SetChildEnvAllowlist(names []string) {
+	if b == nil {
+		return
+	}
+	filtered := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.ToUpper(strings.TrimSpace(n))
+		if n != "" {
+			filtered = append(filtered, n)
+		}
+	}
+	b.childEnvAllowlist = filtered
+}
+
+// childEnv 按白名单配置构造子进程环境：未配置时全量继承，配置时过滤。
+func (b *BashTool) childEnv(env []string) []string {
+	if b == nil {
+		return bashChildEnv(env, nil)
+	}
+	return bashChildEnv(env, b.childEnvAllowlist)
 }
 
 // NewBashTool builds a BashTool rooted at the current directory.
@@ -285,7 +328,7 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	// 搜 bash（WSL stub 陷阱）。解析结果进程级缓存，此处调用零成本。
 	bashPath, _ := ResolveBashExecutable()
 	cmd := exec.CommandContext(execCtx, bashPath, scriptPath)
-	cmd.Env = bashChildEnv(os.Environ())
+	cmd.Env = b.childEnv(os.Environ())
 	cmd.Dir = workdir
 
 	// 超时/取消整树终止：Cancel 钩子对整组（Unix 进程组）或整树（Windows
@@ -950,6 +993,10 @@ type bashCommandValidator struct {
 	maxCommandBytes int
 	maxArgs         int
 	allowShellMeta  bool
+	// allowPatterns 命令白名单（nil = 未启用；非 nil 空 = 全禁）。
+	// 编译好的 shellmatch.Pattern，Validate 时所有段必须命中至少一条。
+	allowPatterns []shellmatch.Pattern
+	allowEnabled  bool
 }
 
 func newBashCommandValidator() *bashCommandValidator {
@@ -958,6 +1005,25 @@ func newBashCommandValidator() *bashCommandValidator {
 		maxArgs:         512,
 		allowShellMeta:  false,
 	}
+}
+
+// SetAllowlist 编译并装载命令白名单。nil = 关闭白名单；非 nil（含空切片）
+// = 启用，空切片即全禁。
+func (v *bashCommandValidator) SetAllowlist(patterns []string) {
+	if v == nil {
+		return
+	}
+	compiled := make([]shellmatch.Pattern, 0, len(patterns))
+	for _, p := range patterns {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			compiled = append(compiled, shellmatch.Compile(p))
+		}
+	}
+	v.mu.Lock()
+	v.allowPatterns = compiled
+	v.allowEnabled = patterns != nil
+	v.mu.Unlock()
 }
 
 func (v *bashCommandValidator) SetMaxCommandBytes(n int) {
@@ -1000,6 +1066,8 @@ func (v *bashCommandValidator) Validate(input string) error {
 	maxBytes := v.maxCommandBytes
 	maxArgs := v.maxArgs
 	allowMeta := v.allowShellMeta
+	allowPatterns := v.allowPatterns
+	allowEnabled := v.allowEnabled
 	v.mu.RUnlock()
 
 	if maxBytes > 0 && len(cmd) > maxBytes {
@@ -1031,7 +1099,52 @@ func (v *bashCommandValidator) Validate(input string) error {
 		return fmt.Errorf("bash: too many arguments (%d)", len(args))
 	}
 
+	// 命令白名单（allow 语义）：启用时所有段必须命中至少一条模式。
+	// 段切分/环境前缀剥离/间接执行检测由 shellmatch 统一处理（与
+	// permissions.deny 共用同一匹配器）。
+	if allowEnabled && !bashAllowlistMatches(cmd, allowPatterns) {
+		return fmt.Errorf("bash: command not in allowlist: %q", firstLine(cmd))
+	}
+
 	return nil
+}
+
+// bashAllowlistMatches 报告命令是否命中白名单：所有段命中至少一条模式才放行。
+func bashAllowlistMatches(cmd string, patterns []shellmatch.Pattern) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	segs := shellmatch.SplitSegments(cmd)
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		if strings.TrimSpace(shellmatch.StripEnvPrefixes(seg)) == "" {
+			continue
+		}
+		if shellmatch.HasIndirectExecution(seg) {
+			return false
+		}
+		matched := false
+		for _, p := range patterns {
+			if p.MatchSegment(seg) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// firstLine 取命令首行用于错误信息（多行脚本不整段回显）。
+func firstLine(cmd string) string {
+	if i := strings.IndexAny(cmd, "\r\n"); i >= 0 {
+		return cmd[:i]
+	}
+	return cmd
 }
 
 func containsControlNonWhitespace(s string) bool {

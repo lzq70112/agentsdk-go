@@ -50,15 +50,57 @@ func appendExitCodeNote(output string, exitCode int) string {
 	return trimmed + "\n" + note
 }
 
-// bashChildEnv 构造 bash 子进程环境：继承宿主全部变量，并保证
-// PYTHONIOENCODING=utf-8（setdefault 语义：环境里已有该变量时不覆盖用户
-// 显式设置）。中文 Windows（ACP 936）下 python print 中文默认乱码；在环境
-// 层兜底，让所有经 bash 执行的 python 脚本免掉每次的编码前处理。
-func bashChildEnv(env []string) []string {
+// bashChildEnv 构造 bash 子进程环境。allowlist 非空时按名单过滤：仅保留
+// 名单内变量 + 系统必需项（PATH/HOME/SYSTEMROOT/SYSTEMDRIVE/COMSPEC/PATHEXT/
+// TMP/TEMP/USERNAME/USERPROFILE/MSYSTEM），其余宿主变量（.env 注入的凭据等）
+// 不进子进程——封死模型经 printenv/env 直读宿主凭据的通道。PYTHONIOENCODING
+// 恒为 setdefault 语义（环境已有不覆盖）：中文 Windows（ACP 936）下 python
+// print 中文默认乱码，在环境层兜底。
+func bashChildEnv(env []string, allowlist []string) []string {
+	if len(allowlist) > 0 {
+		env = filterEnvByAllowlist(env, allowlist)
+	}
 	for _, entry := range env {
 		if strings.HasPrefix(entry, "PYTHONIOENCODING=") {
 			return env
 		}
 	}
 	return append(env, "PYTHONIOENCODING=utf-8")
+}
+
+// bashSystemEnvFloor 是白名单模式下始终保留的系统必需变量：缺了它们 bash
+// 启动（MSYSTEM/PATH）、子进程解析可执行文件（PATHEXT/COMSPEC）、读临时目录
+// （TMP/TEMP）与用户目录（HOME/USERPROFILE）都会退化。名单由宿主按业务补充。
+var bashSystemEnvFloor = map[string]struct{}{
+	"PATH":        {},
+	"HOME":        {},
+	"SYSTEMROOT":  {},
+	"SYSTEMDRIVE": {},
+	"COMSPEC":     {},
+	"PATHEXT":     {},
+	"TMP":         {},
+	"TEMP":        {},
+	"USERNAME":    {},
+	"USERPROFILE": {},
+	"MSYSTEM":     {},
+	"LANG":        {},
+	"LC_ALL":      {},
+}
+
+func filterEnvByAllowlist(env, allowlist []string) []string {
+	allowed := make(map[string]struct{}, len(allowlist)+len(bashSystemEnvFloor))
+	for name := range bashSystemEnvFloor {
+		allowed[name] = struct{}{}
+	}
+	for _, name := range allowlist {
+		allowed[strings.ToUpper(strings.TrimSpace(name))] = struct{}{}
+	}
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, ok := allowed[strings.ToUpper(key)]; ok {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }

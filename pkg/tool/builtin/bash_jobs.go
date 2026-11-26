@@ -216,7 +216,7 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 	}
 
 	cmd := exec.CommandContext(jobCtx, bashPath, scriptPath)
-	cmd.Env = bashChildEnv(os.Environ())
+	cmd.Env = b.childEnv(os.Environ())
 	cmd.Dir = workdir
 	// 超时/停止整树终止 + WaitDelay 兜底，与前台 Execute 同一套语义。
 	bashConfigureProcessGroup(cmd)

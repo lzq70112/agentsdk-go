@@ -1,8 +1,9 @@
 package api
 
 import (
-	"regexp"
 	"strings"
+
+	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
 )
 
 // denyKind 枚举 permissions.deny 规则的四种形态。
@@ -17,13 +18,13 @@ const (
 
 // denyRule 是一条已编译的 deny 规则。selector 规则只对 bash 工具生效
 // （匹配 params["command"]），其余工具仅支持裸工具名规则。
+// 段切分/前缀剥离/通配编译等 shell 语义委托给 pkg/shellmatch（与 bash
+// 命令白名单共用同一实现，避免两套匹配器语义漂移）。
 type denyRule struct {
-	raw    string
-	tool   string // canonical（小写）工具名
-	kind   denyKind
-	prefix string // denyPrefix 时的命令前缀（含 xargs 变体）
-	exact  string // denyExact 时的归一化命令
-	re     *regexp.Regexp
+	raw     string
+	tool    string // canonical（小写）工具名
+	kind    denyKind
+	pattern shellmatch.Pattern
 }
 
 // compileDenyRules 把 deny 规则字符串编译为可匹配形式，返回无法执行的规则
@@ -54,30 +55,24 @@ func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []stri
 			unenforceable = append(unenforceable, rule)
 			continue
 		}
-		compiled = append(compiled, compileBashDenyRule(rule, target))
+		compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyKindFor(target), pattern: shellmatch.Compile(target)})
 	}
 	return compiled, unenforceable
 }
 
-func compileBashDenyRule(raw, target string) denyRule {
+func denyKindFor(target string) denyKind {
 	switch {
 	case strings.HasSuffix(target, ":*"):
-		prefix := strings.TrimSpace(strings.TrimSuffix(target, ":*"))
-		return denyRule{raw: raw, tool: "bash", kind: denyPrefix, prefix: prefix}
+		return denyPrefix
 	case strings.ContainsRune(target, '*'):
-		pattern := "^" + regexp.QuoteMeta(normalizeCommand(target)) + "$"
-		pattern = strings.ReplaceAll(pattern, `\*`, ".*")
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return denyRule{raw: raw, tool: "bash", kind: denyWildcard}
-		}
-		return denyRule{raw: raw, tool: "bash", kind: denyWildcard, re: re}
+		return denyWildcard
 	default:
-		return denyRule{raw: raw, tool: "bash", kind: denyExact, exact: normalizeCommand(target)}
+		return denyExact
 	}
 }
 
 // matchDeny 返回命中的规则原文。命中即拒：deny 是安全边界，宁可多拒。
+// deny 语义 = 任一段命中即整体拒绝（bashSegmentMatches）。
 func matchDeny(rules []denyRule, toolName string, params map[string]any) (string, bool) {
 	if len(rules) == 0 {
 		return "", false
@@ -110,106 +105,16 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any) (string
 
 // bashSegmentMatches 把命令按顶层分隔符切段后逐段匹配，任一段命中即真。
 // 复合命令（echo a && ssh b）的 deny 语义是"任一段命中就整体拒绝"。
+// 段内含引号外的命令替换/进程替换时（$(..)/`..`/<(..)），该段恒视为命中——
+// 真实执行体要到 bash 展开后才确定，deny 是安全边界，宁可多拒。
 func bashSegmentMatches(cmd string, rule denyRule) bool {
-	for _, seg := range splitShellSegments(cmd) {
-		seg = normalizeCommand(stripEnvPrefixes(seg))
-		if seg == "" {
-			continue
+	for _, seg := range shellmatch.SplitSegments(cmd) {
+		if shellmatch.HasIndirectExecution(seg) {
+			return true
 		}
-		switch rule.kind {
-		case denyPrefix:
-			if seg == rule.prefix || strings.HasPrefix(seg, rule.prefix+" ") {
-				return true
-			}
-			// xargs 变体：`find . | xargs rm` 的实际命令是 rm。
-			if seg == "xargs "+rule.prefix || strings.HasPrefix(seg, "xargs "+rule.prefix+" ") {
-				return true
-			}
-		case denyExact:
-			if seg == rule.exact {
-				return true
-			}
-		case denyWildcard:
-			if rule.re != nil && rule.re.MatchString(seg) {
-				return true
-			}
+		if rule.pattern.MatchSegment(seg) {
+			return true
 		}
 	}
 	return false
-}
-
-// splitShellSegments 按顶层（引号外）的 && || ; | & |& 切分命令。
-// 引号内的分隔符不算（ssh host "cd /x && restart" 是一条 ssh 命令）。
-func splitShellSegments(cmd string) []string {
-	var (
-		segs    []string
-		cur     strings.Builder
-		quote   byte
-		escaped bool
-	)
-	flush := func() {
-		if strings.TrimSpace(cur.String()) != "" {
-			segs = append(segs, cur.String())
-		}
-		cur.Reset()
-	}
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case escaped:
-			cur.WriteByte(c)
-			escaped = false
-		case quote == '"' && c == '\\':
-			cur.WriteByte(c)
-			escaped = true
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-			cur.WriteByte(c)
-		case c == '\'' || c == '"':
-			quote = c
-			cur.WriteByte(c)
-		case c == '\\':
-			cur.WriteByte(c)
-			escaped = true
-		case c == ';':
-			flush()
-		case c == '&':
-			if i+1 < len(cmd) && cmd[i+1] == '&' {
-				i++
-			}
-			flush()
-		case c == '|':
-			if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
-				i++
-			}
-			flush()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	flush()
-	return segs
-}
-
-// envPrefixRe 匹配段首的环境变量赋值（VAR=value 形态，值支持裸 token 与引号形式）。
-// 原生 ssh 调用常写成 `MSYS_NO_PATHCONV=1 ssh ...`，不剥前缀就拦不住。
-var envPrefixRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+`)
-
-func stripEnvPrefixes(seg string) string {
-	for {
-		// 复合命令切段后段首残留分隔符后的空白（"cd /x && VAR=1 ssh ..."），
-		// 不先去掉会令 ^ 锚定的赋值匹配失败，env 前缀后的目标命令逃逸拦截。
-		seg = strings.TrimLeft(seg, " \t")
-		loc := envPrefixRe.FindStringIndex(seg)
-		if loc == nil {
-			return seg
-		}
-		seg = seg[loc[1]:]
-	}
-}
-
-func normalizeCommand(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

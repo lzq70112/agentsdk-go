@@ -70,7 +70,7 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 
 	bashPath, _ := ResolveBashExecutable()
 	cmd := exec.CommandContext(execCtx, bashPath, scriptPath)
-	cmd.Env = bashChildEnv(os.Environ())
+	cmd.Env = b.childEnv(os.Environ())
 	cmd.Dir = workdir
 
 	openPipes := b.openPipes

@@ -31,13 +31,13 @@ func TestCompileDenyRulesKinds(t *testing.T) {
 	if len(compiled) != 4 {
 		t.Fatalf("expected 4 compiled rules, got %d: %+v", len(compiled), compiled)
 	}
-	if compiled[0].kind != denyPrefix || compiled[0].prefix != "ssh" {
+	if compiled[0].kind != denyPrefix || compiled[0].pattern.MatchSegment("ssh h") != true || compiled[0].pattern.MatchSegment("scp h") {
 		t.Errorf("rule 0 should be prefix ssh, got %+v", compiled[0])
 	}
-	if compiled[1].kind != denyExact || compiled[1].exact != "docker ps" {
+	if compiled[1].kind != denyExact || compiled[1].pattern.MatchSegment("docker ps") != true || compiled[1].pattern.MatchSegment("docker ps -a") {
 		t.Errorf("rule 1 should be exact \"docker ps\", got %+v", compiled[1])
 	}
-	if compiled[2].kind != denyWildcard || compiled[2].re == nil {
+	if compiled[2].kind != denyWildcard || compiled[2].pattern.MatchSegment("docker x rm") != true || compiled[2].pattern.MatchSegment("docker x up") {
 		t.Errorf("rule 2 should be wildcard with regexp, got %+v", compiled[2])
 	}
 	if compiled[3].kind != denyBare || compiled[3].tool != "bash" {

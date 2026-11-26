@@ -31,18 +31,62 @@ func TestBashChildEnv(t *testing.T) {
 
 	// 环境中已有 PYTHONIOENCODING：setdefault 语义，尊重用户显式设置。
 	withVar := []string{"PATH=/bin", "PYTHONIOENCODING=gbk", "HOME=/root"}
-	if got := bashChildEnv(withVar); len(got) != len(withVar) {
+	if got := bashChildEnv(withVar, nil); len(got) != len(withVar) {
 		t.Fatalf("expected env untouched when PYTHONIOENCODING present, got %v", got)
 	}
 
 	// 环境中缺失：追加 utf-8 默认值。
 	withoutVar := []string{"PATH=/bin", "HOME=/root"}
-	got := bashChildEnv(withoutVar)
+	got := bashChildEnv(withoutVar, nil)
 	if len(got) != len(withoutVar)+1 {
 		t.Fatalf("expected PYTHONIOENCODING appended, got %v", got)
 	}
 	if last := got[len(got)-1]; last != "PYTHONIOENCODING=utf-8" {
 		t.Fatalf("last env entry = %q, want PYTHONIOENCODING=utf-8", last)
+	}
+}
+
+func TestBashChildEnvAllowlist(t *testing.T) {
+	t.Parallel()
+
+	// 白名单模式下：凭据变量被过滤，系统必需项与名单内变量保留。
+	env := []string{
+		"PATH=/bin",
+		"HOME=/root",
+		"CMDB_PASSWORD=secret",
+		"PLUMELOG_USERNAME=dev2",
+		"PYTHONIOENCODING=gbk",
+	}
+	got := bashChildEnv(env, []string{"plumelog_username"})
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, "CMDB_PASSWORD") {
+		t.Fatalf("CMDB_PASSWORD should be filtered out, got %v", got)
+	}
+	if !strings.Contains(joined, "PLUMELOG_USERNAME=dev2") {
+		t.Fatalf("allowlisted var should be kept, got %v", got)
+	}
+	if !strings.Contains(joined, "PATH=/bin") {
+		t.Fatalf("system floor PATH should be kept, got %v", got)
+	}
+	if strings.Contains(joined, "PYTHONIOENCODING=gbk") {
+		t.Fatalf("PYTHONIOENCODING is not in allowlist and should be filtered, got %v", got)
+	}
+	// 过滤后 PYTHONIOENCODING 缺失：追加 utf-8 兜底仍在。
+	if !strings.Contains(joined, "PYTHONIOENCODING=utf-8") {
+		t.Fatalf("PYTHONIOENCODING=utf-8 should be appended after filtering, got %v", got)
+	}
+
+	// 大小写不敏感匹配：小写环境变量命中大写白名单项 → 保留；白名单外
+	// 任意大小写形式 → 过滤。
+	env2 := []string{"cmdb_password=x", "PATH=/bin"}
+	got2 := bashChildEnv(env2, []string{"CMDB_PASSWORD"})
+	if !strings.Contains(strings.Join(got2, "\n"), "cmdb_password=x") {
+		t.Fatalf("lowercase env should match uppercase allowlist entry, got %v", got2)
+	}
+	env3 := []string{"AGENTSDK_SECRET=y", "PATH=/bin"}
+	got3 := bashChildEnv(env3, []string{"agentsdk_public"})
+	if strings.Contains(strings.Join(got3, "\n"), "AGENTSDK_SECRET") {
+		t.Fatalf("non-allowlisted var should be filtered regardless of case, got %v", got3)
 	}
 }
 
@@ -140,6 +184,28 @@ func TestBashToolChildEnvCarriesPythonIOEncoding(t *testing.T) {
 	}
 	if strings.TrimSpace(res.Output) != want {
 		t.Fatalf("child env PYTHONIOENCODING = %q, want %q", res.Output, want)
+	}
+}
+
+// 白名单端到端回归：SetChildEnvAllowlist 后子进程看不到白名单外的变量
+// （凭据），名单内变量与 utf-8 兜底仍可达。
+func TestBashToolChildEnvAllowlistEndToEnd(t *testing.T) {
+	skipIfNoBash(t)
+	dir := cleanTempDir(t)
+	tool := NewBashToolWithRoot(dir)
+	tool.AllowShellMetachars(true)
+	t.Setenv("AGENTSDK_TEST_SECRET", "topsecret")
+	tool.SetChildEnvAllowlist([]string{"AGENTSDK_TEST_PUBLIC"})
+
+	res, err := tool.Execute(context.Background(), map[string]any{"command": `printenv AGENTSDK_TEST_SECRET; echo "rc=$?"`})
+	if err != nil || res == nil {
+		t.Fatalf("res=%v err=%v", res, err)
+	}
+	if strings.Contains(res.Output, "topsecret") {
+		t.Fatalf("secret leaked into child env: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "rc=1") {
+		t.Fatalf("printenv of filtered var should exit 1, got %q", res.Output)
 	}
 }
 

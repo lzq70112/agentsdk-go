@@ -50,6 +50,8 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				} else {
 					bash = toolbuiltin.NewBashToolWithRoot(opts.ProjectRoot)
 				}
+				bash.SetChildEnvAllowlist(opts.Sandbox.ChildEnvAllowlist)
+				bash.SetCommandAllowlist(opts.Sandbox.BashAllowlist)
 				if entry == EntryPointCLI {
 					bash.AllowShellMetachars(true)
 				}

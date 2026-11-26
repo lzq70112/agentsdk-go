@@ -67,6 +67,18 @@ type SandboxOptions struct {
 	AllowedPaths  []string
 	NetworkAllow  []string
 	ResourceLimit sandbox.ResourceLimits
+	// ChildEnvAllowlist 是 bash 子进程环境白名单：非空时子进程环境仅保留
+	// 名单内的变量（外加系统必需项），宿主其余环境变量（如 .env 注入的
+	// 凭据）不再全量继承——模型经 printenv/env 直接读取宿主凭据的通道
+	// 被封死。空切片 = 保持旧行为（全量继承）。
+	ChildEnvAllowlist []string
+	// BashAllowlist 是 bash 命令白名单：非 nil 时启用，命令必须命中至少
+	// 一条模式（段级全命中）才放行，空切片即全禁；nil = 不启用（灰度期
+	// 兜底）。模式语法与 permissions.deny 的 Bash selector 一致（"dws:*"
+	// 前缀 / "docker ps" 精确 / "docker * ps" 通配）。启用后引号外的命令
+	// 替换/进程替换恒拒绝——评估顺序 allow 白名单 → deny 规则 → 执行，
+	// allow 管入口、deny 继续管名单内命令。
+	BashAllowlist []string
 }
 
 type StreamStallConfig struct {
@@ -607,6 +619,19 @@ func freezeSandboxOptions(in SandboxOptions) SandboxOptions {
 	}
 	if len(in.NetworkAllow) > 0 {
 		out.NetworkAllow = append([]string(nil), in.NetworkAllow...)
+	}
+	if in.ChildEnvAllowlist != nil {
+		out.ChildEnvAllowlist = append([]string(nil), in.ChildEnvAllowlist...)
+	}
+	if in.BashAllowlist != nil {
+		// BashAllowlist 保留空切片（= 全禁），只滤空白项。
+		filtered := make([]string, 0, len(in.BashAllowlist))
+		for _, p := range in.BashAllowlist {
+			if p = strings.TrimSpace(p); p != "" {
+				filtered = append(filtered, p)
+			}
+		}
+		out.BashAllowlist = filtered
 	}
 	return out
 }

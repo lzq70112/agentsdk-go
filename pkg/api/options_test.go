@@ -52,6 +52,27 @@ func TestOptionsFrozenCopiesSlices(t *testing.T) {
 	}
 }
 
+// TestFreezeSandboxOptionsBashAllowlist 白名单冻结语义：非 nil 复制并滤空白项；
+// 空切片保留（= 全禁）；nil 保持 nil（= 不启用）。
+func TestFreezeSandboxOptionsBashAllowlist(t *testing.T) {
+	t.Parallel()
+
+	frozen := freezeSandboxOptions(SandboxOptions{BashAllowlist: []string{"dws:*", "  ", ""}})
+	if len(frozen.BashAllowlist) != 1 || frozen.BashAllowlist[0] != "dws:*" {
+		t.Fatalf("blank entries must be filtered: %v", frozen.BashAllowlist)
+	}
+
+	empty := freezeSandboxOptions(SandboxOptions{BashAllowlist: []string{}})
+	if empty.BashAllowlist == nil || len(empty.BashAllowlist) != 0 {
+		t.Fatalf("empty allowlist (deny-all) must survive freeze: %v", empty.BashAllowlist)
+	}
+
+	nilCase := freezeSandboxOptions(SandboxOptions{})
+	if nilCase.BashAllowlist != nil {
+		t.Fatalf("nil allowlist (disabled) must stay nil: %v", nilCase.BashAllowlist)
+	}
+}
+
 func TestRequestNormalized(t *testing.T) {
 	t.Parallel()
 
