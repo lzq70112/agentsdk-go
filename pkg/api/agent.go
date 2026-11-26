@@ -102,6 +102,12 @@ type Runtime struct {
 	// injectMu 保护 injectQueues（会话 → DEFER 排队的注入），回合结束时 drain。
 	injectMu     sync.Mutex
 	injectQueues map[string][]Injection
+
+	// steerMu 保护 steerQueues（会话 → 运行中收到的用户插话），runLoop 在
+	// 工具批次与下一轮模型调用之间 drain 进 history（轮间 fold），回合结束
+	// 兜底 drain 防滞留。见 Steer。
+	steerMu     sync.Mutex
+	steerQueues map[string][]message.Message
 }
 
 // New instantiates a unified runtime bound to the provided options.

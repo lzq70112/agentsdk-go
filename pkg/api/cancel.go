@@ -50,6 +50,9 @@ func (rt *Runtime) endActiveRun(run *activeRun) {
 	}
 	rt.activeMu.Unlock()
 	rt.drainDeferredInjections(run.sessionID)
+	// steer 兜底：运行期间入队但未及轮间 fold 的用户插话（含取消/出错路径），
+	// 回合结束统一落盘，消息不丢。
+	rt.drainSteerQueue(run.sessionID)
 }
 
 // rollbackRequested 报告该回合是否被用户主动取消并要求回滚。

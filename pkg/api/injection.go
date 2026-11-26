@@ -126,3 +126,78 @@ func (rt *Runtime) drainDeferredInjections(sessionID string) {
 		history.Append(in.Message)
 	}
 }
+
+// Steer 尝试把一条用户消息注入会话当前正在运行的回合（steering）。
+//
+// 会话忙（有在途回合）时消息进入轮间待投队列，runLoop 在下一次模型调用前
+// 把它写入 history——模型在当前回合的下一轮即可见，返回 true。会话空闲时
+// 返回 false 且不做任何写入，调用方应改走正常回合入口（Run/RunStream）发起
+// 新回合。
+//
+// 消息按用户输入语义规范化：打时间戳、不打 synthetic 标记（真实用户消息，
+// 与 runLoop 落盘的用户消息一致，参与压缩）。
+//
+// 时序保证：消息永远在工具批次全部落盘之后、下一轮模型调用之前写入（轮间
+// fold），不会插进 tool_calls 与 tool result 之间破坏协议序列；每轮请求相对
+// 上一轮仍是 append-only 扩展，前缀缓存命中不受影响。
+//
+// 取消语义：回合被 CancelSession 回滚时已写入的 steer 消息随快照回滚，未
+// 消费的队列消息在回合结束（endActiveRun）时兜底落盘——用户插话不丢。
+func (rt *Runtime) Steer(sessionID string, msg message.Message) (bool, error) {
+	if rt == nil {
+		return false, errors.New("api: runtime is nil")
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false, errors.New("api: steer requires session id")
+	}
+	if strings.TrimSpace(msg.Content) == "" && len(msg.ContentBlocks) == 0 {
+		return false, errors.New("api: steer message is empty")
+	}
+	if msg.Role == "" {
+		msg.Role = "user"
+	}
+	if msg.Metadata == nil {
+		msg.Metadata = map[string]any{}
+	}
+	msg.Metadata[metadataTimestamp] = time.Now().UnixMilli()
+
+	rt.activeMu.Lock()
+	busy := rt.activeRuns[sessionID] != nil
+	rt.activeMu.Unlock()
+	if !busy {
+		return false, nil
+	}
+	rt.steerMu.Lock()
+	if rt.steerQueues == nil {
+		rt.steerQueues = make(map[string][]message.Message)
+	}
+	rt.steerQueues[sessionID] = append(rt.steerQueues[sessionID], msg)
+	rt.steerMu.Unlock()
+	return true, nil
+}
+
+// drainSteerQueue 取出会话轮间待投的 steer 消息并按序写入 history。由
+// runLoop 每轮迭代开头（工具批次落盘后、模型调用前）与回合结束（endActiveRun
+// 兜底，含取消/出错路径）调用。会话历史未加载时丢弃并告警（正常不会发生：
+// 在途回合本身依赖已加载的历史）。
+func (rt *Runtime) drainSteerQueue(sessionID string) {
+	if rt == nil {
+		return
+	}
+	rt.steerMu.Lock()
+	queued := rt.steerQueues[sessionID]
+	delete(rt.steerQueues, sessionID)
+	rt.steerMu.Unlock()
+	if len(queued) == 0 {
+		return
+	}
+	history, ok := rt.histories.Loaded(sessionID)
+	if !ok {
+		runtimeLogger.warnf("[api:steer] session=%q history not loaded, dropping %d steer message(s)", sessionID, len(queued))
+		return
+	}
+	for _, msg := range queued {
+		history.Append(msg)
+	}
+}

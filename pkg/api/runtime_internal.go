@@ -260,6 +260,10 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		}
 
 		state.Iteration = iteration
+		// steer 轮间 fold：上一轮工具批次已全部落盘，此刻把运行中收到的用户
+		// 插话并入 history，下一轮模型调用即可见。必须先于 maybeCompact 与
+		// snapshot，保证消息永远在 tool results 之后（协议序列合法）。
+		rt.drainSteerQueue(strings.TrimSpace(prep.normalized.SessionID))
 		toolDefs := availableToolsForSession(rt.registry, prep.toolWhitelist, rt.deferred, prep.normalized.SessionID)
 
 		if rt.compactor != nil {
