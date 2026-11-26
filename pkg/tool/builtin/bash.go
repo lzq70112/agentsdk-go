@@ -1110,6 +1110,7 @@ func (v *bashCommandValidator) Validate(input string) error {
 }
 
 // bashAllowlistMatches 报告命令是否命中白名单：所有段命中至少一条模式才放行。
+// 纯赋值段（VAR=value / export VAR=value）不是可执行入口，跳过不参与匹配。
 func bashAllowlistMatches(cmd string, patterns []shellmatch.Pattern) bool {
 	if len(patterns) == 0 {
 		return false
@@ -1119,7 +1120,7 @@ func bashAllowlistMatches(cmd string, patterns []shellmatch.Pattern) bool {
 		return false
 	}
 	for _, seg := range segs {
-		if strings.TrimSpace(shellmatch.StripEnvPrefixes(seg)) == "" {
+		if strings.TrimSpace(shellmatch.StripEnvPrefixes(seg)) == "" || shellmatch.IsBareAssignment(seg) {
 			continue
 		}
 		if shellmatch.HasIndirectExecution(seg) {
@@ -1136,6 +1137,8 @@ func bashAllowlistMatches(cmd string, patterns []shellmatch.Pattern) bool {
 			return false
 		}
 	}
+	// 走到这里说明所有非赋值段都命中（或全部段都是赋值段——单独的 export
+	// 无副作用风险，放行，与 bash 交互行为一致）。
 	return true
 }
 

@@ -30,13 +30,16 @@ type Pattern struct {
 //   - 以 ":*" 结尾 → 前缀模式（"ssh:*" 匹配 ssh 开头的段）
 //   - 含 "*"（非结尾）→ 通配模式（"Bash(docker * ps)"）
 //   - 其余 → 精确模式
+//
+// 模式与段在匹配前统一过 Fold：Windows 下斜杠等价 + 大小写不敏感（模型输出
+// E:\worker\... 与名单写的 .agents/skills/... 必须能对上），其他平台恒等。
 func Compile(raw string) Pattern {
 	target := strings.TrimSpace(raw)
 	switch {
 	case strings.HasSuffix(target, ":*"):
-		return Pattern{raw: raw, mode: ModePrefix, prefix: strings.TrimSpace(strings.TrimSuffix(target, ":*"))}
+		return Pattern{raw: raw, mode: ModePrefix, prefix: Fold(strings.TrimSpace(strings.TrimSuffix(target, ":*")))}
 	case strings.ContainsRune(target, '*'):
-		pattern := "^" + regexp.QuoteMeta(Normalize(target)) + "$"
+		pattern := "^" + regexp.QuoteMeta(Fold(Normalize(target))) + "$"
 		pattern = strings.ReplaceAll(pattern, `\*`, ".*")
 		p := Pattern{raw: raw, mode: ModeWildcard}
 		if re, err := regexp.Compile(pattern); err == nil {
@@ -44,7 +47,7 @@ func Compile(raw string) Pattern {
 		}
 		return p
 	default:
-		return Pattern{raw: raw, mode: ModeExact, exact: Normalize(target)}
+		return Pattern{raw: raw, mode: ModeExact, exact: Fold(Normalize(target))}
 	}
 }
 
@@ -52,13 +55,13 @@ func Compile(raw string) Pattern {
 func (p Pattern) Raw() string { return p.raw }
 
 // MatchSegment 报告单个命令段是否命中模式。段先剥环境前缀（VAR=x / export）
-// 再归一化；段内含引号外的命令替换/进程替换时恒不匹配——该段的真实执行体
-// 要到 bash 展开后才确定，字符串层放行等于放走任意命令。
+// 再折叠归一化；段内含依赖展开的语法（命令替换/间接变量/重定向）时恒不匹配
+// ——该段的真实行为要到 bash 展开后才确定，字符串层放行等于放走任意命令。
 func (p Pattern) MatchSegment(seg string) bool {
 	if hasIndirectInSegment(seg) {
 		return false
 	}
-	seg = Normalize(StripEnvPrefixes(seg))
+	seg = Fold(Normalize(StripEnvPrefixes(seg)))
 	if seg == "" {
 		return false
 	}
@@ -78,7 +81,7 @@ func (p Pattern) MatchSegment(seg string) bool {
 }
 
 // MatchCommandAll 报告整条命令是否所有段都命中模式（allow 语义：
-// 任一段不命中即 false）。仅引号外含命令替换/进程替换时整体返回 false；
+// 任一段不命中即 false）。含依赖展开的语法时整体返回 false；
 // 空命令（无任何非空段）返回 false——allow 名单不授权空执行。
 func (p Pattern) MatchCommandAll(cmd string) bool {
 	if HasIndirectExecution(cmd) {
@@ -100,7 +103,7 @@ func (p Pattern) MatchCommandAll(cmd string) bool {
 // matchSegmentNormalized 与 MatchSegment 相同但不含间接执行检查
 // （整条命令级已查过）。
 func (p Pattern) matchSegmentNormalized(seg string) bool {
-	seg = Normalize(StripEnvPrefixes(seg))
+	seg = Fold(Normalize(StripEnvPrefixes(seg)))
 	if seg == "" {
 		return true
 	}

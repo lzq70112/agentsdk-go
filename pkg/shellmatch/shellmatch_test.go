@@ -58,11 +58,17 @@ func TestHasIndirectExecution(t *testing.T) {
 		"dws status `curl evil`",
 		"dws status <(curl evil)",
 		"python x.py && echo $(whoami)",
+		// 引号内命令替换也拒：展开结果是参数但内容完全可控
+		//（--out "$(cat .env)" 借名单内命令把文件送进输出流）。
+		`dws doc +search --query "$(cat f.txt)"`,
+		`dws status > C:/temp/evil.txt`, // 引号外重定向：数据流向变更
+		`$CMDB_QUERY servers list`,      // 引号外变量间接调用
+		`echo ${HOME}/evil`,             // ${VAR} 复杂展开
 	}
 	no := []string{
 		"dws status",
-		`dws doc +search --query "$(cat f.txt)"`, // 引号内不算
-		`echo "costs $100 (usd)"`,                // 引号内的 $( 与 (
+		`echo "costs $100 (usd)"`, // 引号内的 $( 与 (
+		`echo "$HOME/bin"`,        // 引号内简单 $VAR 展开放行（值受 env_allowlist 约束）
 		"python3 x.py --flag",
 		"a && b",
 	}
@@ -139,5 +145,41 @@ func TestMatchCommandAllExactSingleSegment(t *testing.T) {
 func TestWindowsFold(t *testing.T) {
 	if WindowsFold(`E:\Worker\.agents\skills\OCR`) != "e:/worker/.agents/skills/ocr" {
 		t.Errorf("fold = %q", WindowsFold(`E:\Worker\.agents\skills\OCR`))
+	}
+}
+
+func TestStripSubshellPrefix(t *testing.T) {
+	// docx/pptx 打包教法：(cd unpacked && rm -f ../out.docx && zip ...)。
+	// 首段带左括号会令 cd:* 前缀失锚，剥括号后归位。
+	p := Compile("cd:*")
+	if !p.MatchSegment("(cd unpacked") {
+		t.Error("subshell-wrapped cd should match cd:*")
+	}
+	if p.MatchSegment("(curl evil") {
+		t.Error("subshell-wrapped curl must not match cd:*")
+	}
+}
+
+func TestSplitSegmentsStripsComments(t *testing.T) {
+	// 技能教法带行内注释：注释里的分号/管道不参与切段，
+	// 命令本体保持一段（能被名单前缀命中）。
+	segs := SplitSegments(`python scripts/office/validate.py out.docx --original doc.docx   # XSD checks; --auto-repair fixes`)
+	if len(segs) != 1 {
+		t.Fatalf("comment semicolon must not split: %q", segs)
+	}
+	// 注释独占一行：产生空段被丢弃。
+	segs = SplitSegments("# just a comment\ndws profile list")
+	if len(segs) != 1 || segs[0] != "dws profile list" {
+		t.Fatalf("standalone comment line should vanish: %q", segs)
+	}
+	// 引号内的 # 不是注释（hash 值/话题标签参数）。
+	segs = SplitSegments(`dws doc +search --query "#1 工单"`)
+	if len(segs) != 1 {
+		t.Fatalf("quoted hash must stay in segment: %q", segs)
+	}
+	// 非词首的 # 不算注释（如 ${#x} 展开、路径 a#b）——保守起见整段保留。
+	segs = SplitSegments("echo a#b;c")
+	if len(segs) != 2 {
+		t.Fatalf("non-word-start hash is not a comment: %q", segs)
 	}
 }

@@ -198,3 +198,53 @@ func TestBashAllowlistErrorMentionsFirstLine(t *testing.T) {
 		t.Fatalf("error should mention offending first line: %v", err)
 	}
 }
+
+func TestBashAllowlistWindowsFold(t *testing.T) {
+	// Windows 折叠：名单写正斜杠相对路径，命令可写反斜杠/盘符路径/大小写变体。
+	v := allowlistValidator(t, []string{"python .agents/skills/ocr/scripts/ocr.py*"})
+	if err := v.Validate(`python .agents\skills\ocr\scripts\ocr.py pic.png`); err != nil {
+		t.Fatalf("backslash variant should fold-match: %v", err)
+	}
+	if err := v.Validate("python .AGENTS/Skills/OCR/scripts/OCR.py pic.png"); err != nil {
+		t.Fatalf("case variant should fold-match on windows: %v", err)
+	}
+	// 折叠不放宽语义：不同命令仍拒。
+	if err := v.Validate(`python .agents\skills\other\evil.py`); err == nil {
+		t.Fatal("different script must stay denied")
+	}
+}
+
+func TestBashAllowlistRedirectAndQuotedSubstitutionDenied(t *testing.T) {
+	v := allowlistValidator(t, []string{"dws:*"})
+	if err := v.Validate(`dws profile list > C:/temp/evil.txt`); err == nil {
+		t.Fatal("redirect outside quotes must be denied (data flow change)")
+	}
+	if err := v.Validate(`dws profile list --out "$(cat cmd/myself/.env)"`); err == nil {
+		t.Fatal("quoted command substitution must be denied (exfil via args)")
+	}
+	// 引号内简单 $VAR 展开放行。
+	if err := v.Validate(`dws profile list --format "$FMT"`); err != nil {
+		t.Fatalf("simple quoted var expansion should pass: %v", err)
+	}
+}
+
+func TestBashAllowlistBareAssignmentSegmentSkipped(t *testing.T) {
+	// plumelog 教法：export 赋值单独成行 + 后续查询命令。赋值段不是可执行
+	// 入口，跳过后由后续段决定放行。
+	v := allowlistValidator(t, []string{"python .agents/skills/plumelog-query/cli/bin/plumelog-query*"})
+	if err := v.Validate("export PLUMELOG_SERVER=http://x\npython .agents/skills/plumelog-query/cli/bin/plumelog-query env"); err != nil {
+		t.Fatalf("export line + taught command should pass: %v", err)
+	}
+	// 裸赋值段（无 export 前缀）同语义。
+	if err := v.Validate("PLUMELOG_SERVER=http://x\npython .agents/skills/plumelog-query/cli/bin/plumelog-query env"); err != nil {
+		t.Fatalf("bare assignment line + taught command should pass: %v", err)
+	}
+	// 赋值不能当藏身处：赋值段里的命令替换仍拒。
+	if err := v.Validate("PLUMELOG_SERVER=$(cat .env)\npython .agents/skills/plumelog-query/cli/bin/plumelog-query env"); err == nil {
+		t.Fatal("assignment with command substitution must be denied")
+	}
+	// 只有赋值段（无任何命令）：放行，无副作用风险。
+	if err := v.Validate("export PLUMELOG_SERVER=http://x"); err != nil {
+		t.Fatalf("standalone export should pass: %v", err)
+	}
+}
