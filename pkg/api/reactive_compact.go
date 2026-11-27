@@ -64,7 +64,7 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	}
 
 	out := make([]message.Message, 0, 1+len(summarySource)+len(snapshot[cut:]))
-	out = append(out, message.Message{Role: "system", Content: "## Summary\n\n" + summary})
+	out = append(out, compactSummaryMessage(summary))
 	out = append(out, summarySource...)
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)

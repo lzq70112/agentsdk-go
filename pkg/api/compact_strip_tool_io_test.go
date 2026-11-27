@@ -18,7 +18,7 @@ func (m *recordingModel) Complete(ctx context.Context, req model.Request) (*mode
 		return nil, err
 	}
 	m.requests = append(m.requests, req)
-	return &model.Response{Message: model.Message{Role: "assistant", Content: "ok"}, StopReason: "stop"}, nil
+	return &model.Response{Message: model.Message{Role: "assistant", Content: "<summary>ok</summary>"}, StopReason: "stop"}, nil
 }
 
 func (m *recordingModel) CompleteStream(ctx context.Context, req model.Request, cb model.StreamHandler) error {

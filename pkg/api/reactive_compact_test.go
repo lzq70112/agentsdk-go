@@ -82,7 +82,10 @@ func TestRunLoopReactiveCompactsAndRetriesOnPromptTooLong(t *testing.T) {
 		t.Fatalf("expected retry after compaction, got %d stream calls", mdl.streamCalls)
 	}
 	msgs := hist.All()
-	if len(msgs) == 0 || msgs[0].Role != "system" || !strings.Contains(msgs[0].Content, "## Summary") {
-		t.Fatalf("expected summary message after reactive compaction, got %+v", msgs)
+	if len(msgs) == 0 || msgs[0].Role != "assistant" || !strings.Contains(msgs[0].Content, "## Summary") {
+		t.Fatalf("expected assistant summary message after reactive compaction, got %+v", msgs)
+	}
+	if !strings.Contains(msgs[0].Content, "CONTEXT FACTS") {
+		t.Fatalf("expected summary wrapper preamble, got %q", msgs[0].Content)
 	}
 }

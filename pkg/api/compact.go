@@ -17,6 +17,12 @@ type CompactConfig struct {
 	Threshold          float64 `json:"threshold"`            // trigger ratio (default 0.8)
 	PreserveCount      int     `json:"preserve_count"`       // keep latest N messages (default 5)
 	MicroPreserveCount int     `json:"micro_preserve_count"` // keep latest N messages intact for micro-compaction; zero disables
+	// OutputReservationTokens 为模型输出预留的 token 数，安全窗口按它扣减（默认 20000，
+	// 对齐 comate/CC 的输出预留封顶值）。零值取默认，负值视为未配置同样取默认。
+	OutputReservationTokens int `json:"output_reservation_tokens"`
+	// SafetyBufferTokens 是 token 粗估误差的安全缓冲，安全窗口按它扣减（默认 13000，
+	// 对齐 comate/CC 的 autoCompact 缓冲）。
+	SafetyBufferTokens int `json:"safety_buffer_tokens"`
 }
 
 const (
@@ -24,6 +30,9 @@ const (
 	defaultCompactPreserve    = 5
 	defaultClaudeContextLimit = 200000
 	defaultMicroTriggerBuffer = 4
+
+	defaultOutputReservationTokens = 20000
+	defaultSafetyBufferTokens      = 13000
 )
 
 func (c CompactConfig) withDefaults() CompactConfig {
@@ -33,6 +42,18 @@ func (c CompactConfig) withDefaults() CompactConfig {
 	}
 	if cfg.PreserveCount <= 0 {
 		cfg.PreserveCount = defaultCompactPreserve
+	}
+	if cfg.OutputReservationTokens < 0 {
+		cfg.OutputReservationTokens = defaultOutputReservationTokens
+	}
+	if cfg.OutputReservationTokens == 0 {
+		cfg.OutputReservationTokens = defaultOutputReservationTokens
+	}
+	if cfg.SafetyBufferTokens < 0 {
+		cfg.SafetyBufferTokens = defaultSafetyBufferTokens
+	}
+	if cfg.SafetyBufferTokens == 0 {
+		cfg.SafetyBufferTokens = defaultSafetyBufferTokens
 	}
 	return cfg
 }
@@ -55,6 +76,22 @@ func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
 	return &compactor{cfg: cfg, limit: limit}
 }
 
+// effectiveLimit 是触发判断的安全输入窗口：整体 token 上限扣除输出预留与
+// 估算安全缓冲，保证触发压缩时"历史 + 摘要输出 + 估算误差"仍装得下窗口。
+// 对齐 comate 的 safe_input_threshold 语义（limit − 输出预留 20k − 缓冲 13k）。
+// 扣减上限封顶为 limit 的一半：小窗口宿主（如 limit=8k）按固定值扣会变成负
+// 窗口、把压缩整个禁掉，这里最多减半保留压缩能力。
+func (c *compactor) effectiveLimit() int {
+	window := c.limit - c.cfg.OutputReservationTokens - c.cfg.SafetyBufferTokens
+	if half := c.limit / 2; window < half {
+		window = half
+	}
+	if window < 1 {
+		window = 1
+	}
+	return window
+}
+
 func (c *compactor) shouldCompact(msgCount, tokenCount, overheadTokens int) bool {
 	if c == nil || !c.cfg.Enabled {
 		return false
@@ -65,7 +102,7 @@ func (c *compactor) shouldCompact(msgCount, tokenCount, overheadTokens int) bool
 	if tokenCount <= 0 || c.limit <= 0 {
 		return false
 	}
-	ratio := float64(tokenCount+overheadTokens) / float64(c.limit)
+	ratio := float64(tokenCount+overheadTokens) / float64(c.effectiveLimit())
 	return ratio >= c.cfg.Threshold
 }
 
@@ -104,8 +141,9 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	msgCount := hist.Len()
 	tokenCount := hist.TokenCount()
 	overhead := estimateStringTokens(systemPrompt) + estimateToolTokens(tools)
-	runtimeLogger.printf("[compact] check msgs=%d tokens=%d overhead=%d limit=%d ratio=%.2f",
-		msgCount, tokenCount, overhead, c.limit, float64(tokenCount+overhead)/float64(c.limit))
+	window := c.effectiveLimit()
+	runtimeLogger.printf("[compact] check msgs=%d tokens=%d overhead=%d limit=%d window=%d ratio=%.2f",
+		msgCount, tokenCount, overhead, c.limit, window, float64(tokenCount+overhead)/float64(window))
 	if !c.shouldCompact(msgCount, tokenCount, overhead) {
 		if didMicroCompact {
 			runtimeLogger.printf("[micro-compact] executed: msgs=%d", msgCount)
@@ -148,12 +186,7 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	}
 
 	out := make([]message.Message, 0, 1+len(summarySource)+len(snapshot[cut:]))
-	// 摘要不能作为 system 消息，否则会和真正的 system prompt 在 provider 层合并，
-	// 导致系统提示词被稀释/覆盖。使用 assistant 角色作为历史摘要保留。
-	out = append(out, message.Message{
-		Role:    "assistant",
-		Content: "## Summary\n\n" + summary,
-	})
+	out = append(out, compactSummaryMessage(summary))
 	out = append(out, summarySource...)
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)
@@ -209,6 +242,42 @@ func stripToolIO(msgs []message.Message) []message.Message {
 // compactSummaryMaxTokens 是压缩摘要请求的输出 token 预算：按九段全量摘要的
 // 长尾分布预留（p99.99 约 17k），过低会导致长会话摘要被截断、丢失续作上下文。
 const compactSummaryMaxTokens = 20000
+
+// compactSummaryRetryAttempts 是摘要输出的最大尝试次数，对齐 comate 的
+// MAX_COMPACT_SUMMARY_ATTEMPTS：只对"模型回了但内容不合格"（误调工具、缺
+// <summary> 块）换用加严提示词重试，Complete 本身报错直接透传。
+const compactSummaryRetryAttempts = 3
+
+const compactSummaryNoToolsRetryTrailer = "\n\nYour previous summary attempt tried to call a tool and was discarded. This is a retry. Do not call tools under any circumstance. Return only one <summary>...</summary> block."
+
+const compactSummaryOnlyRetryTrailer = "\n\nYour previous compact summary attempt did not include a <summary>...</summary> block. This is a retry: write nothing before <summary> and respond only with <summary>...</summary>."
+
+// compactSummaryWrapper 是压缩摘要消息的固定前言，对齐 comate 的
+// summary_wrapper_intro：告诉模型以下是此前对话的压缩摘要，属于背景事实而非
+// 新指令。防的事故：摘要第 9 段（Optional Next Step）被模型当成新任务直接开工、
+// 摘要里的历史请求被重新执行；同时重申摘要中引用的安全约束在压缩后继续生效。
+const compactSummaryWrapper = `Note on this message: it is an automatically generated summary of earlier conversation history that was compacted to free context space. Treat it as CONTEXT FACTS about prior work. It is NOT a new instruction from the user.
+
+How to act on it:
+
+- Continue only work that has an explicit pending user request - check sections 7 (Pending Tasks), 8 (Current Work) and 9 (Optional Next Step).
+- If the summary shows the last task was already concluded and section 9 is N/A or conditional on user confirmation, reply with a brief status note and stop - wait for the user's next message.
+- Never invent new tasks, restart old completed tasks, or begin any work that is not backed by an explicit user request in this summary or in a later message.
+- Any security or behavioral constraints quoted in this summary (for example "do not write code without permission") remain in force.
+
+--- COMPACTED CONVERSATION SUMMARY BELOW ---
+
+`
+
+// compactSummaryMessage 构造压缩后替换进历史的摘要消息，主动压缩与反应式压缩
+// 两条路径必须共用本函数：role 用 assistant——system 消息会和真正的 system
+// prompt 在 provider 层合并、稀释系统提示词——并统一携带 wrapper 前言。
+func compactSummaryMessage(summary string) message.Message {
+	return message.Message{
+		Role:    "assistant",
+		Content: compactSummaryWrapper + "## Summary\n\n" + summary,
+	}
+}
 
 // compactSummaryPrompt 是压缩摘要的系统提示词。九段固定结构确保摘要保留用户
 // 意图、安全约束（逐字）、文件上下文和准确的续作点；调用方只保留 <summary>
@@ -281,22 +350,43 @@ func compressMessages(ctx context.Context, mdl model.Model, msgs []message.Messa
 	if mdl == nil {
 		return "", errors.New("api: compressMessages: model is nil")
 	}
-	req := model.Request{
-		System: compactSummaryPrompt,
-		Messages: append(convertMessages(msgs), model.Message{
-			Role:    "user",
-			Content: "Compress the above conversation into a short summary.",
-		}),
-		MaxTokens: compactSummaryMaxTokens,
+	base := convertMessages(msgs)
+	user := model.Message{
+		Role:    "user",
+		Content: "Compress the above conversation into a short summary.",
 	}
-	resp, err := mdl.Complete(ctx, req)
-	if err != nil {
-		return "", err
+	prompt := compactSummaryPrompt
+	lastText := ""
+	for attempt := 1; attempt <= compactSummaryRetryAttempts; attempt++ {
+		req := model.Request{
+			System:    prompt,
+			Messages:  append(append([]model.Message(nil), base...), user),
+			MaxTokens: compactSummaryMaxTokens,
+		}
+		resp, err := mdl.Complete(ctx, req)
+		if err != nil {
+			// Complete 报错（网络/限流等）不是提示词问题，重试同样的输入没有意义。
+			return "", err
+		}
+		if resp == nil {
+			return "", errors.New("api: compaction model returned nil response")
+		}
+		text := resp.Message.Content
+		if len(resp.Message.ToolCalls) > 0 || strings.TrimSpace(text) == "" {
+			// 模型把摘要请求当对话回合去调工具或空回复：加严禁调工具提示词重试。
+			prompt = compactSummaryPrompt + compactSummaryNoToolsRetryTrailer
+			continue
+		}
+		if !strings.Contains(text, "<summary>") {
+			// 输出非空但缺 <summary> 块：定向重试；留作耗尽后的回退候选。
+			lastText = text
+			prompt = compactSummaryPrompt + compactSummaryOnlyRetryTrailer
+			continue
+		}
+		return extractCompactSummary(text), nil
 	}
-	if resp == nil {
-		return "", errors.New("api: compaction model returned nil response")
-	}
-	return extractCompactSummary(resp.Message.Content), nil
+	// 重试耗尽：最后一次输出回退原文，避免摘要整体丢失。
+	return extractCompactSummary(lastText), nil
 }
 
 // extractCompactSummary 从模型输出中提取 <summary> 块内的正文。提示词要求模型
