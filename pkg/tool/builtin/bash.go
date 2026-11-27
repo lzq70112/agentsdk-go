@@ -38,7 +38,7 @@ const (
 	Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked.
 	An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}.
 	A non-zero exit code is not a tool failure: the result returns normally with an "Exit code: N" note appended to the output (grep exit 1 = no match, diff exit 1 = differences, scripts use their own codes). Read the output and the note to decide what to do next; do not retry blindly. Timeouts and commands that fail to start are still reported as errors.
-	Set run_in_background to true for long-running commands (builds, watchers, training): the call returns a job_id immediately and the command keeps running; poll job_output for incremental output and stop it with job_stop.
+	Set run_in_background to true for any command that does not exit on its own: servers, listeners, daemons, dev servers, port forwards, watchers, tail -f, interactive repls, long builds and training jobs. A foreground call blocks the whole turn until the command exits or the timeout hits (up to 60 minutes) — never launch a server in the foreground. The background call returns a job_id immediately; poll job_output for incremental output and stop it with job_stop.
 	When the runtime enables promote-on-timeout, a foreground command that hits its timeout is promoted to a background job (returns a job_id and the output produced so far) instead of being killed.
 	`
 )

@@ -249,3 +249,50 @@ type errReadCloser struct {
 
 func (e *errReadCloser) Read([]byte) (int, error) { return 0, e.err }
 func (e *errReadCloser) Close() error             { return nil }
+
+// 回归：流式分发（StreamSink 非空）是 IM/admin 等流式场景的唯一执行路径，
+// run_in_background 此前在该路径被静默丢弃、长命令前台跑满 timeout 阻塞
+// 整个回合。修复后必须与 Execute 同口径：启动 job 立即返回确认，不等待
+// 命令完成、不产生流式输出。
+func TestBashToolStreamExecuteRunInBackground(t *testing.T) {
+	t.Parallel()
+
+	tool := NewBashToolWithSandbox("", nil)
+	for name, bg := range map[string]interface{}{"bool": true, "string": "true"} {
+		streamed := false
+		started := time.Now()
+		res, err := tool.StreamExecute(context.Background(), map[string]interface{}{
+			"command":           "sleep 30",
+			"run_in_background": bg,
+		}, func(string, bool) { streamed = true })
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("%s: stream execute failed: %v", name, err)
+		}
+		if streamed {
+			t.Fatalf("%s: background job must not stream output", name)
+		}
+		if !res.Success || !strings.Contains(res.Output, "job_id=") {
+			t.Fatalf("%s: expected background ack, got success=%v output=%q", name, res.Success, res.Output)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("%s: background dispatch waited for command completion: %s", name, elapsed)
+		}
+		data, ok := res.Data.(map[string]interface{})
+		if !ok {
+			t.Fatalf("%s: expected data map, got %T", name, res.Data)
+		}
+		id, _ := data["job_id"].(string)
+		if id == "" {
+			t.Fatalf("%s: expected job_id in data, got %#v", name, data)
+		}
+		job, ok := tool.jobs.get(id)
+		if !ok {
+			t.Fatalf("%s: job %s not registered", name, id)
+		}
+		if status, _, _, _ := job.snapshot(); status != bashJobRunning {
+			t.Fatalf("%s: expected running job, got %s", name, status)
+		}
+		job.stop()
+	}
+}

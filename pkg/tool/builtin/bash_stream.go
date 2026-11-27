@@ -38,6 +38,14 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 		return nil, errors.New("bash tool is not initialised")
 	}
 
+	// 后台分支与 Execute 同口径：run_in_background 命中即委托 Execute 走
+	// executeBackground，启动 job 立即返回。流式分发的场景（StreamSink 非空）
+	// 此前会静默丢弃该参数、前台跑满 timeout——后台结果是一行 job_id 确认，
+	// 没有增量输出语义，委托后 StreamSink 在此路径不生效。
+	if bashRunInBackground(params) {
+		return b.Execute(ctx, params)
+	}
+
 	command, err := extractCommand(params)
 	if err != nil {
 		return nil, err
