@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -208,6 +209,26 @@ func newMemoryRuntime(opts Options, sandboxRoot string) *memoryRuntime {
 		},
 		ctx:    ctx,
 		cancel: cancel,
+	}
+}
+
+// newMemoryBucketDirResolver 构造 memory_review 工具的桶目录解析闭包：
+// New() 时以 opts.Memory 快照判断可用性（禁用/无目录即 nil，工具不注册），
+// Execute 时才解析——此时会话 ID 已随 ctx 注入，PerSession 桶按当前会话派生，
+// 多用户 IM 下各会话只梳理自己的记忆。与 newMemoryRuntime 同款启用判断。
+func newMemoryBucketDirResolver(opts Options) func(context.Context) (string, error) {
+	mem := opts.Memory
+	if mem == nil || !mem.enabled() || strings.TrimSpace(mem.Dir) == "" {
+		return nil
+	}
+	dir := strings.TrimSpace(mem.Dir)
+	perSession := mem.PerSession
+	return func(ctx context.Context) (string, error) {
+		sessionID, ok := ToolSessionIDFromContext(ctx)
+		if !ok || strings.TrimSpace(sessionID) == "" {
+			return "", errors.New("memory review: no session id in context")
+		}
+		return (&memoryStore{autoDir: dir, perSession: perSession}).sessionBucketDir(sessionID), nil
 	}
 }
 

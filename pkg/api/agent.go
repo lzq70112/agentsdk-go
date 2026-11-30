@@ -194,6 +194,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	registry := tool.NewRegistry()
+	// memory_review 的桶目录解析闭包：延迟到工具 Execute 时才解析（此时
+	// 会话 ID 已注入 ctx），Memory 禁用/无目录时为 nil，工具不注册。
+	opts.memoryBucketDir = newMemoryBucketDirResolver(opts)
 	subagent, bash, err := registerTools(registry, opts, settings, opts.skReg)
 	if err != nil {
 		return nil, err

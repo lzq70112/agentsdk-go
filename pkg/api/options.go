@@ -326,6 +326,10 @@ type Options struct {
 	// memoryExtractGuard 是抽取子代理专用的严格写守卫（spec §7.1）：write/edit
 	// 只允许落记忆目录内的主题 .md。仅 memoryExtractor.buildSubOptions 会设置。
 	memoryExtractGuard *memoryWriteGuard
+	// memoryBucketDir 由 New() 在 registerTools 前构造：从 ctx 解析当前会话
+	// 并返回其 auto 记忆桶绝对路径，供 memory_review 内置工具消费；Memory
+	// 禁用或无派生目录时为 nil（工具不注册）。仅 New() 内部设置，宿主不可见。
+	memoryBucketDir func(context.Context) (string, error)
 }
 
 func DefaultSubagentDefinitions() []subagents.Definition {
