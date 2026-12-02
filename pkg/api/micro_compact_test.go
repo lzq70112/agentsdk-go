@@ -251,3 +251,52 @@ func TestCompactor_MicroCompactSkipsSingleTurnHistory(t *testing.T) {
 		t.Fatalf("in-turn tool result was pruned: %q", last.ToolCalls[0].Result)
 	}
 }
+
+// TestCompactor_MicroCompactSkipsHistoryWithoutRealUser 固化无锚保险丝：
+// 历史里不存在真实 user 消息（全量压缩把用户输入折进摘要后的典型形态）时，
+// 回合边界无从定位，微压缩必须整体不动作——宁可放弃修剪也不把当前工作
+// 材料压成占位符（2026-12-02 生产事故：无锚状态下 342 次工具调用中 338 次
+// 结果被压，模型循环重读文件空转至烧光迭代上限）。
+func TestCompactor_MicroCompactSkipsHistoryWithoutRealUser(t *testing.T) {
+	t.Parallel()
+
+	hist := message.NewHistory()
+	hist.Append(compactSummaryMessage("earlier summary"))
+	hist.Append(syntheticFact("memory surfaced for this turn"))
+	for i := 0; i < 6; i++ {
+		hist.Append(message.Message{
+			Role:             "assistant",
+			Content:          fmt.Sprintf("working step %d", i),
+			ReasoningContent: fmt.Sprintf("reasoning %d", i),
+		})
+		hist.Append(message.Message{
+			Role: "tool",
+			ToolCalls: []message.ToolCall{{
+				ID:     fmt.Sprintf("t-%d", i),
+				Name:   "read",
+				Result: fmt.Sprintf("working output %d: %s", i, strings.Repeat("z", 500)),
+			}},
+		})
+	}
+
+	comp := newCompactor(CompactConfig{
+		Enabled:            true,
+		Threshold:          0.99,
+		PreserveCount:      2,
+		MicroPreserveCount: 2,
+	}, defaultClaudeContextLimit)
+
+	if comp.maybeMicroCompact(hist) {
+		t.Fatal("expected micro-compaction to skip history without a real user anchor")
+	}
+	msgs := hist.All()
+	for i, m := range msgs {
+		if m.Role != "tool" {
+			continue
+		}
+		want := fmt.Sprintf("working output %d: %s", (i-3)/2, strings.Repeat("z", 500))
+		if got := m.ToolCalls[0].Result; got != want {
+			t.Fatalf("tool result %d pruned without anchor: %q", i, got[:40])
+		}
+	}
+}

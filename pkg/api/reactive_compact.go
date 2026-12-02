@@ -49,12 +49,13 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		return didMicroCompact, nil
 	}
 
-	// 环境事实类合成消息永不压缩：从摘要输入中分离出来，压缩后原样保留。
-	summarySource, rest := partitionSynthetic(snapshot[:cut])
+	// 环境事实类合成消息与真实用户消息永不压缩：从区间中分离出来，压缩后
+	// 原样保留；摘要输入含真实 user 原文供九段第 6 段转述。
+	summarySource, rest, summaryInput := partitionProtected(snapshot[:cut])
 	if len(rest) == 0 {
 		return didMicroCompact, nil
 	}
-	summary, err := compressMessages(ctx, mdl, stripToolIO(rest))
+	summary, err := compressMessages(ctx, mdl, stripToolIO(summaryInput))
 	if err != nil {
 		return false, err
 	}

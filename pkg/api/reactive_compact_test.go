@@ -53,6 +53,21 @@ func TestRunLoopReactiveCompactsAndRetriesOnPromptTooLong(t *testing.T) {
 			Result: strings.Repeat("x", 400),
 		}},
 	})
+	// 压缩区间 [0, cut) 须含可摘要内容（user-only 区间会被判空拒绝压缩）：
+	// 尾部追加一对 asst/tool，让 analysis/t1 随摘要消失、t2 span 完整保留。
+	hist.Append(message.Message{
+		Role:      "assistant",
+		Content:   "follow-up",
+		ToolCalls: []message.ToolCall{{ID: "t2", Name: "read"}},
+	})
+	hist.Append(message.Message{
+		Role: "tool",
+		ToolCalls: []message.ToolCall{{
+			ID:     "t2",
+			Name:   "read",
+			Result: strings.Repeat("x", 400),
+		}},
+	})
 
 	rt := &Runtime{
 		opts: Options{},

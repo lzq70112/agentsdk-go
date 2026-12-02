@@ -25,13 +25,22 @@ func (c *compactor) maybeMicroCompact(hist *message.History) bool {
 	// 回合内的工具结果被压成占位符后，模型会在同一回合内反复重读同一文件
 	// 而空转；对齐 comate preserve_turn 语义——回合内的工作材料在回合结束
 	// 前原样保留，只修剪更早回合的历史。
+	// 扫描不到真实 user 消息（如全量压缩把用户输入折进摘要后的历史）时
+	// 没有可靠边界，直接不压：把无锚状态下的一切都当旧历史压掉，恰恰会
+	// 压光当前回合的工作材料（2026-12-02 生产事故根因）；空间回收交由
+	// 全量压缩兜底，它对真实 user 消息本身有原文保留豁免。
+	turnStart := -1
 	for i := len(snapshot) - 1; i >= 0; i-- {
-		if snapshot[i].Role == "user" && !isSyntheticMessage(snapshot[i]) {
-			if i < cut {
-				cut = i
-			}
+		if isRealUserMessage(snapshot[i]) {
+			turnStart = i
 			break
 		}
+	}
+	if turnStart < 0 {
+		return false
+	}
+	if turnStart < cut {
+		cut = turnStart
 	}
 	if cut <= 0 {
 		return false
