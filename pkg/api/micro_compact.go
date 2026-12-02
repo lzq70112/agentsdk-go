@@ -21,6 +21,21 @@ func (c *compactor) maybeMicroCompact(hist *message.History) bool {
 	}
 
 	cut := len(snapshot) - c.cfg.MicroPreserveCount
+	// 回合边界：切点不得越过当前回合起点（最后一条真实 user 消息）。当前
+	// 回合内的工具结果被压成占位符后，模型会在同一回合内反复重读同一文件
+	// 而空转；对齐 comate preserve_turn 语义——回合内的工作材料在回合结束
+	// 前原样保留，只修剪更早回合的历史。
+	for i := len(snapshot) - 1; i >= 0; i-- {
+		if snapshot[i].Role == "user" && !isSyntheticMessage(snapshot[i]) {
+			if i < cut {
+				cut = i
+			}
+			break
+		}
+	}
+	if cut <= 0 {
+		return false
+	}
 	changed := false
 	for i := 0; i < cut; i++ {
 		if isSyntheticMessage(snapshot[i]) {
