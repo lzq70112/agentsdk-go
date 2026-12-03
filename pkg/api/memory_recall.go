@@ -27,6 +27,12 @@ const (
 	memoryMetadataOrigin     = "origin"
 	memoryMetadataPaths      = "memory_paths"
 	memoryMetadataTotalBytes = "memory_total_bytes"
+
+	// memoryMetadataSessionDirPath 是会话目录提示消息里记录的当时会话桶路径
+	//（ToSlash 归一）。去重按路径比对：memory_dir 迁移/配置变更后历史里的旧
+	// 提示路径与当前解析桶不一致，据此补注入新提示（实机事故：迁移后长会话
+	// 照旧路径写记忆，召回永远扫不到）。
+	memoryMetadataSessionDirPath = "session_dir_path"
 )
 
 // memorySelector 从候选中挑出本回合要注入的记忆。一期是确定性 keyword 选择器，
@@ -442,9 +448,12 @@ func (rt *Runtime) consumeMemoryRecall(prep *preparedRun) {
 }
 
 // injectMemoryDirHint 在 PerSession 模式下向会话历史注入一条"本会话记忆目录"
-// 提示（合成 user 消息，带压缩豁免标记，历史去重保证每会话仅一条）。常驻
-// memory-usage 提示在 PerSession 下不可用（路径无法按会话派生），没有这条
-// 提示主对话只能凭旧上下文猜路径，会把用户要求记住的信息写到桶根等本会话
+// 提示（合成 user 消息，带压缩豁免标记）。去重按路径比对：历史提示记录的桶
+// 路径与当前解析的一致才跳过——memory_dir 迁移/配置变更后旧提示（压缩豁免）
+// 仍留在历史里，按路径去重才能补注入新路径；旧格式提示无路径元数据，一律视
+// 为过期补注入（实机事故：迁移后长会话照旧路径写记忆，召回永远扫不到）。
+// 常驻 memory-usage 提示在 PerSession 下不可用（路径无法按会话派生），没有这
+// 条提示主对话只能凭旧上下文猜路径，会把用户要求记住的信息写到桶根等本会话
 // 召回扫不到的位置，且防双写会连带压制抽取兜底。
 func (rt *Runtime) injectMemoryDirHint(prep *preparedRun) {
 	if rt == nil || rt.memory == nil || !rt.memory.cfg.PerSession {
@@ -457,25 +466,36 @@ func (rt *Runtime) injectMemoryDirHint(prep *preparedRun) {
 	if sessionID == "" {
 		return
 	}
+	bucket := filepath.ToSlash(rt.memory.store.sessionBucketDir(sessionID))
+	stale := false
 	for _, m := range prep.history.All() {
 		if m.Metadata == nil {
 			continue
 		}
-		if origin, _ := m.Metadata[memoryMetadataOrigin].(string); origin == memoryOriginSessionDir {
+		if origin, _ := m.Metadata[memoryMetadataOrigin].(string); origin != memoryOriginSessionDir {
+			continue
+		}
+		if prev, _ := m.Metadata[memoryMetadataSessionDirPath].(string); prev == bucket {
 			return
 		}
+		stale = true
 	}
-	bucket := rt.memory.store.sessionBucketDir(sessionID)
+	content := "<system-reminder>\nMemory directory for this session: " + bucket +
+		"\nWhen the user asks you to remember something, write it as a topic .md file (frontmatter: name/description/type) in this directory. " +
+		"Memories outside this directory are not surfaced for this session."
+	if stale {
+		content += "\nThis supersedes any earlier memory directory hint in this conversation."
+	}
+	content += "\n</system-reminder>"
 	prep.history.Append(message.Message{
-		Role: "user",
-		Content: "<system-reminder>\nMemory directory for this session: " + filepath.ToSlash(bucket) +
-			"\nWhen the user asks you to remember something, write it as a topic .md file (frontmatter: name/description/type) in this directory. " +
-			"Memories outside this directory are not surfaced for this session.\n</system-reminder>",
+		Role:    "user",
+		Content: content,
 		Metadata: map[string]any{
-			metadataTimestamp:    time.Now().UnixMilli(),
-			metadataSynthetic:    true,
-			metadataSyntheticKey: memoryOriginSessionDir,
-			memoryMetadataOrigin: memoryOriginSessionDir,
+			metadataTimestamp:            time.Now().UnixMilli(),
+			metadataSynthetic:            true,
+			metadataSyntheticKey:         memoryOriginSessionDir,
+			memoryMetadataOrigin:         memoryOriginSessionDir,
+			memoryMetadataSessionDirPath: bucket,
 		},
 	})
 }

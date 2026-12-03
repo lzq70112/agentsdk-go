@@ -75,6 +75,81 @@ func TestMemoryDirHintInjectOncePerSession(t *testing.T) {
 	}
 }
 
+// TestMemoryDirHintReinjectAfterDirChange 守住迁移自愈：目录提示按路径去重，
+// memory_dir 迁移/配置变更后（当前解析桶 ≠ 历史提示记录的路径，或旧格式提示
+// 无路径元数据）必须补注入携带新路径、supersede 声明与路径元数据的新提示——
+// 否则长会话照旧路径写记忆，召回永远扫不到（实机事故：muse 状态记忆落旧根，
+// 新根召回不到）。
+func TestMemoryDirHintReinjectAfterDirChange(t *testing.T) {
+	dir := t.TempDir()
+	rt := &Runtime{memory: &memoryRuntime{
+		cfg:   MemoryOptions{Dir: dir, PerSession: true},
+		store: &memoryStore{autoDir: dir, perSession: true},
+	}}
+	prep := preparedRun{
+		ctx:        context.Background(),
+		prompt:     "请记住一些信息",
+		history:    message.NewHistory(),
+		normalized: Request{SessionID: "dingtalk:user:1001", RequestID: "r1"},
+	}
+	rt.injectMemoryDirHint(&prep)
+	if prep.history.Len() != 1 {
+		t.Fatalf("first injection expected, len=%d", prep.history.Len())
+	}
+
+	// memory_dir 迁移：同一历史换新目录（当前解析桶变化）→ 补注入新提示。
+	migrated := t.TempDir()
+	rtNew := &Runtime{memory: &memoryRuntime{
+		cfg:   MemoryOptions{Dir: migrated, PerSession: true},
+		store: &memoryStore{autoDir: migrated, perSession: true},
+	}}
+	rtNew.injectMemoryDirHint(&prep)
+	if prep.history.Len() != 2 {
+		t.Fatalf("stale hint must be superseded after dir change, len=%d", prep.history.Len())
+	}
+	fresh := prep.history.All()[1]
+	bucket := filepath.ToSlash(rtNew.memory.store.sessionBucketDir("dingtalk:user:1001"))
+	if !strings.Contains(fresh.Content, bucket) {
+		t.Fatalf("new hint must carry migrated bucket path %q, got %q", bucket, fresh.Content)
+	}
+	if !strings.Contains(fresh.Content, "supersedes any earlier memory directory hint") {
+		t.Fatalf("supersede note missing: %q", fresh.Content)
+	}
+	if fresh.Metadata[memoryMetadataSessionDirPath] != bucket {
+		t.Fatalf("hint must record bucket path in metadata, got %v", fresh.Metadata[memoryMetadataSessionDirPath])
+	}
+
+	// 当前路径的提示已在历史中：不再注入。
+	rtNew.injectMemoryDirHint(&prep)
+	if prep.history.Len() != 2 {
+		t.Fatal("hint carrying current path must suppress re-injection")
+	}
+
+	// 旧格式提示（无路径元数据，旧版本注入）：视为过期，补注入。
+	legacyPrep := preparedRun{
+		ctx:        context.Background(),
+		prompt:     "请记住一些信息",
+		history:    message.NewHistory(),
+		normalized: Request{SessionID: "dingtalk:user:1001", RequestID: "r1"},
+	}
+	legacyPrep.history.Append(message.Message{
+		Role:    "user",
+		Content: "<system-reminder>\nMemory directory for this session: C:/legacy/bucket\n</system-reminder>",
+		Metadata: map[string]any{
+			metadataSynthetic:    true,
+			metadataSyntheticKey: memoryOriginSessionDir,
+			memoryMetadataOrigin: memoryOriginSessionDir,
+		},
+	})
+	rt.injectMemoryDirHint(&legacyPrep)
+	if legacyPrep.history.Len() != 2 {
+		t.Fatal("legacy hint without path metadata must be superseded")
+	}
+	if !strings.Contains(legacyPrep.history.All()[1].Content, "supersedes any earlier memory directory hint") {
+		t.Fatal("supersede note missing for legacy hint")
+	}
+}
+
 func TestMemoryQueryGate(t *testing.T) {
 	tests := []struct {
 		name string
