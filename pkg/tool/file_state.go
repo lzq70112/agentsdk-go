@@ -80,7 +80,7 @@ func (s *FileState) Guard(path string) error {
 		return fmt.Errorf("file has not been read yet. Read it first before writing to it: %s", path)
 	}
 	if !entry.fullRead {
-		return fmt.Errorf("file has only been partially read; read the whole file before editing it: %s", path)
+		return fmt.Errorf("file has only been partially read; read the whole file in ONE read call (no offset/limit, or limit >= total line count) before editing it: %s. Files containing lines longer than 2000 characters can never be fully read - modify those via bash instead", path)
 	}
 	current, err := fingerprintOf(path)
 	if err != nil {

@@ -36,9 +36,12 @@ const (
 	memoryExtractMaxIterations = 12
 	// memoryStateFileName 是记忆桶目录下的游标状态文件名。
 	memoryStateFileName = ".memory_state.json"
-	// memoryExtractTools 是抽取子代理的工具白名单：只读四件套 + 记忆写入两件，
-	// 无 bash（spec §8-3 安全偏离）。
-	memoryExtractTools = "read,write,edit,glob,grep"
+	// memoryExtractTools 是抽取子代理的工具白名单：只读四件套 + write，无
+	// bash、无 edit（spec §8-3 安全偏离）。不含 edit：记忆文件更新统一走
+	// "一次整读 → write 整文件覆盖"（extract.md 有指引），edit 的部分读前置
+	// 守卫会把轮次预算耗在重读重试上（实机踩坑：edit 连拒 3 次打满 12 轮，
+	// 整批记忆随游标推进丢失）。
+	memoryExtractTools = "read,write,glob,grep"
 )
 
 // memoryStateFile 是 .memory_state.json 的落盘形态：游标记录已抽取处理过的

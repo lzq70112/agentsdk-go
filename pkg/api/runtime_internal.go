@@ -265,6 +265,9 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		// snapshot，保证消息永远在 tool results 之后（协议序列合法）。
 		rt.drainSteerQueue(strings.TrimSpace(prep.normalized.SessionID))
 		toolDefs := availableToolsForSession(rt.registry, prep.toolWhitelist, rt.deferred, prep.normalized.SessionID)
+		if rt.opts.ToolFilter != nil {
+			toolDefs = rt.opts.ToolFilter(ctx, toolDefs)
+		}
 
 		if rt.compactor != nil {
 			if _, err := rt.compactor.maybeCompact(ctx, prep.history, mdl, systemPrompt, toolDefs); err != nil {

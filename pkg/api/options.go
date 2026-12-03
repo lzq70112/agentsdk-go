@@ -257,6 +257,13 @@ type Options struct {
 	EnabledBuiltinTools    []string
 	DisallowedTools        []string
 	CustomTools            []tool.Tool
+	// ToolFilter 在每轮模型调用前按回合上下文过滤下发给模型的工具定义：
+	// 入参是运行回合的 ctx 与本轮已组装的工具定义，返回值即模型实际可见的
+	// 列表（返回入参切片表示不过滤）。典型用途：按回合身份隐藏渠道专属
+	// 工具——如收件人绑定的发送类工具在无收件人身份的管理端/后台回合中
+	// 直接不可见，而非调用后报错。只影响模型可见性，不影响工具注册与执行；
+	// nil 表示不过滤。随 buildSubOptions 继承给子 runtime。
+	ToolFilter func(ctx context.Context, defs []model.ToolDefinition) []model.ToolDefinition
 	MCPServers             []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时

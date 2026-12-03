@@ -63,14 +63,16 @@ func TestReadToolOffsetLimitAndTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read execute failed: %v", err)
 	}
-	if strings.Count(res.Output, "\n") != 1 {
-		t.Fatalf("expected two lines in output, got %q", res.Output)
-	}
 	if strings.Contains(res.Output, "one") || strings.Contains(res.Output, "two") || !strings.Contains(res.Output, "three") {
 		t.Fatalf("unexpected output subset: %q", res.Output)
 	}
 	if !strings.Contains(res.Output, "...(truncated)") {
 		t.Fatalf("expected truncation suffix: %q", res.Output)
+	}
+	// 截断的读必须附带"未读全"提示行：让模型在 edit 被前置守卫拒绝之前
+	// 就知道补救路径（一次整读 / 超长行文件走 bash）。
+	if !strings.Contains(res.Output, "[note] partial read: showing lines 3-4 of 4") {
+		t.Fatalf("expected partial-read note: %q", res.Output)
 	}
 	data := res.Data.(map[string]any)
 	if !data["truncated"].(bool) {

@@ -145,6 +145,14 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 		}, nil
 	}
 
+	// 截断时在输出尾部提示"未读全"及其补救路径，让模型在 edit 被前置守卫
+	// 拒绝之前就知道：整读需一次调用带足 limit；含超长行的文件永远读不全，
+	// 应直接走 bash 修改。
+	if truncated {
+		formatted += fmt.Sprintf("\n[note] partial read: showing lines %d-%d of %d. To enable edit/write, read the whole file in ONE call (pass limit >= %d, no offset). Files containing lines longer than %d characters can never be fully read - edit those via bash instead.",
+			offset, offset+returned-1, totalLines, totalLines, r.maxLineLength)
+	}
+
 	return &tool.ToolResult{
 		Success: true,
 		Output:  formatted,
