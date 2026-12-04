@@ -195,12 +195,15 @@ type SubagentRegistration struct {
 
 // SubagentCompletion 描述一次子 agent 完成事件。History 是该子会话自身的隔离历史
 // 快照（不含主会话历史），宿主可据此在 SDK 之外持久化子会话，便于排查问题。
+// StopReason 是子会话最后一个回合的原始 stop_reason（执行失败或创建失败时为空），
+// 宿主可据此识别"输出被截断"类异常收尾。
 type SubagentCompletion struct {
 	MainSessionID string
 	SubSessionID  string
 	Name          string
 	AgentType     string
 	History       []message.Message
+	StopReason    string
 	Err           error
 }
 

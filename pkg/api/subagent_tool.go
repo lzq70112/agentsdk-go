@@ -302,7 +302,7 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	subRuntime, err := New(subCtx, subOpts)
 	if err != nil {
 		runtimeLogger.warnf("[subagent] 创建子 Runtime 失败 main_session=%s name=%s: %v", sessionID, name, err)
-		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, nil, err)
+		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, nil, "", err)
 		return "", fmt.Errorf("创建子 agent 失败: %w", err)
 	}
 	defer subRuntime.Close()
@@ -317,7 +317,7 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	if err != nil {
 		runtimeLogger.warnf("[subagent] 子 agent 执行失败 main_session=%s sub_session=%s name=%s duration=%s: %v",
 			sessionID, subSessionID, name, time.Since(start), err)
-		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, err)
+		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, "", err)
 		return "", fmt.Errorf("子 agent 执行失败: %w", err)
 	}
 	// 缓存子会话历史供后续追问续跑：历史取自子 runtime 的内存快照
@@ -325,18 +325,31 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	if hasHistory {
 		t.storeSubSession(subSessionID, agentType, history)
 	}
-	t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, nil)
 
-	output := ""
+	output, stopReason := "", ""
 	if res.Result != nil {
-		output = res.Result.Output
+		output, stopReason = res.Result.Output, res.Result.StopReason
 	}
+	// 截断假成功检测：Run 无错但末轮 stop_reason 表示单次输出预算耗尽、且没有
+	// 产出任何文本——reasoning 模型（思考与输出共享预算）面对整批大生成时会把
+	// 预算烧在思考流上，收尾时无输出无工具调用，不在此拦下会被当正常完成回报
+	// 给父回合（空报告假成功）。有文本产出时不算失败（工作可能已完成），仅把
+	// stop_reason 透传给宿主自行判断。
+	if strings.TrimSpace(output) == "" && isOutputLimitStopReason(stopReason) {
+		err := fmt.Errorf("子 agent 输出被截断（stop_reason=%s）且未产出任何文本：单次输出预算已被推理/生成耗尽，任务未完成；请缩小任务粒度（小步派发）或调大 max_tokens 后重试", stopReason)
+		runtimeLogger.warnf("[subagent] 子 agent 空输出截断 main_session=%s sub_session=%s name=%s duration=%s stop_reason=%s",
+			sessionID, subSessionID, name, time.Since(start), stopReason)
+		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, stopReason, err)
+		return "", fmt.Errorf("子 agent 执行失败: %w", err)
+	}
+	t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, stopReason, nil)
 	return output, nil
 }
 
 // notifySubagentCompletion 调用宿主的子会话完成回调（若已配置）。回调在子会话历史
 // 快照就绪后触发，同步派发与后台任务共用同一入口，保证宿主不漏接任何子会话。
-func (t *subagentTool) notifySubagentCompletion(mainSessionID, subSessionID, name string, agentType AgentType, history []message.Message, err error) {
+// stopReason 是子会话末轮 stop_reason（创建失败/执行失败时为空）。
+func (t *subagentTool) notifySubagentCompletion(mainSessionID, subSessionID, name string, agentType AgentType, history []message.Message, stopReason string, err error) {
 	handler := t.opts.SubagentCompletionHandler
 	if handler == nil {
 		return
@@ -347,6 +360,7 @@ func (t *subagentTool) notifySubagentCompletion(mainSessionID, subSessionID, nam
 		Name:          name,
 		AgentType:     agentType.Name,
 		History:       history,
+		StopReason:    stopReason,
 		Err:           err,
 	})
 }

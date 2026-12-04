@@ -230,11 +230,22 @@ func defaultTokenLimit(rt *Runtime) int {
 	return rt.opts.TokenLimit
 }
 
+// isOutputLimitStopReason 判定 stop_reason 是否表示单次输出预算耗尽。
+// "max_tokens" 是 Anthropic 措辞，"length" 是 OpenAI 系 finish_reason 对同一
+// 语义的措辞（pkg/model/openai.go 原样透传），两者同义。
+func isOutputLimitStopReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "max_tokens", "length":
+		return true
+	}
+	return false
+}
+
 func shouldEscalateMaxTokens(resp *model.Response, cfg MaxTokensEscalationConfig, attempts int) bool {
 	if resp == nil || !cfg.Enabled || attempts >= cfg.MaxAttempts {
 		return false
 	}
-	return strings.TrimSpace(resp.StopReason) == "max_tokens"
+	return isOutputLimitStopReason(resp.StopReason)
 }
 
 func nextEscalatedMaxTokens(current, ceiling int) int {

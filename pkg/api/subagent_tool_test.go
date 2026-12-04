@@ -3037,3 +3037,126 @@ func TestSubagentTool_CompletionHandlerFiresOnFailure(t *testing.T) {
 		t.Fatal("completion err = nil, want non-nil on failure")
 	}
 }
+
+// fixedStopModel 每次调用都返回相同 content+stop_reason：用于测试"升档重试
+// 反复发生但每次仍撞输出上限"的场景（reasoning 模型面对整批大生成的极端形态）。
+type fixedStopModel struct {
+	calls   int
+	content string
+	stop    string
+}
+
+func (m *fixedStopModel) Complete(context.Context, model.Request) (*model.Response, error) {
+	return nil, errors.New("unexpected non-streaming call")
+}
+
+func (m *fixedStopModel) CompleteStream(_ context.Context, _ model.Request, cb model.StreamHandler) error {
+	m.calls++
+	return cb(model.StreamResult{Final: true, Response: &model.Response{
+		Message:    model.Message{Role: "assistant", Content: m.content},
+		StopReason: m.stop,
+	}})
+}
+
+// TestSubagentTool_EmptyOutputTruncationFailsDispatch 验证意图：reasoning 模型
+// （思考与输出共享单次 max_tokens）面对整批大生成时会把预算烧在思考流上，子 agent
+// 收尾时无文本无工具调用，Run 不报错、仓库零改动，父回合却收到"成功+空报告"
+// （空转假成功）。完整链路应为：升档重试（0→8192→16384→32768，MaxAttempts=3）
+// 每次仍截断 → runLoop 返回最终截断响应 → dispatch 把"输出预算耗尽 + 空输出"
+// 判为失败，让父回合可感知、可重试；若业务语义变化（例如允许子 agent 静默完成），
+// 这条测试应当挂起提示重新审视。
+func TestSubagentTool_EmptyOutputTruncationFailsDispatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mm := &fixedStopModel{content: "", stop: "length"}
+	var captured SubagentCompletion
+	opts := Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "main",
+		EnabledBuiltinTools: []string{"read"},
+		AutoCompact:         CompactConfig{Enabled: false},
+		SubagentCompletionHandler: func(c SubagentCompletion) {
+			captured = c
+		},
+	}
+	rt, err := New(ctx, opts)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	defer rt.Close()
+
+	st := newSubagentTool(opts)
+	st.bindRuntime(rt)
+	res, err := st.Execute(WithToolSessionID(ctx, "s"), map[string]any{
+		"name":        "child",
+		"instruction": "干活",
+	})
+	// subagentTool.Execute 把 dispatch 的 error 包装成 Success=false 的 ToolResult，
+	// 模型侧看到的是失败结果；父回合据此可感知可重试。
+	if err != nil {
+		t.Fatalf("Execute returned error (failure should be a ToolResult, not error): %v", err)
+	}
+	if res.Success {
+		t.Fatalf("expected failure on empty-output truncation, got success: %+v", res)
+	}
+	if !strings.Contains(res.Output, "输出被截断") {
+		t.Fatalf("result should mention truncation, got: %s", res.Output)
+	}
+	// 升档重试链：0 起步 + 3 次升档尝试 = 共 4 次模型调用，全部截断。
+	if mm.calls != 4 {
+		t.Fatalf("expected 4 model calls (initial + 3 escalations), got %d", mm.calls)
+	}
+	if captured.Err == nil {
+		t.Fatal("SubagentCompletion.Err = nil, want truncation error")
+	}
+	if captured.StopReason != "length" {
+		t.Fatalf("SubagentCompletion.StopReason = %q, want %q", captured.StopReason, "length")
+	}
+}
+
+// TestSubagentTool_TruncatedButNonEmptyOutputNotFailed 验证对照语义：末轮虽撞输出
+// 上限（升档重试后仍截断）、但有文本产出时不得判失败——工作可能已完成，只是总结
+// 被截断；SDK 只透传 stop_reason 供宿主自行判断，避免误伤已完成的任务。
+func TestSubagentTool_TruncatedButNonEmptyOutputNotFailed(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mm := &fixedStopModel{content: "已完成，总结如上", stop: "length"}
+	var captured SubagentCompletion
+	opts := Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "main",
+		EnabledBuiltinTools: []string{"read"},
+		AutoCompact:         CompactConfig{Enabled: false},
+		SubagentCompletionHandler: func(c SubagentCompletion) {
+			captured = c
+		},
+	}
+	rt, err := New(ctx, opts)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	defer rt.Close()
+
+	st := newSubagentTool(opts)
+	st.bindRuntime(rt)
+	res, err := st.Execute(WithToolSessionID(ctx, "s"), map[string]any{
+		"name":        "child",
+		"instruction": "干活",
+	})
+	if err != nil {
+		t.Fatalf("Execute should succeed with non-empty output, got error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got: %s", res.Output)
+	}
+	if captured.Err != nil {
+		t.Fatalf("SubagentCompletion.Err = %v, want nil", captured.Err)
+	}
+	if captured.StopReason != "length" {
+		t.Fatalf("SubagentCompletion.StopReason = %q, want %q", captured.StopReason, "length")
+	}
+}
