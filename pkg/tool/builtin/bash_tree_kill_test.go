@@ -63,6 +63,26 @@ func TestBashToolTimeoutKillsDescendantProcesses(t *testing.T) {
 	bashTreeKillMarkerGone(t, marker, 5*time.Second)
 }
 
+// TestBashToolTimeoutPathBounded 超时路径有界返回：命令永不退出时，Execute
+// 必须在超时 + 树杀预算 + WaitDelay 量级内返回超时错误。树杀钩子被 Go
+// watchCtx goroutine 同步调用，若钩子挂住，WaitDelay/Kill 兜底全部不启动、
+// Execute 永久挂死（生产实证：工具调用 1348s 不返回）——上界即回归哨兵。
+func TestBashToolTimeoutPathBounded(t *testing.T) {
+	dir := cleanTempDir(t)
+	bashTool := NewBashToolWithRoot(dir)
+	bashTool.AllowShellMetachars(true)
+
+	// 1s 超时 + 2s 树杀预算（Windows）+ 5s WaitDelay + 余量 ≤ 15s。
+	_, err := bashTreeKillExecute(t, bashTool, context.Background(), map[string]interface{}{
+		"command": "sleep 600",
+		"workdir": dir,
+		"timeout": 1,
+	}, 15*time.Second)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
 // TestBashToolContextCancelKillsProcessTree 取消树杀：上层取消 context
 // 与超时同义，整棵进程树必须一并终止。
 func TestBashToolContextCancelKillsProcessTree(t *testing.T) {

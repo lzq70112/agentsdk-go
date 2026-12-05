@@ -3,10 +3,19 @@
 package toolbuiltin
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strconv"
+	"time"
 )
+
+// bashKillTreeBudget taskkill 整树终止的执行预算。cmd.Cancel 钩子被 Go
+// runtime 的 watchCtx goroutine 同步调用，taskkill 若挂住（目标树含僵死
+// 进程等罕见状态），WaitDelay/Kill 兜底全部不会启动，cmd.Wait 连同 Execute
+// 永久挂死（生产实证：工具调用 1348s 不返回）。超预算即放弃树杀、回退根
+// 进程强杀（TerminateProcess 系统调用不会挂住），保证 Cancel 有界返回。
+const bashKillTreeBudget = 2 * time.Second
 
 // bashConfigureProcessGroup Windows 无进程组等价物；整树终止由
 // taskkill /T 完成，无需额外 spawn 配置。
@@ -19,5 +28,15 @@ func bashKillProcessTree(p *os.Process) error {
 	if p == nil {
 		return nil
 	}
-	return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), bashKillTreeBudget)
+	defer cancel()
+	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid))
+	err := kill.Run()
+	if err == nil {
+		return nil
+	}
+	// taskkill 超时/失败：至少强杀根进程兜底——bash 根一死，watchCtx 即可
+	// 继续走 WaitDelay/Kill 收尾，Execute 有界返回；不挂死优先于杀全树。
+	_ = p.Kill()
+	return err
 }
