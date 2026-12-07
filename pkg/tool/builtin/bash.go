@@ -99,8 +99,10 @@ type BashTool struct {
 	outputThresholdBytes int
 	diskLimitBytes       int64
 	promoteOnTimeout     bool
-	jobs                 *bashJobRegistry
-	openPipes            func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error)
+	jobs *bashJobRegistry
+	// openPipes 为 cmd 挂接输出管道并返回读端（测试注入点；默认手动 os.Pipe，
+	// 见 openCommandPipes）。closeWriteEnds 须在 cmd.Start 成功后调用。
+	openPipes func(cmd *exec.Cmd) (stdout, stderr io.ReadCloser, closeWriteEnds func(), err error)
 	// childEnvAllowlist 非空时 bash 子进程环境按名单过滤（nil/空 = 全量继承）。
 	childEnvAllowlist []string
 }

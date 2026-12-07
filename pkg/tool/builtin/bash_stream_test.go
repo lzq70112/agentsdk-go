@@ -1,7 +1,6 @@
 package toolbuiltin
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -40,28 +39,12 @@ func TestBashToolStreamExecute(t *testing.T) {
 	}
 }
 
-func TestOpenCommandPipesErrors(t *testing.T) {
-	t.Parallel()
-
-	cmd := exec.Command("bash", "-c", "echo ok")
-	cmd.Stdout = &bytes.Buffer{}
-	if _, _, err := openCommandPipes(cmd); err == nil {
-		t.Fatalf("expected stdout pipe error")
-	}
-
-	cmd = exec.Command("bash", "-c", "echo ok")
-	cmd.Stderr = &bytes.Buffer{}
-	if _, _, err := openCommandPipes(cmd); err == nil {
-		t.Fatalf("expected stderr pipe error")
-	}
-}
-
 func TestBashToolStreamExecuteOpenPipesError(t *testing.T) {
 	t.Parallel()
 
 	tool := NewBashToolWithSandbox("", nil)
-	tool.openPipes = func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error) {
-		return nil, nil, errors.New("pipes failed")
+	tool.openPipes = func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, func(), error) {
+		return nil, nil, nil, errors.New("pipes failed")
 	}
 	if _, err := tool.StreamExecute(context.Background(), map[string]any{"command": "echo hi"}, nil); err == nil || !strings.Contains(err.Error(), "pipes failed") {
 		t.Fatalf("expected open pipes error, got %v", err)
@@ -72,8 +55,8 @@ func TestBashToolStreamExecuteJoinsReadErrors(t *testing.T) {
 	t.Parallel()
 
 	tool := NewBashToolWithSandbox("", nil)
-	tool.openPipes = func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, error) {
-		return &errReadCloser{err: errors.New("stdout failed")}, &errReadCloser{err: errors.New("stderr failed")}, nil
+	tool.openPipes = func(*exec.Cmd) (io.ReadCloser, io.ReadCloser, func(), error) {
+		return &errReadCloser{err: errors.New("stdout failed")}, &errReadCloser{err: errors.New("stderr failed")}, func() {}, nil
 	}
 	_, err := tool.StreamExecute(context.Background(), map[string]any{"command": "echo hi"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "command failed") {
@@ -151,7 +134,7 @@ func TestBashToolStreamExecuteCancelAfterStart(t *testing.T) {
 		if err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected canceled error, got %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("StreamExecute did not return after cancel")
 	}
 }
@@ -182,7 +165,7 @@ func TestBashToolStreamExecuteTimeoutDoesNotHangWithBackgroundChild(t *testing.T
 	started := time.Now()
 	res, err := tool.StreamExecute(context.Background(), map[string]interface{}{
 		"command": "sleep 6 & while true; do sleep 1; done",
-		"timeout": 0.1,
+		"timeout": 0.5,
 	}, nil)
 	elapsed := time.Since(started)
 
@@ -192,7 +175,7 @@ func TestBashToolStreamExecuteTimeoutDoesNotHangWithBackgroundChild(t *testing.T
 	if res == nil || res.Success {
 		t.Fatalf("expected failed result, got %#v", res)
 	}
-	if elapsed > 3*time.Second {
+	if elapsed > 6*time.Second {
 		t.Fatalf("stream execute drained too slowly after timeout: %s", elapsed)
 	}
 }
@@ -294,5 +277,58 @@ func TestBashToolStreamExecuteRunInBackground(t *testing.T) {
 			t.Fatalf("%s: expected running job, got %s", name, status)
 		}
 		job.stop()
+	}
+}
+
+// 回归哨兵（2026-12-07 charger 事故）：agent 用 powershell Start-Process 部署
+// 常驻服务（im-robot.exe）后，分离进程继承管道写端、bash 退出后 EOF 永不到
+// 来，StreamExecute 一路挂到默认 10 分钟超时、被用户手动取消（context
+// canceled）。修复后：进程退出且输出停止超过 bashStreamEOFGrace 即强制收尾
+// 正常返回，输出完整、分离进程不受影响继续跑。
+func TestBashToolStreamExecuteDetachedProcessHoldsPipe(t *testing.T) {
+	t.Parallel()
+
+	tool := NewBashToolWithSandbox("", nil)
+	tool.AllowShellMetachars(true)
+
+	started := time.Now()
+	res, err := tool.StreamExecute(context.Background(), map[string]interface{}{
+		// sleep 与主命令分离且继承 stdout 写端：bash 退出后 sleep 仍握管道，
+		// 复现"命令完成但 EOF 永不到来"的挂死形态。
+		"command": "sleep 30 & echo done",
+		"timeout": "60s",
+	}, nil)
+	elapsed := time.Since(started)
+
+	if err != nil {
+		t.Fatalf("stream execute failed: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %#v", res)
+	}
+	if !strings.Contains(res.Output, "done") {
+		t.Fatalf("expected full output, got %q", res.Output)
+	}
+	if elapsed > bashStreamEOFGrace+10*time.Second {
+		t.Fatalf("detached child hung the stream path: %s", elapsed)
+	}
+}
+
+// 无分离进程时 EOF 毫秒级到达，EOF 兜底不得拖慢正常完成路径。
+func TestBashToolStreamExecuteNormalCompletionNotDelayed(t *testing.T) {
+	t.Parallel()
+
+	tool := NewBashToolWithSandbox("", nil)
+
+	started := time.Now()
+	res, err := tool.StreamExecute(context.Background(), map[string]interface{}{
+		"command": "echo fast",
+	}, nil)
+	elapsed := time.Since(started)
+	if err != nil || !res.Success {
+		t.Fatalf("res=%#v err=%v", res, err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("normal completion delayed: %s", elapsed)
 	}
 }

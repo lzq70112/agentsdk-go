@@ -10,22 +10,59 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
-func openCommandPipes(cmd *exec.Cmd) (io.ReadCloser, io.ReadCloser, error) {
-	stdoutPipe, err := cmd.StdoutPipe()
+// bashStreamEOFGrace 是 bash 进程退出后等待输出管道 EOF 的空闲宽限：正常场景
+// EOF 在进程退出后毫秒级到达；超期未到说明分离后代（Start-Process 启动的
+// 常驻服务等）继承了管道写端并仍存活，此时强制断开读端解锁读循环——对齐
+// Execute 路径 cmd.WaitDelay 的收尾语义（不挂死优先于等待全量 EOF）。
+const bashStreamEOFGrace = 2 * time.Second
+
+// openCommandPipes 为 cmd 挂接手动输出管道。不用 exec.Cmd 的 StdoutPipe：那会
+// 把读端登记进 parentIOPipes，cmd.Wait 一旦执行就立即关闭读端，读循环与
+// Wait 无法解耦。手动管道由本工具自管：cmd.Wait 只等进程退出（可尽早异步
+// 调用以感知退出），读端收尾由 StreamExecute 的 EOF 兜底负责。
+// 返回的 closeWriteEnds 必须在 cmd.Start 成功后立即调用：关闭父进程侧写端
+// 副本，此后 EOF 只取决于子进程树（bash 及其后代）是否还持有写端。
+func openCommandPipes(cmd *exec.Cmd) (io.ReadCloser, io.ReadCloser, func(), error) {
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stdout pipe: %w", err)
+		return nil, nil, nil, fmt.Errorf("stdout pipe: %w", err)
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stderr pipe: %w", err)
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, nil, nil, fmt.Errorf("stderr pipe: %w", err)
 	}
-	return stdoutPipe, stderrPipe, nil
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	return stdoutR, stderrR, func() {
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+	}, nil
 }
+
+// progressReader 在每次读到数据时刷新进度时间戳：EOF 兜底 watcher 据此区分
+// "输出仍在推进"（不打断）与"进程已退出且输出停止超过宽限"（强制断开）。
+type progressReader struct {
+	r    io.ReadCloser
+	last *int64 // atomic UnixNano
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		atomic.StoreInt64(p.last, time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (p *progressReader) Close() error { return p.r.Close() }
 
 // StreamExecute runs the bash command while emitting incremental output. It
 // preserves backwards compatibility by sharing validation and metadata with
@@ -81,11 +118,21 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	cmd.Env = b.childEnv(os.Environ())
 	cmd.Dir = workdir
 
+	// 超时/取消整树终止 + WaitDelay 兜底，与 Execute 同一套语义（bash.go）。
+	// 手动管道不登记进 exec 的 parentIOPipes，这些收尾碰不到读端；读端由
+	// 下方 EOF 兜底 watcher 负责。
+	bashConfigureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		_ = bashKillProcessTree(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+
 	openPipes := b.openPipes
 	if openPipes == nil {
 		openPipes = openCommandPipes
 	}
-	stdoutPipe, stderrPipe, err := openPipes(cmd)
+	stdoutPipe, stderrPipe, closeWriteEnds, err := openPipes(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -95,16 +142,18 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	defer spool.cleanup()
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		_ = stdoutPipe.Close()
+		_ = stderrPipe.Close()
 		return nil, fmt.Errorf("start command: %w", err)
 	}
+	// 父进程侧写端副本立即关闭：此后 EOF 只取决于子进程树是否还持有写端。
+	closeWriteEnds()
 
 	diskLimit := b.effectiveMaxDiskOutputBytes()
 	stopWatch := spool.watchDiskLimit(execCtx, func() { _ = bashKillProcessTree(cmd.Process) }, diskLimit)
 
 	readCtx, stopReads := context.WithCancel(execCtx)
 	defer stopReads()
-	defer stdoutPipe.Close()
-	defer stderrPipe.Close()
 
 	var closePipesOnce sync.Once
 	closePipes := func() {
@@ -113,6 +162,7 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 			_ = stderrPipe.Close()
 		})
 	}
+	defer closePipes()
 
 	cancelWatcherDone := make(chan struct{})
 	go func() {
@@ -127,24 +177,87 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 		}
 	}()
 
+	// EOF 兜底：bash 退出后，分离后代握住管道写端时 EOF 永不到来，读循环会
+	// 一路挂到超时/取消（未传 timeout 时是默认 10 分钟）。读端包一层进度
+	// 心跳，进程退出后若输出停止超过 bashStreamEOFGrace 则强制断开读端解锁；
+	// 输出仍在推进则不打断，不截断正常输出。
+	var lastProgress int64 = time.Now().UnixNano()
+	monitor := func(r io.ReadCloser) io.ReadCloser {
+		return &progressReader{r: r, last: &lastProgress}
+	}
+	readersDone := make(chan struct{})
+
 	var stdoutErr, stderrErr error
 	var wg sync.WaitGroup
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		stdoutErr = consumeStream(readCtx, stdoutPipe, emit, spool, false)
+		stdoutErr = consumeStream(readCtx, monitor(stdoutPipe), emit, spool, false)
 	}()
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		stderrErr = consumeStream(readCtx, stderrPipe, emit, spool, true)
+		stderrErr = consumeStream(readCtx, monitor(stderrPipe), emit, spool, true)
+	}()
+
+	go func() {
+		wg.Wait()
+		close(readersDone)
+	}()
+
+	// cmd.Wait 独立 goroutine 尽早调用：进程退出即被感知，不等读循环（手动
+	// 管道不受 Wait 的 parentIOPipes 收尾影响）。结果单点记录，主流程经
+	// waitRecorded 同步读取，退出码不丢。
+	var (
+		waitErr      error
+		waitOnce     sync.Once
+		waitRecorded = make(chan struct{})
+	)
+	recordWait := func(err error) {
+		waitOnce.Do(func() {
+			waitErr = err
+			close(waitRecorded)
+		})
+	}
+	waitDoneCh := make(chan error, 1)
+	go func() { waitDoneCh <- cmd.Wait() }()
+
+	eofWatcherDone := make(chan struct{})
+	go func() {
+		defer close(eofWatcherDone)
+		select {
+		case err := <-waitDoneCh:
+			recordWait(err)
+		case <-readersDone:
+			return
+		}
+		for {
+			select {
+			case <-readersDone:
+				return
+			case <-time.After(100 * time.Millisecond):
+				if time.Since(time.Unix(0, atomic.LoadInt64(&lastProgress))) > bashStreamEOFGrace {
+					stopReads()
+					closePipes()
+					return
+				}
+			}
+		}
 	}()
 
 	wg.Wait()
 	close(cancelWatcherDone)
-	waitErr := cmd.Wait()
+
+	// 取 cmd.Wait 结果：watcher 已记录则读记录；尚未记录（读循环先结束而
+	// 进程未退，如超时杀树中）则从 channel 吸收，保证等进程退出拿到退出码。
+	select {
+	case err := <-waitDoneCh:
+		recordWait(err)
+	case <-waitRecorded:
+	}
+	<-eofWatcherDone
 	stopWatch()
 
 	duration := time.Since(start)
