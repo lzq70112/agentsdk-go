@@ -102,7 +102,54 @@ func (rt *Runtime) Inject(sessionID string, in Injection) error {
 		return fmt.Errorf("api: session %q history not loaded", sessionID)
 	}
 	history.Append(in.Message)
+	if in.Kind != InjectionKindUser {
+		pruneSyntheticInjections(history)
+	}
 	return nil
+}
+
+// maxSyntheticPerType 是每类合成注入（按 synthetic_type 分组）在会话历史中
+// 的保留上限：注入新条目后，同类更早的注入直接移除。防的是长寿会话的注入
+// 只进不出——relevant_memory 每回合重新召回（旧注入删了不丢信息）、子 agent
+// 完成通知与提醒是历史汇报（内容已被模型消费、全量压缩时同样折进摘要）。
+// charger 2026-12-07 事故里 35 条注入占会话 96% 体积，是失控回合的体积主因。
+// 常量而非配置：上限语义与压缩体系强耦合，宿主无独立调整场景。
+const maxSyntheticPerType = 6
+
+// pruneSyntheticInjections 把历史里每类合成注入裁到最近 maxSyntheticPerType
+// 条（从新到旧计数，超限的旧条移除，其余消息原样保留、顺序不变）。仅按
+// synthetic 标记 + synthetic_type 识别；无类型键的合成消息（如压缩摘要）
+// 不参与计数、不受影响。
+func pruneSyntheticInjections(hist *message.History) {
+	if hist == nil {
+		return
+	}
+	snapshot := hist.All()
+	seen := make(map[string]int)
+	keep := make([]message.Message, 0, len(snapshot))
+	removed := false
+	for i := len(snapshot) - 1; i >= 0; i-- {
+		msg := snapshot[i]
+		if isSyntheticMessage(msg) {
+			typ, _ := msg.Metadata[metadataSyntheticKey].(string)
+			if typ != "" {
+				seen[typ]++
+				if seen[typ] > maxSyntheticPerType {
+					removed = true
+					continue
+				}
+			}
+		}
+		keep = append(keep, msg)
+	}
+	if !removed {
+		return
+	}
+	out := make([]message.Message, len(keep))
+	for i, m := range keep {
+		out[len(keep)-1-i] = m
+	}
+	hist.Replace(out)
 }
 
 // drainDeferredInjections 取出会话上 DEFER 排队的注入并按序写入 history。
@@ -125,6 +172,7 @@ func (rt *Runtime) drainDeferredInjections(sessionID string) {
 	for _, in := range queued {
 		history.Append(in.Message)
 	}
+	pruneSyntheticInjections(history)
 }
 
 // Steer 尝试把一条用户消息注入会话当前正在运行的回合（steering）。

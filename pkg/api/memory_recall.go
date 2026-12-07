@@ -498,6 +498,7 @@ func (rt *Runtime) injectMemoryDirHint(prep *preparedRun) {
 			memoryMetadataSessionDirPath: bucket,
 		},
 	})
+	pruneSyntheticInjections(prep.history)
 }
 
 // appendRecallInjection 把选中的记忆按预算逐条 surface 并追加合成 user 消息；
@@ -538,6 +539,7 @@ func (rt *Runtime) appendRecallInjection(prep *preparedRun, selected []memoryHea
 			memoryMetadataTotalBytes: total,
 		},
 	})
+	pruneSyntheticInjections(prep.history)
 }
 
 func filterSurfacedMemories(headers []memoryHeader, surfaced map[string]struct{}) []memoryHeader {
