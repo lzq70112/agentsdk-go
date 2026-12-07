@@ -1,6 +1,7 @@
 package toolbuiltin
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,10 @@ const (
 	defaultBashTimeout = 10 * time.Minute
 	maxBashTimeout     = 60 * time.Minute
 	maxBashOutputLen   = 30000
+	// BashOutputReferencePrefix 是输出溢写占位符的前缀。pkg/api 的微压缩据此
+	// 识别占位符并跳过修剪——占位符携带落盘路径与头尾预览，再截断会把路径
+	// 截掉，模型永远拿不回全文。
+	BashOutputReferencePrefix = "[Output saved to: "
 	// defaultBashMaxDiskOutput 磁盘输出上限：输出累计超限时杀树止损、已产出
 	// 内容保留在盘（对齐 comate 的 100MB 防炸盘保护），env 可覆盖。
 	defaultBashMaxDiskOutput = 100 * 1024 * 1024
@@ -742,7 +748,7 @@ func (s *bashOutputSpool) Finalize() (output string, outputPath string, err erro
 		if perr != nil {
 			return "", "", perr
 		}
-		return formatBashOutputReference(path), path, nil
+		return bashOutputReference(path), path, nil
 	}
 
 	if s.totalSize() <= int64(s.threshold) {
@@ -761,7 +767,7 @@ func (s *bashOutputSpool) Finalize() (output string, outputPath string, err erro
 	if perr != nil {
 		return "", "", perr
 	}
-	return formatBashOutputReference(path), path, nil
+	return bashOutputReference(path), path, nil
 }
 
 func (s *bashOutputSpool) closeFiles() error {
@@ -822,17 +828,21 @@ func (s *bashOutputSpool) persistCombined() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	perr := s.writeCombined(out)
+	// 落盘即脱敏：常见密钥模式替换为 [REDACTED]，防 token 经落盘文件与
+	// 占位符预览泄漏（对齐 comate 的 offload 脱敏语义）。
+	redacted := &redactingLineWriter{out: out}
+	perr := s.writeCombined(redacted)
+	ferr := redacted.flush()
 	cerr := bashFileClose(out)
-	if perr != nil || cerr != nil {
-		return "", errors.Join(perr, cerr)
+	if perr != nil || ferr != nil || cerr != nil {
+		return "", errors.Join(perr, ferr, cerr)
 	}
 	return s.outputPath, nil
 }
 
 // writeCombined 流式拼合：stdout 去尾换行 + 单换行分隔 + stderr 去尾换行，
 // 全程 io.CopyN 不经内存（体量可达磁盘上限量级）。
-func (s *bashOutputSpool) writeCombined(out *os.File) error {
+func (s *bashOutputSpool) writeCombined(out io.Writer) error {
 	stdoutSize, err := trimmedFileSize(s.stdoutFile)
 	if err != nil {
 		return err
@@ -847,7 +857,7 @@ func (s *bashOutputSpool) writeCombined(out *os.File) error {
 		}
 	}
 	if stdoutSize > 0 && stderrSize > 0 {
-		if _, err := out.WriteString("\n"); err != nil {
+		if _, err := io.WriteString(out, "\n"); err != nil {
 			return err
 		}
 	}
@@ -859,7 +869,7 @@ func (s *bashOutputSpool) writeCombined(out *os.File) error {
 	return nil
 }
 
-func copyFrom(out *os.File, src *os.File, size int64) (int64, error) {
+func copyFrom(out io.Writer, src *os.File, size int64) (int64, error) {
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
@@ -941,8 +951,214 @@ func ensureBashOutputDir(dir string) error {
 	return os.MkdirAll(dir, 0o700)
 }
 
-func formatBashOutputReference(path string) string {
-	return fmt.Sprintf("[Output saved to: %s]", path)
+// bashOutputPreviewBytes 是占位符头/尾预览各自读取的字节数（约十行上下文）：
+// 测试失败摘要、报错栈通常在尾部，有预览多数情况模型不用读回整个文件。
+const bashOutputPreviewBytes = 600
+
+// bashOutputPreviewMaxLines 是头/尾预览各自的行数上限：防超短行文件把预览
+// 撑成上百行。
+const bashOutputPreviewMaxLines = 10
+
+// formatBashOutputReference 构造溢写占位符：路径 + 大小 + 头尾预览 + 取回
+// 指引。防循环的设计约束：占位符必须可恢复（带路径）且可判断（带头尾预览，
+// 模型的理性行为是看预览或按指引分页读回，而不是重跑工具）。以
+// BashOutputReferencePrefix 开头、"]" 结尾；pkg/api 的微压缩按前缀识别并
+// 跳过修剪（退出码注释会拼在占位符尾部，不能按后缀判定）。
+func formatBashOutputReference(path string, size int64, head, tail string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s%s (%d bytes). First/last lines preview:", BashOutputReferencePrefix, path, size)
+	if head != "" {
+		b.WriteString("\n--- head ---\n")
+		b.WriteString(head)
+	}
+	if tail != "" {
+		b.WriteString("\n--- tail ---\n")
+		b.WriteString(tail)
+	}
+	b.WriteString("\nRead the file with the read tool (use offset/limit for large files) if you need more.]")
+	return b.String()
+}
+
+// bashOutputReference 读回落盘文件的头尾预览并组装占位符。预览是增强而非
+// 依赖：Stat 或读预览失败时退化为纯路径占位符（与旧格式一致），不能因
+// 预览丢失路径。
+func bashOutputReference(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Sprintf("%s%s]", BashOutputReferencePrefix, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Sprintf("%s%s]", BashOutputReferencePrefix, path)
+	}
+	head, tail := bashPreviewHeadTail(f, info.Size())
+	_ = bashFileClose(f)
+	return formatBashOutputReference(path, info.Size(), head, tail)
+}
+
+// bashPreviewHeadTail 取头尾各 bashOutputPreviewBytes 字节并裁齐到可展示形态。
+func bashPreviewHeadTail(f *os.File, size int64) (head, tail string) {
+	head = sanitizePreviewLines(bashPreviewWindow(f, 0, true), bashOutputPreviewMaxLines, true)
+	if size > bashOutputPreviewBytes {
+		tail = sanitizePreviewLines(bashPreviewWindow(f, size-bashOutputPreviewBytes, false), bashOutputPreviewMaxLines, false)
+	}
+	return head, tail
+}
+
+// bashPreviewWindow 从 offset 读至多 bashOutputPreviewBytes 字节。窗口不完整
+// 的行按位置裁掉：头部窗口裁掉最后一个不完整行（窗口读满时），尾部窗口裁掉
+// 第一个不完整行；窗口未读满（到文件尾）时内容本身是完整的，原样保留。
+func bashPreviewWindow(f *os.File, offset int64, fromHead bool) string {
+	buf := make([]byte, bashOutputPreviewBytes)
+	n, err := f.ReadAt(buf, offset)
+	if n <= 0 && err != nil {
+		return ""
+	}
+	text := string(buf[:n])
+	if fromHead {
+		if n == len(buf) {
+			if idx := strings.LastIndexByte(text, '\n'); idx >= 0 {
+				text = text[:idx]
+			}
+		}
+		return text
+	}
+	if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+		text = text[idx+1:]
+	}
+	return text
+}
+
+// sanitizePreviewLines 清理控制字符并按方向裁行数：head 保前 maxLines 行、
+// tail 保后 maxLines 行，超出以 … 标记截断方向。
+func sanitizePreviewLines(text string, maxLines int, fromHead bool) string {
+	text = strings.TrimRight(text, "\n")
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = sanitizePreviewControl(strings.TrimSuffix(line, "\r"))
+	}
+	if len(lines) > maxLines {
+		if fromHead {
+			lines = append(lines[:maxLines], "…")
+		} else {
+			lines = append([]string{"…"}, lines[len(lines)-maxLines:]...)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sanitizePreviewControl 把控制字符换成 ?（\t 除外），防二进制输出把占位符
+// 搅成乱码。
+func sanitizePreviewControl(line string) string {
+	if strings.IndexFunc(line, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) < 0 {
+		return line
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for _, r := range line {
+		if r == '\t' || r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	return b.String()
+}
+
+// bashSecretPatterns 是输出落盘前的密钥脱敏规则（对齐 comate 的 offload
+// 脱敏）：常见密钥形态替换为 [REDACTED]，防 token 经落盘文件与占位符预览
+// 泄漏。repl 为 nil 时整体替换。
+var bashSecretPatterns = []struct {
+	re   *regexp.Regexp
+	repl func(match []string) string
+}{
+	// Bearer token：取 16+ 长度防误伤普通英文词（如 "Bearer authentication"）。
+	{regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/=]{16,}`), func(m []string) string { return m[1] + "[REDACTED]" }},
+	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), nil},
+	{regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}`), nil},
+	{regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}`), nil},
+	{regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}`), nil},
+	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), nil},
+	// key=value / key: value 形态：值经 redactSecretValue 保守判定。
+	{regexp.MustCompile(`(?i)\b(api[_-]?key|apikey|secret|password|passwd|access[_-]?token|client[_-]?secret)\b\s*([:=]\s*)("[^"\n]{8,}"|[^\s"',;\\]{8,})`), redactSecretKeyValue},
+}
+
+// redactSecretKeyValue 对 key=value 形态做保守脱敏：值必须同时含字母与数字
+// 才替换，避免 max_tokens=16384 之类的普通配置被误伤。
+func redactSecretKeyValue(m []string) string {
+	if !hasLetterAndDigit(strings.Trim(m[3], `"`)) {
+		return m[0]
+	}
+	return m[1] + m[2] + "[REDACTED]"
+}
+
+func hasLetterAndDigit(s string) bool {
+	var hasLetter, hasDigit bool
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= 0x80:
+			hasLetter = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+func redactSecrets(text string) string {
+	for _, p := range bashSecretPatterns {
+		if p.repl == nil {
+			text = p.re.ReplaceAllString(text, "[REDACTED]")
+			continue
+		}
+		text = p.re.ReplaceAllStringFunc(text, func(s string) string {
+			return p.repl(p.re.FindStringSubmatch(s))
+		})
+	}
+	return text
+}
+
+// maxRedactLineBuffer 是流式脱敏的行缓冲上限：超过即整行原样透传（脱敏按
+// 行，防单超长行撑爆内存；密钥藏在 1MB 无换行行里属可接受边角）。
+const maxRedactLineBuffer = 1 << 20
+
+// redactingLineWriter 按行脱敏的流式写包装：writeCombined 的输出经它落盘，
+// 全程不经内存全量缓冲（体量可达磁盘上限量级）。
+type redactingLineWriter struct {
+	out io.Writer
+	buf []byte
+}
+
+func (w *redactingLineWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			if len(w.buf) > maxRedactLineBuffer {
+				if _, err := w.out.Write(w.buf); err != nil {
+					return len(p), err
+				}
+				w.buf = w.buf[:0]
+			}
+			return len(p), nil
+		}
+		if _, err := io.WriteString(w.out, redactSecrets(string(w.buf[:idx+1]))); err != nil {
+			return len(p), err
+		}
+		w.buf = append(w.buf[:0], w.buf[idx+1:]...)
+	}
+}
+
+func (w *redactingLineWriter) flush() error {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	_, err := io.WriteString(w.out, redactSecrets(string(w.buf)))
+	w.buf = w.buf[:0]
+	return err
 }
 
 func trimmedFileSize(f *os.File) (int64, error) {

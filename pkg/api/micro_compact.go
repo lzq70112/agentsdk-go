@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 )
 
@@ -28,7 +29,8 @@ func (c *compactor) maybeMicroCompact(hist *message.History) bool {
 	// 扫描不到真实 user 消息（如全量压缩把用户输入折进摘要后的历史）时
 	// 没有可靠边界，直接不压：把无锚状态下的一切都当旧历史压掉，恰恰会
 	// 压光当前回合的工作材料（2026-12-02 生产事故根因）；空间回收交由
-	// 全量压缩兜底，它对真实 user 消息本身有原文保留豁免。
+	// 全量压缩兜底——它把 user/synthetic 一并折进摘要，压缩后水位断崖
+	// 下降，微压缩在此窗口内本也无必要。
 	turnStart := -1
 	for i := len(snapshot) - 1; i >= 0; i-- {
 		if isRealUserMessage(snapshot[i]) {
@@ -98,13 +100,21 @@ func microCompactMessage(msg *message.Message) bool {
 
 	for i := range msg.ToolCalls {
 		result := msg.ToolCalls[i].Result
-		if strings.TrimSpace(result) == "" || isMicroCompactedToolResult(result) {
+		if strings.TrimSpace(result) == "" || isMicroCompactedToolResult(result) || isOffloadedToolResult(result) {
 			continue
 		}
 		msg.ToolCalls[i].Result = truncatedToolResult(result)
 		changed = true
 	}
 	return changed
+}
+
+// isOffloadedToolResult 判定 bash 输出溢写占位符（pkg/tool/builtin
+// formatBashOutputReference）。占位符携带落盘路径与头尾预览，再截断会把
+// 路径截掉、模型永远拿不回全文。按前缀判定即可：退出码注释会拼在占位符
+// 尾部，不能要求 "]" 结尾。
+func isOffloadedToolResult(result string) bool {
+	return strings.HasPrefix(result, toolbuiltin.BashOutputReferencePrefix)
 }
 
 func truncatedToolResult(result string) string {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/lzq70112/agentsdk-go/pkg/message"
+	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
 func TestCompactor_MicroCompactsOldMessagesBeforeLLMCompaction(t *testing.T) {
@@ -298,5 +299,70 @@ func TestCompactor_MicroCompactSkipsHistoryWithoutRealUser(t *testing.T) {
 		if got := m.ToolCalls[0].Result; got != want {
 			t.Fatalf("tool result %d pruned without anchor: %q", i, got[:40])
 		}
+	}
+}
+
+// TestCompactor_MicroCompactSkipsOffloadedToolResult 固化意图：bash 溢写占位
+// 符携带落盘路径与头尾预览，微压缩再截断会把路径截掉、模型永远拿不回全文
+// （2026-12-02 事故的教训：无恢复路径的占位符诱发重跑循环）。普通大结果照常
+// 截断，退出码注释拼在占位符尾部时前缀判定依旧成立。
+func TestCompactor_MicroCompactSkipsOffloadedToolResult(t *testing.T) {
+	t.Parallel()
+
+	offloaded := toolbuiltin.BashOutputReferencePrefix + "/tmp/session/out.txt (123456 bytes). First/last lines preview:\n--- head ---\nLINE_HEAD\n--- tail ---\nLINE_TAIL\nRead the file with the read tool (use offset/limit for large files) if you need more.]\nExit code: 1"
+	hist := message.NewHistory()
+	hist.Append(message.Message{Role: "user", Content: "turn start"})
+	hist.Append(message.Message{
+		Role:             "assistant",
+		Content:          "working",
+		ReasoningContent: "old reasoning",
+	})
+	hist.Append(message.Message{
+		Role: "tool",
+		ToolCalls: []message.ToolCall{{
+			ID:     "t-offload",
+			Name:   "bash",
+			Result: offloaded,
+		}},
+	})
+	hist.Append(message.Message{
+		Role: "tool",
+		ToolCalls: []message.ToolCall{{
+			ID:     "t-plain",
+			Name:   "bash",
+			Result: strings.Repeat("big", 1000),
+		}},
+	})
+	// 新回合锚：溢写占位符与普通大结果都落在旧回合，才会进微压缩区间。
+	hist.Append(message.Message{Role: "user", Content: "next request"})
+	hist.Append(message.Message{Role: "assistant", Content: "recent"})
+	hist.Append(message.Message{
+		Role: "tool",
+		ToolCalls: []message.ToolCall{{
+			ID:     "t-new",
+			Name:   "bash",
+			Result: "recent tool output should stay intact",
+		}},
+	})
+
+	comp := newCompactor(CompactConfig{
+		Enabled:            true,
+		Threshold:          0.99,
+		PreserveCount:      2,
+		MicroPreserveCount: 2,
+	}, defaultClaudeContextLimit)
+
+	if !comp.maybeMicroCompact(hist) {
+		t.Fatal("expected micro-compaction to run")
+	}
+	msgs := hist.All()
+	if got := msgs[2].ToolCalls[0].Result; got != offloaded {
+		t.Fatalf("offloaded placeholder must survive intact, got %q", got)
+	}
+	if got := msgs[3].ToolCalls[0].Result; !isMicroCompactedToolResult(got) {
+		t.Fatalf("plain big result should be truncated: %q", got)
+	}
+	if got := msgs[6].ToolCalls[0].Result; got != "recent tool output should stay intact" {
+		t.Fatalf("current-turn result must stay intact: %q", got)
 	}
 }

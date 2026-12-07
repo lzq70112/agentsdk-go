@@ -414,7 +414,10 @@ func jobForegroundOutput(job *bashJob, threshold int) (string, string, error) {
 		return "", "", err
 	}
 	if info.Size() > int64(threshold) {
-		return formatBashOutputReference(job.outputPath), job.outputPath, nil
+		// 与前台溢写占位符同构（头尾预览 + 取回指引）；job 输出是 exec 直写
+		// fd（磁盘上限 watcher 依赖），不经过前台的落盘脱敏包装。
+		head, tail := bashPreviewHeadTail(f, info.Size())
+		return formatBashOutputReference(job.outputPath, info.Size(), head, tail), job.outputPath, nil
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
