@@ -49,13 +49,10 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		return didMicroCompact, nil
 	}
 
-	// 环境事实类合成消息与真实用户消息永不压缩：从区间中分离出来，压缩后
-	// 原样保留；摘要输入含真实 user 原文供九段第 6 段转述。
-	summarySource, rest, summaryInput := partitionProtected(snapshot[:cut])
-	if len(rest) == 0 {
-		return didMicroCompact, nil
-	}
-	summary, err := compressMessages(ctx, mdl, stripToolIO(summaryInput))
+	// 与阈值压缩路径同语义：待压缩区间全量送摘要（含真实 user 与 synthetic
+	// 注入，stripToolIO 保留其原文供九段转述），不按类型豁免回填。
+	// prompt too long 兜底压缩更要断崖回收——它触发时上下文已经爆窗。
+	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
 	if err != nil {
 		return false, err
 	}
@@ -64,9 +61,8 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		return didMicroCompact, nil
 	}
 
-	out := make([]message.Message, 0, 1+len(summarySource)+len(snapshot[cut:]))
+	out := make([]message.Message, 0, 1+preserve)
 	out = append(out, compactSummaryMessage(summary))
-	out = append(out, summarySource...)
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)
 	return true, nil

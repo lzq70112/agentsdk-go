@@ -63,18 +63,15 @@ func TestCompactorMaybeCompact(t *testing.T) {
 		t.Fatalf("unexpected compact result ok=%v err=%v", ok, err)
 	}
 	msgs := hist.All()
-	if len(msgs) != 3 {
-		t.Fatalf("expected compacted history len=3, got %d", len(msgs))
+	if len(msgs) != 2 {
+		t.Fatalf("expected compacted history len=2, got %d", len(msgs))
 	}
 	if msgs[0].Role != "assistant" || !strings.Contains(msgs[0].Content, "summary") {
 		t.Fatalf("expected summary assistant message, got %+v", msgs[0])
 	}
-	// 真实 user 消息原文保留（回合锚点），不再被折进摘要。
-	if msgs[1].Role != "user" || msgs[1].Content != "one" {
-		t.Fatalf("expected preserved real user message, got %+v", msgs[1])
-	}
-	if msgs[2].Role != "user" || msgs[2].Content != "three" {
-		t.Fatalf("expected preserved tail, got %+v", msgs[2])
+	// 保留窗口只剩最近 1 条原文；更早的 user 消息折进摘要，不再原文回填。
+	if msgs[1].Role != "user" || msgs[1].Content != "three" {
+		t.Fatalf("expected preserved tail, got %+v", msgs[1])
 	}
 
 	combined := ""
@@ -83,6 +80,10 @@ func TestCompactorMaybeCompact(t *testing.T) {
 	}
 	if strings.Contains(combined, "TOP_SECRET") || strings.Contains(combined, "TOP_SECRET_OUTPUT") {
 		t.Fatalf("expected tool I/O stripped from compression input, got %q", combined)
+	}
+	// 旧 user 原文必须进摘要输入（压缩后防失忆的新载体）。
+	if !strings.Contains(combined, "one") {
+		t.Fatalf("expected old user message to feed the summary input, got %q", combined)
 	}
 }
 
@@ -105,27 +106,22 @@ func TestCompactorPreservesToolTransactionSpans(t *testing.T) {
 	}
 	msgs := hist.All()
 	// PreserveCount=2 → cut=5 落在 t2 span [4,6) 内，回退到 span 起点 4：压缩
-	// 区间 [u0,asst,tool,u1]，t2 span 原样留在尾部，不得切出孤儿 tool。
-	if len(msgs) != 6 {
-		t.Fatalf("expected len=6, got %d: %+v", len(msgs), msgs)
+	// 区间 [u0,asst,tool,u1] 整体折进摘要，t2 span 原样留在尾部，不得切出
+	// 孤儿 tool。user 消息（u0/u1）随区间进摘要，不再原文回填。
+	if len(msgs) != 4 {
+		t.Fatalf("expected len=4, got %d: %+v", len(msgs), msgs)
 	}
 	if msgs[0].Role != "assistant" || !strings.Contains(msgs[0].Content, "summary") {
 		t.Fatalf("expected summary head, got %+v", msgs[0])
 	}
-	if msgs[1].Role != "user" || msgs[1].Content != "u0" {
-		t.Fatalf("expected preserved user u0, got %+v", msgs[1])
+	if msgs[1].Role != "assistant" || len(msgs[1].ToolCalls) == 0 {
+		t.Fatalf("expected tool transaction preserved at boundary, got %+v", msgs[1])
 	}
-	if msgs[2].Role != "user" || msgs[2].Content != "u1" {
-		t.Fatalf("expected preserved user u1, got %+v", msgs[2])
+	if msgs[2].Role != "tool" {
+		t.Fatalf("expected tool result to follow its assistant call, got %+v", msgs[2])
 	}
-	if msgs[3].Role != "assistant" || len(msgs[3].ToolCalls) == 0 {
-		t.Fatalf("expected tool transaction preserved at boundary, got %+v", msgs[3])
-	}
-	if msgs[4].Role != "tool" {
-		t.Fatalf("expected tool result to follow its assistant call, got %+v", msgs[4])
-	}
-	if msgs[5].Role != "user" || msgs[5].Content != "u2" {
-		t.Fatalf("expected preserved tail u2, got %+v", msgs[5])
+	if msgs[3].Role != "user" || msgs[3].Content != "u2" {
+		t.Fatalf("expected preserved tail u2, got %+v", msgs[3])
 	}
 }
 

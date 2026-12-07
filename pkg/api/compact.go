@@ -171,13 +171,14 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 		return false, nil
 	}
 
-	// 环境事实类合成消息与真实用户消息永不压缩：从区间中分离出来，压缩后
-	// 原样保留；摘要输入含真实 user 原文供九段第 6 段转述。
-	summarySource, rest, summaryInput := partitionProtected(snapshot[:cut])
-	if len(rest) == 0 {
-		return false, nil
-	}
-	summary, err := compressMessages(ctx, mdl, stripToolIO(summaryInput))
+	// 全量摘要：待压缩区间整体送入摘要（stripToolIO 保留真实 user 原文与
+	// synthetic 注入供九段转述）。不再按消息类型豁免回填——原样豁免使长寿
+	// 会话的注入消息只进不出（charger 2026-12-07 生产事故：96% 体积受豁免、
+	// 压缩每分钟空转一次、回合 300+ 轮不收敛）。防失忆改由两层承载：摘要
+	// 第 6/8 段转述用户消息与近期工作；PreserveCount 条最近原文保连续性。
+	// 微压缩在摘要后无锚状态下自行不触发（见 micro_compact.go），空间回收
+	// 由本路径的断崖式水位下降兜底。
+	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
 	if err != nil {
 		return false, err
 	}
@@ -186,9 +187,8 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 		return false, nil
 	}
 
-	out := make([]message.Message, 0, 1+len(summarySource)+len(snapshot[cut:]))
+	out := make([]message.Message, 0, 1+preserve)
 	out = append(out, compactSummaryMessage(summary))
-	out = append(out, summarySource...)
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)
 	runtimeLogger.printf("[compact] executed: before=%d after=%d summaryChars=%d", len(snapshot), len(out), len(summary))
