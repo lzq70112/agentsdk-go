@@ -135,6 +135,7 @@ type memoryRuntime struct {
 	selector  memorySelector
 	guard     *memoryWriteGuard
 	extractor *memoryExtractor
+	dreamer   *memoryDreamer
 
 	// writeObserved 防双写标志：主对话自游标以来有成功的记忆目录写入
 	// （工具执行器置位，回合结束抽取时消费清零）。

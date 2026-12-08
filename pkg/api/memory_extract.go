@@ -80,7 +80,8 @@ func (e *memoryExtractor) statePathFor(sessionID string) string {
 	return filepath.Join(e.rt.memory.store.sessionBucketDir(sessionID), memoryStateFileName)
 }
 
-// initExtractor 在 New() 完成 runtime 装配后初始化抽取器（Memory 禁用时不建）。
+// initExtractor 在 New() 完成 runtime 装配后初始化抽取器与整理器（Memory
+// 禁用时不建）。
 func (m *memoryRuntime) initExtractor(rt *Runtime) {
 	if m == nil {
 		return
@@ -90,6 +91,7 @@ func (m *memoryRuntime) initExtractor(rt *Runtime) {
 	}
 	m.extractor.once = m.extractor.extractOnce
 	m.extractor.ctx, m.extractor.cancel = context.WithCancel(context.Background())
+	m.initDreamer(rt)
 }
 
 // loadCursor 读取游标；文件不存在或损坏按 0 处理（全量抽取一次，与恢复会话
@@ -331,6 +333,9 @@ func (rt *Runtime) maybeStartMemoryExtraction(sessionID, prompt string) {
 		return // scheduled/cron 唤醒回合跳过
 	}
 	rt.memory.extractor.start(sessionID)
+	// 后台整理（dreaming）与抽取共享本触发门；细化条件（冷却/节流/桶变化/
+	// 锁）在 dreamOnce 内部判定，此处仅同门槛放行。
+	rt.maybeStartMemoryDream(sessionID)
 }
 
 // noteSuccessfulMemoryWrite 由工具执行器在 write/edit 成功执行后调用：

@@ -108,6 +108,14 @@ type MemoryOptions struct {
 	// 记忆，记忆统一由回合后的抽取链路维护（"用户明确要求记住"由抽取兜底）。
 	PerSession bool
 
+	// Dreaming 三态开关：nil（默认）= 启用后台整理（comate
+	// memory_dreaming_enabled 默认开）；显式 false = 关闭自动整理，仅保留
+	// 抽取与手动 memory_review。
+	Dreaming *bool
+	// DreamMinHours 是两次后台整理的最小间隔（小时），comate
+	// _memory_dreaming_min_hours 默认 6。<=0 视为默认值。
+	DreamMinHours float64
+
 	// autoDerived 标记本配置由 withDefaults 从 nil 派生（宿主未配置 Memory）。
 	// 默认派生配置只保留一期语义（常驻提示/召回/写守卫），后台抽取不启用：
 	// 抽取有子代理模型调用与记忆目录写盘副作用，不应在宿主从未提及 Memory
@@ -118,6 +126,20 @@ type MemoryOptions struct {
 // enabled 报告 memory 是否启用：nil 配置 / nil 开关 / 显式 true 均视为启用。
 func (m *MemoryOptions) enabled() bool {
 	return m == nil || m.Enabled == nil || *m.Enabled
+}
+
+// dreamingEnabled 报告后台整理是否启用：nil 配置 / nil 开关 / 显式 true 均视
+// 为启用（comate 默认开）。
+func (m *MemoryOptions) dreamingEnabled() bool {
+	return m == nil || m.Dreaming == nil || *m.Dreaming
+}
+
+// dreamMinHours 返回生效的整理冷却小时数（未配置或非法值回退默认 6）。
+func (m *MemoryOptions) dreamMinHours() time.Duration {
+	if m != nil && m.DreamMinHours > 0 {
+		return time.Duration(m.DreamMinHours * float64(time.Hour))
+	}
+	return 6 * time.Hour
 }
 
 func (m *MemoryOptions) withDefaults(projectRoot string) *MemoryOptions {
@@ -267,7 +289,7 @@ type Options struct {
 	// 直接不可见，而非调用后报错。只影响模型可见性，不影响工具注册与执行；
 	// nil 表示不过滤。随 buildSubOptions 继承给子 runtime。
 	ToolFilter func(ctx context.Context, defs []model.ToolDefinition) []model.ToolDefinition
-	MCPServers             []string
+	MCPServers []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时
 	// 跳过，并随 buildSubOptions 继承给子 runtime，保证宿主的禁用决定对主/子
