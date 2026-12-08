@@ -169,6 +169,10 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
+	// 会话 ID 必须在 hooks 之前注入：memoryWriteGuard 的 origin_session_id
+	// 溯源补写在 PreToolUse 内从 ctx 解析当前会话，晚注入会让主对话自写记忆
+	// 时解析不到 ID、溯源键丢失。
+	ctx = WithToolSessionID(ctx, t.sessionID)
 	var (
 		params map[string]any
 		preErr error
@@ -212,7 +216,6 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		})
 	}
 
-	ctx = WithToolSessionID(ctx, t.sessionID)
 	// 会话文件状态表：内置 read/edit/write 据此做"先读后写"前置与外部修改
 	// 检测；fileState 为 nil 时工具侧跳过守卫（行为与历史版本一致）。
 	if t.fileState != nil {

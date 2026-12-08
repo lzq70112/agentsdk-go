@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
+	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 func TestMemoryWriteGuardAllowsCleanMemoryWrite(t *testing.T) {
@@ -261,6 +263,20 @@ func TestMemoryGuardStampsOriginSessionID(t *testing.T) {
 			t.Fatalf("non-md write must not be stamped, got %q", got)
 		}
 	})
+
+	// noOriginStamp 守卫（dream 整理子代理专用）：重写的文件可能来自桶内任意
+	// 会话，触发会话 ID 不是原主——无键文件宁缺勿错，绝不补触发者的 ID。
+	t.Run("noOriginStamp never stamps", func(t *testing.T) {
+		guard := &memoryWriteGuard{autoDir: memDir, originSessionID: "dream-triggerer", noOriginStamp: true}
+		params := map[string]any{"file_path": target, "content": "---\nname: n\ndescription: d\n---\nbody"}
+		ctx := WithToolSessionID(context.Background(), "ctx-session")
+		if err := guard.preToolUse(ctx, "write", params); err != nil {
+			t.Fatalf("write must pass: %v", err)
+		}
+		if got := params["content"].(string); strings.Contains(got, "origin_session_id") {
+			t.Fatalf("noOriginStamp guard must not stamp, got %q", got)
+		}
+	})
 }
 
 // TestStampMemoryOriginSessionID 守住纯函数边界：无 frontmatter / 无闭合 ---
@@ -299,5 +315,67 @@ func TestStampMemoryOriginSessionID(t *testing.T) {
 				t.Fatalf("content = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// memoryStampSpyTool 是名为 write 的探针工具：捕获经 PreToolUse 改写后的
+// params 与执行期 ctx 里的会话 ID，用于断言"守卫补写时 ctx 已含会话 ID"。
+type memoryStampSpyTool struct {
+	name       string
+	gotContent string
+	gotCtxSID  string
+}
+
+func (s *memoryStampSpyTool) Name() string        { return s.name }
+func (s *memoryStampSpyTool) Description() string { return "probe tool named write" }
+func (s *memoryStampSpyTool) Schema() *tool.JSONSchema {
+	return &tool.JSONSchema{Type: "object"}
+}
+func (s *memoryStampSpyTool) Execute(ctx context.Context, params map[string]interface{}) (*tool.ToolResult, error) {
+	if content, ok := params["content"].(string); ok {
+		s.gotContent = content
+	}
+	if id, ok := ToolSessionIDFromContext(ctx); ok {
+		s.gotCtxSID = id
+	}
+	return &tool.ToolResult{Success: true, Output: "ok"}, nil
+}
+
+// TestRuntimeToolExecutorStampsOriginFromCtx 守住缺陷1 的时序回归：会话 ID
+// 必须在 hooks 之前注入 ctx——主对话守卫（无固定 originSessionID）在
+// PreToolUse 内从 ctx 解析会话 ID 补写 origin_session_id，注入晚于 hooks 时
+// 守卫解析不到、主对话自写记忆的溯源键丢失（2026-12-08 实机验收发现）。
+func TestRuntimeToolExecutorStampsOriginFromCtx(t *testing.T) {
+	memDir := t.TempDir()
+	spy := &memoryStampSpyTool{name: "write"}
+	reg := tool.NewRegistry()
+	if err := reg.Register(spy); err != nil {
+		t.Fatalf("register spy: %v", err)
+	}
+	exec := tool.NewExecutor(reg, nil)
+	guard := &memoryWriteGuard{autoDir: memDir}
+	rtExec := &runtimeToolExecutor{
+		executor:  exec,
+		hooks:     &runtimeHookAdapter{memoryGuard: guard},
+		history:   message.NewHistory(),
+		host:      "localhost",
+		sessionID: "ui:main-writer",
+	}
+
+	call := model.ToolCall{ID: "c1", Name: "write", Arguments: map[string]any{
+		"file_path": filepath.Join(memDir, "note.md"),
+		"content":   "---\nname: n\ndescription: d\n---\nbody",
+	}}
+	if _, err := rtExec.Execute(context.Background(), call); err != nil {
+		t.Fatalf("execute write spy: %v", err)
+	}
+
+	// 守卫在 PreToolUse 里拿到了 ctx 的会话 ID 并补写：工具实际收到的 content
+	// 必须带 origin_session_id——这同时证明注入先于 hooks 执行。
+	if !strings.Contains(spy.gotContent, "origin_session_id: ui:main-writer") {
+		t.Fatalf("guard must stamp origin_session_id from ctx, got %q", spy.gotContent)
+	}
+	if spy.gotCtxSID != "ui:main-writer" {
+		t.Fatalf("tool ctx session id = %q, want ui:main-writer", spy.gotCtxSID)
 	}
 }

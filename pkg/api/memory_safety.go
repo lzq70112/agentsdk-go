@@ -22,6 +22,10 @@ type memoryWriteGuard struct {
 	// 取/整理子代理）构造时固定父会话 ID；空 = 主对话守卫，preToolUse 时从
 	// ctx 动态解析当前会话 ID。
 	originSessionID string
+	// noOriginStamp 禁用溯源补写：桶级整理子代理（dream）重写的文件可能来
+	// 自桶内任意会话，触发会话 ID 不等于原主——无键文件宁缺勿错，不补触发
+	// 者的 ID（已有键由 dream 提示词指引模型保留）。
+	noOriginStamp bool
 }
 
 // memorySecretPatterns 检出即 deny；错误信息只报规则名，绝不回显密钥明文。
@@ -87,6 +91,9 @@ func (g *memoryWriteGuard) preToolUse(ctx context.Context, toolName string, para
 // edit 无法整文重写不做、非 .md 不做、会话 ID 解析不到或键已存在则不动。
 // params 与 PreToolUse 返回值同源，直接改即随放行替换工具实参。
 func (g *memoryWriteGuard) stampOriginSessionID(ctx context.Context, toolName string, params map[string]any, target string) {
+	if g.noOriginStamp {
+		return
+	}
 	if canonicalToolName(toolName) != "write" || !strings.EqualFold(filepath.Ext(target), ".md") {
 		return
 	}
