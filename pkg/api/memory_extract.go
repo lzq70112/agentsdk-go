@@ -34,8 +34,13 @@ const (
 	// max_turns=5）：抽取常需多轮 write 落盘多条记忆，5 轮打满即整批丢失
 	// （失败后游标照推不重试），放宽到 12。
 	memoryExtractMaxIterations = 12
-	// memoryStateFileName 是记忆桶目录下的游标状态文件名。
+	// memoryStateFileName 是游标状态文件的旧名（共享桶上线前游标随桶唯一）：
+	// 仅作读回退——升级后游标恒写新名（带会话后缀，共享桶下多会话互不推进
+	// 对方游标），旧文件被闲置，升级零重抽。
 	memoryStateFileName = ".memory_state.json"
+	// memoryStateFilePrefix 是会话专属游标文件名前缀：完整名为
+	// .memory_state_<sanitize(sessionID)>.json。
+	memoryStateFilePrefix = ".memory_state_"
 	// memoryExtractTools 是抽取子代理的工具白名单：只读四件套 + write，无
 	// bash、无 edit（spec §8-3 安全偏离）。不含 edit：记忆文件更新统一走
 	// "一次整读 → write 整文件覆盖"（extract.md 有指引），edit 的部分读前置
@@ -74,9 +79,21 @@ type memoryExtractor struct {
 	pending bool
 }
 
-// statePathFor 返回游标文件路径：PerSession 时游标随会话桶隔离（多会话并发
-// 抽取互不推进对方的游标），否则为桶根的全局游标（现状行为）。
+// memoryStateFileNameFor 返回会话专属游标文件名。
+func memoryStateFileNameFor(sessionID string) string {
+	return memoryStateFilePrefix + sanitizePathComponent(sessionID) + ".json"
+}
+
+// statePathFor 返回游标文件路径：游标文件带会话后缀（BucketKey 共享桶下多会
+// 话同桶，游标必须按会话隔离，否则互相推进对方的游标），与桶隔离正交；
+// 非 PerSession 时桶即 autoDir，会话后缀保留（多会话仍各自游标，与历史差异
+// 仅文件名）。
 func (e *memoryExtractor) statePathFor(sessionID string) string {
+	return filepath.Join(e.rt.memory.store.sessionBucketDir(sessionID), memoryStateFileNameFor(sessionID))
+}
+
+// legacyStatePathFor 返回旧版游标文件路径（升级前落盘），仅读回退。
+func (e *memoryExtractor) legacyStatePathFor(sessionID string) string {
 	return filepath.Join(e.rt.memory.store.sessionBucketDir(sessionID), memoryStateFileName)
 }
 
@@ -99,6 +116,10 @@ func (m *memoryRuntime) initExtractor(rt *Runtime) {
 func (e *memoryExtractor) loadCursor(sessionID string) int {
 	statePath := e.statePathFor(sessionID)
 	data, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		// 新名不存在读旧名回退（升级零重抽）；旧名也没有则按 0 处理。
+		data, err = os.ReadFile(e.legacyStatePathFor(sessionID))
+	}
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			runtimeLogger.warnf("[api:memory-extract] load state failed: %v", err)
@@ -299,9 +320,10 @@ func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Me
 	// 会话子桶，否则为桶根）。
 	bucket := e.rt.memory.store.sessionBucketDir(sessionID)
 	sub.memoryExtractGuard = &memoryWriteGuard{
-		autoDir:     bucket,
-		sandboxRoot: e.rt.sbRoot,
-		strict:      true,
+		autoDir:         bucket,
+		sandboxRoot:     e.rt.sbRoot,
+		strict:          true,
+		originSessionID: sessionID,
 	}
 	// Memory 禁用时 buildSandboxManager 不放行记忆目录，显式加入允许路径，
 	// 抽取写入才能落盘。

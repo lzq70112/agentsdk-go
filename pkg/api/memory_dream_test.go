@@ -47,13 +47,13 @@ func writeDreamState(t *testing.T, bucket string, s memoryDreamState) {
 
 // writeMemoryState 预置抽取游标（dream 测试用它让抽取无新消息可抽而跳过，
 // 避免与整理并发争用 stubModel 的请求记录）。
-func writeMemoryState(t *testing.T, bucket string, s memoryStateFile) {
+func writeMemoryState(t *testing.T, bucket, sessionID string, s memoryStateFile) {
 	t.Helper()
 	data, err := json.Marshal(s)
 	if err != nil {
 		t.Fatalf("marshal memory state: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(bucket, memoryStateFileName), data, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(bucket, memoryStateFileNameFor(sessionID)), data, 0o600); err != nil {
 		t.Fatalf("write memory state: %v", err)
 	}
 }
@@ -83,7 +83,7 @@ func TestMemoryDreamEndToEnd(t *testing.T) {
 	// 预置抽取游标为大数：extractOnce 检测游标超前历史即收敛并跳过（无新
 	// 消息可抽），抽取不 fork，避免与整理并发争用 stubModel 的请求记录；
 	// 用大数而非精确值，与记忆提示注入是否计入历史解耦。
-	writeMemoryState(t, bucket, memoryStateFile{LastCursorMessageID: 999})
+	writeMemoryState(t, bucket, sessionID, memoryStateFile{LastCursorMessageID: 999})
 
 	mdl := &stubModel{responses: []*model.Response{
 		{Message: model.Message{Role: "assistant", Content: "主回合回复"}},
@@ -267,5 +267,100 @@ func TestMemoryDreamPromptRender(t *testing.T) {
 	}
 	if !strings.Contains(out, "mem/sessions/s1") {
 		t.Fatalf("桶路径未渲染:\n%s", out)
+	}
+}
+
+// dreamGateModel 只对整理子代理的请求设闸，用于控制持锁方的时序。
+type dreamGateModel struct {
+	inner   *stubModel
+	release chan struct{}
+}
+
+func (g *dreamGateModel) Complete(ctx context.Context, req model.Request) (*model.Response, error) {
+	if strings.Contains(req.System, "Dream: Memory Consolidation") {
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.inner.Complete(ctx, req)
+}
+
+func (g *dreamGateModel) CompleteStream(ctx context.Context, req model.Request, cb model.StreamHandler) error {
+	resp, err := g.Complete(ctx, req)
+	if err != nil {
+		return err
+	}
+	return cb(model.StreamResult{Final: true, Response: resp})
+}
+
+// TestMemoryDreamSharedBucketLockContention 守住共享桶（BucketKey）下 dream
+// 的桶级锁语义：同桶两会话并发整理，一个持锁 fork、另一个因持锁 promptly
+// 放弃，桶状态不被破坏、锁在持锁方完成后释放。
+func TestMemoryDreamSharedBucketLockContention(t *testing.T) {
+	memDir := t.TempDir()
+	root := newClaudeProject(t)
+	// 桶名用 sanitize 后形态构造（store.bucketKey 返回 "project:p_1" 的派生结果）。
+	bucket := dreamBucket(t, memDir, "project-p_1", 2*time.Hour, "alpha.md", "beta.md")
+	writeDreamState(t, bucket, memoryDreamState{LastDreamAt: time.Now().Add(-7 * time.Hour).Unix()})
+
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", Content: "整理完成"}},
+	}}
+	release := make(chan struct{})
+	gated := &dreamGateModel{inner: mdl, release: release}
+	rt, err := New(context.Background(), Options{
+		ProjectRoot: root,
+		Model:       gated,
+		Memory: &MemoryOptions{Dir: memDir, PerSession: true,
+			BucketKey: func(string) string { return "project:p_1" }},
+	})
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		rt.memory.dreamer.dreamOnce("sess-a")
+	}()
+	// 等 A 持锁（锁文件出现）。
+	lockPath := filepath.Join(bucket, memoryDreamLockFileName)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(lockPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session A never acquired the dream lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// B 同桶并发：他人持锁未陈旧 → promptly 放弃（返回即证明未 fork）。
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		rt.memory.dreamer.dreamOnce("sess-b")
+	}()
+	select {
+	case <-doneB:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session B must give up promptly while A holds the lock")
+	}
+
+	close(release) // 放行 A
+	<-doneA
+
+	if len(mdl.requests) != 1 {
+		t.Fatalf("model calls = %d, want 1 (only the lock holder forks)", len(mdl.requests))
+	}
+	if state := readDreamState(t, bucket); state.LastDreamAt == 0 {
+		t.Fatal("dream state must survive the contention")
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock must be released after A completes, stat err = %v", err)
 	}
 }

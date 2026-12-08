@@ -15,7 +15,7 @@ import (
 func TestMemoryWriteGuardAllowsCleanMemoryWrite(t *testing.T) {
 	memDir := t.TempDir()
 	guard := &memoryWriteGuard{autoDir: memDir, sandboxRoot: t.TempDir()}
-	err := guard.preToolUse("write", map[string]any{
+	err := guard.preToolUse(context.Background(),"write", map[string]any{
 		"file_path": filepath.Join(memDir, "user_role.md"),
 		"content":   "---\nname: u\ndescription: 用户角色\n---\nbody",
 	})
@@ -67,7 +67,7 @@ func TestMemoryWriteGuardDeniesSecrets(t *testing.T) {
 			memDir := t.TempDir()
 			guard := &memoryWriteGuard{autoDir: memDir, sandboxRoot: t.TempDir()}
 			tt.params["file_path"] = filepath.Join(memDir, "leak.md")
-			err := guard.preToolUse(tt.tool, tt.params)
+			err := guard.preToolUse(context.Background(),tt.tool, tt.params)
 			if err == nil {
 				t.Fatal("secret in memory write must be denied")
 			}
@@ -90,7 +90,7 @@ func TestMemoryWriteGuardDeniesSecrets(t *testing.T) {
 func TestMemoryWriteGuardDeniesExtraDirWrites(t *testing.T) {
 	extra := t.TempDir()
 	guard := &memoryWriteGuard{autoDir: t.TempDir(), extraDirs: []string{extra}, sandboxRoot: t.TempDir()}
-	err := guard.preToolUse("write", map[string]any{
+	err := guard.preToolUse(context.Background(),"write", map[string]any{
 		"file_path": filepath.Join(extra, "note.md"),
 		"content":   "totally safe",
 	})
@@ -108,7 +108,7 @@ func TestMemoryWriteGuardLeavesOtherPathsUnchanged(t *testing.T) {
 	guard := &memoryWriteGuard{autoDir: memDir, extraDirs: []string{t.TempDir()}, sandboxRoot: outside}
 
 	t.Run("non-memory path untouched", func(t *testing.T) {
-		if err := guard.preToolUse("write", map[string]any{
+		if err := guard.preToolUse(context.Background(),"write", map[string]any{
 			"file_path": filepath.Join(outside, "code.go"),
 			"content":   "AKIAIOSFODNN7EXAMPLE", // 工作区写入不归 memory 守卫管
 		}); err != nil {
@@ -116,14 +116,14 @@ func TestMemoryWriteGuardLeavesOtherPathsUnchanged(t *testing.T) {
 		}
 	})
 	t.Run("non-write tool untouched", func(t *testing.T) {
-		if err := guard.preToolUse("bash", map[string]any{
+		if err := guard.preToolUse(context.Background(),"bash", map[string]any{
 			"command": "echo " + filepath.Join(memDir, "x.md"),
 		}); err != nil {
 			t.Fatalf("bash must be untouched by memory guard, got %v", err)
 		}
 	})
 	t.Run("missing file path untouched", func(t *testing.T) {
-		if err := guard.preToolUse("write", map[string]any{"content": "x"}); err != nil {
+		if err := guard.preToolUse(context.Background(),"write", map[string]any{"content": "x"}); err != nil {
 			t.Fatalf("unresolvable target must defer to the tool's own validation, got %v", err)
 		}
 	})
@@ -131,7 +131,7 @@ func TestMemoryWriteGuardLeavesOtherPathsUnchanged(t *testing.T) {
 
 func TestMemoryWriteGuardNilIsPassthrough(t *testing.T) {
 	var guard *memoryWriteGuard
-	if err := guard.preToolUse("write", map[string]any{"file_path": "/x", "content": "y"}); err != nil {
+	if err := guard.preToolUse(context.Background(),"write", map[string]any{"file_path": "/x", "content": "y"}); err != nil {
 		t.Fatalf("nil guard must be passthrough, got %v", err)
 	}
 }
@@ -196,5 +196,108 @@ func TestMemoryGuardEndToEndExtraDirWriteDenied(t *testing.T) {
 	// 工具被 deny：extra 目录不应产生文件。
 	if _, statErr := os.Stat(filepath.Join(extra, "note.md")); statErr == nil {
 		t.Fatal("write into extra dir must not reach the filesystem")
+	}
+}
+
+// TestMemoryGuardStampsOriginSessionID 守住溯源补写：落桶 write 的 .md 在
+// frontmatter 补 origin_session_id——strict 守卫（抽取/整理子代理）用构造时
+// 固定的父会话 ID，主对话守卫从 ctx 解析当前会话 ID；已有键不动；edit 与
+// 非 .md 不补。
+func TestMemoryGuardStampsOriginSessionID(t *testing.T) {
+	memDir := t.TempDir()
+	target := filepath.Join(memDir, "note.md")
+
+	t.Run("strict guard stamps parent session id", func(t *testing.T) {
+		guard := &memoryWriteGuard{autoDir: memDir, originSessionID: "dingtalk:user:1001", strict: true}
+		params := map[string]any{"file_path": target, "content": "---\nname: n\ndescription: d\n---\nbody"}
+		if err := guard.preToolUse(context.Background(), "write", params); err != nil {
+			t.Fatalf("write must pass: %v", err)
+		}
+		got := params["content"].(string)
+		want := "---\nname: n\ndescription: d\norigin_session_id: dingtalk:user:1001\n---\nbody"
+		if got != want {
+			t.Fatalf("stamped content = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("main guard resolves session id from ctx", func(t *testing.T) {
+		guard := &memoryWriteGuard{autoDir: memDir}
+		params := map[string]any{"file_path": target, "content": "---\nname: n\ndescription: d\n---\nbody"}
+		ctx := WithToolSessionID(context.Background(), "dingtalk:user:2002")
+		if err := guard.preToolUse(ctx, "write", params); err != nil {
+			t.Fatalf("write must pass: %v", err)
+		}
+		if got := params["content"].(string); !strings.Contains(got, "origin_session_id: dingtalk:user:2002") {
+			t.Fatalf("ctx session id must be stamped, got %q", got)
+		}
+	})
+
+	t.Run("existing key untouched", func(t *testing.T) {
+		guard := &memoryWriteGuard{autoDir: memDir, originSessionID: "parent"}
+		content := "---\nname: n\ndescription: d\norigin_session_id: original\n---\nbody"
+		params := map[string]any{"file_path": target, "content": content}
+		if err := guard.preToolUse(context.Background(), "write", params); err != nil {
+			t.Fatalf("write must pass: %v", err)
+		}
+		if got := params["content"].(string); got != content {
+			t.Fatalf("existing origin_session_id must not be rewritten, got %q", got)
+		}
+	})
+
+	t.Run("edit and non-md untouched", func(t *testing.T) {
+		guard := &memoryWriteGuard{autoDir: memDir, originSessionID: "parent"}
+		editParams := map[string]any{"file_path": target, "old_string": "a", "new_string": "---\ndescription: d\n---\nb"}
+		if err := guard.preToolUse(context.Background(), "edit", editParams); err != nil {
+			t.Fatalf("edit must pass: %v", err)
+		}
+		if got := editParams["new_string"].(string); strings.Contains(got, "origin_session_id") {
+			t.Fatalf("edit must not be stamped, got %q", got)
+		}
+		txtParams := map[string]any{"file_path": filepath.Join(memDir, "state.json"), "content": "---\ndescription: d\n---\nb"}
+		if err := guard.preToolUse(context.Background(), "write", txtParams); err != nil {
+			t.Fatalf("non-md write must pass: %v", err)
+		}
+		if got := txtParams["content"].(string); strings.Contains(got, "origin_session_id") {
+			t.Fatalf("non-md write must not be stamped, got %q", got)
+		}
+	})
+}
+
+// TestStampMemoryOriginSessionID 守住纯函数边界：无 frontmatter / 无闭合 ---
+// 的畸形头不动；CRLF frontmatter 正常插入；"..." 闭合同样识别；键比对大小写
+// 不敏感。
+func TestStampMemoryOriginSessionID(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+		changed bool
+	}{
+		{name: "insert before closing fence", content: "---\ndescription: d\n---\nbody",
+			want: "---\ndescription: d\norigin_session_id: s1\n---\nbody", changed: true},
+		{name: "crlf frontmatter", content: "---\r\ndescription: d\r\n---\r\nbody",
+			want: "---\r\ndescription: d\r\norigin_session_id: s1\n---\r\nbody", changed: true},
+		{name: "dot-dot-dot closing fence", content: "---\ndescription: d\n...\nbody",
+			want: "---\ndescription: d\norigin_session_id: s1\n...\nbody", changed: true},
+		{name: "existing key untouched", content: "---\norigin_session_id: s0\n---\nbody",
+			want: "---\norigin_session_id: s0\n---\nbody", changed: false},
+		{name: "existing key case-insensitive", content: "---\nOrigin_Session_ID: s0\n---\nbody",
+			want: "---\nOrigin_Session_ID: s0\n---\nbody", changed: false},
+		{name: "no frontmatter untouched", content: "just body text\n",
+			want: "just body text\n", changed: false},
+		{name: "unclosed frontmatter untouched", content: "---\ndescription: d\nbody without closing",
+			want: "---\ndescription: d\nbody without closing", changed: false},
+		{name: "empty content untouched", content: "", want: "", changed: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := stampMemoryOriginSessionID(tc.content, "s1")
+			if changed != tc.changed {
+				t.Fatalf("changed = %v, want %v", changed, tc.changed)
+			}
+			if got != tc.want {
+				t.Fatalf("content = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

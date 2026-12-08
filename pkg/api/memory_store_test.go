@@ -367,14 +367,107 @@ func TestMemoryStorePerSessionIsolation(t *testing.T) {
 		t.Fatalf("global mode scan = %d headers, want 1 from autoDir root", got)
 	}
 
-	// 游标按会话隔离：extractor 的 statePathFor 落在各自桶内。
+	// 游标按会话隔离：extractor 的 statePathFor 落在各自桶内，文件名带会话
+	// 后缀（共享桶下多会话游标互不推进）。
 	rt := &Runtime{memory: &memoryRuntime{store: store}}
 	ext := &memoryExtractor{rt: rt}
 	pathA := ext.statePathFor("dingtalk:user:1001")
 	if !strings.HasPrefix(pathA, bucketA) {
 		t.Fatalf("state file for session A must live in its bucket: %q", pathA)
 	}
-	if filepath.Base(pathA) != ".memory_state.json" {
-		t.Fatalf("state file name = %q", filepath.Base(pathA))
+	if want := memoryStateFileNameFor("dingtalk:user:1001"); filepath.Base(pathA) != want {
+		t.Fatalf("state file name = %q, want %q", filepath.Base(pathA), want)
+	}
+}
+
+// TestSessionBucketDirBucketKey 守住 BucketKey 派生契约：非 nil 时以返回值作
+// 桶名（多会话共享桶）；返回空串/纯空白或 panic 回落 sanitize(sessionID)——
+// 红线是绝不落 "default" 桶（sanitizePathComponent("") 的产物，会把解析失败
+// 的会话并进一个桶）；PerSession=false 时 BucketKey 被忽略恒 autoDir。
+func TestSessionBucketDirBucketKey(t *testing.T) {
+	dir := t.TempDir()
+	store := &memoryStore{autoDir: dir, perSession: true}
+
+	// nil BucketKey = 现状：桶名即 sanitize(sessionID)。
+	if got, want := store.sessionBucketDir("dingtalk:user:1001"),
+		filepath.Join(dir, "sessions", "dingtalk-user-1001"); got != want {
+		t.Fatalf("nil key bucket = %q, want %q", got, want)
+	}
+
+	// 非 nil：返回值作桶名，同 key 会话共享一个桶。
+	shared := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { return "project:p_x" }}
+	if got, want := shared.sessionBucketDir("dingtalk:user:1001"),
+		filepath.Join(dir, "sessions", "project-p_x"); got != want {
+		t.Fatalf("shared bucket = %q, want %q", got, want)
+	}
+	if a, b := shared.sessionBucketDir("dingtalk:user:1001"), shared.sessionBucketDir("dingtalk:user:2002"); a != b {
+		t.Fatalf("sessions with the same key must share one bucket: %q vs %q", a, b)
+	}
+
+	// 红线：空串/纯空白回落 sanitize(sessionID)，绝不落 "default" 桶。
+	for name, key := range map[string]func(string) string{
+		"empty":  func(string) string { return "" },
+		"blank":  func(string) string { return "   " },
+		"spaces": func(string) string { return " \t " },
+	} {
+		s := &memoryStore{autoDir: dir, perSession: true, bucketKey: key}
+		got := s.sessionBucketDir("dingtalk:user:1001")
+		want := filepath.Join(dir, "sessions", "dingtalk-user-1001")
+		if got != want {
+			t.Fatalf("%s key bucket = %q, want fallback %q", name, got, want)
+		}
+		if strings.Contains(got, "default") {
+			t.Fatalf("%s key must never land in the default bucket, got %q", name, got)
+		}
+	}
+
+	// panic 回调：降级为回落 sessionID，只告警不崩。
+	panicky := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { panic("boom") }}
+	if got, want := panicky.sessionBucketDir("dingtalk:user:1001"),
+		filepath.Join(dir, "sessions", "dingtalk-user-1001"); got != want {
+		t.Fatalf("panic key bucket = %q, want fallback %q", got, want)
+	}
+
+	// PerSession=false：BucketKey 被忽略，恒 autoDir。
+	global := &memoryStore{autoDir: dir, bucketKey: func(string) string { return "project:p_x" }}
+	if got := global.sessionBucketDir("dingtalk:user:1001"); got != dir {
+		t.Fatalf("global mode must ignore BucketKey, got %q", got)
+	}
+}
+
+// TestMemoryStoreBucketKeySharedRecall 守住共享桶召回语义：同 key 会话互见
+// 对方记忆（项目记忆共享的目标场景），不同 key 互不可见，空串回落会话仍各自
+// 隔离（扩展 TestMemoryStorePerSessionIsolation）。
+func TestMemoryStoreBucketKeySharedRecall(t *testing.T) {
+	dir := t.TempDir()
+	shared := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { return "project:p_1" }}
+	other := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { return "project:p_2" }}
+
+	bucket := shared.sessionBucketDir("dingtalk:user:1001")
+	writeMemoryFile(t, bucket, "user_role.md", memoryDoc("u", "用户角色偏好"), "A 的记忆", 0)
+
+	// 同 key 的另一会话召回得到 A 写的记忆。
+	for _, sid := range []string{"dingtalk:user:1001", "dingtalk:user:2002"} {
+		headers := shared.scan(sid)
+		if len(headers) != 1 || headers[0].Path != filepath.Join(bucket, "user_role.md") {
+			t.Fatalf("session %s scan = %+v, want shared bucket file", sid, headers)
+		}
+	}
+
+	// 不同 key 互不可见。
+	if headers := other.scan("dingtalk:user:1001"); len(headers) != 0 {
+		t.Fatalf("different key must not see the memory, got %+v", headers)
+	}
+
+	// 空串回落（sessionID 桶）：各自隔离，互不可见。
+	fallback := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { return "" }}
+	bucketA := fallback.sessionBucketDir("dingtalk:user:1001")
+	bucketB := fallback.sessionBucketDir("dingtalk:user:2002")
+	if bucketA == bucketB {
+		t.Fatal("empty-key sessions must fall back to per-session buckets")
+	}
+	writeMemoryFile(t, bucketA, "user_role.md", memoryDoc("u", "用户甲偏好"), "A 的记忆", 0)
+	if headers := fallback.scan("dingtalk:user:2002"); len(headers) != 0 {
+		t.Fatalf("fallback sessions must stay isolated, got %+v", headers)
 	}
 }

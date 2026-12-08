@@ -165,7 +165,7 @@ func (d *memoryDreamer) dreamOnce(sessionID string) {
 	d.saveState(bucket, memoryDreamState{LastDreamAt: state.LastDreamAt, LastAttemptAt: now.Unix()})
 
 	prompt := renderMemoryDreamPrompt(bucket)
-	subOpts := d.buildSubOptions(bucket, prompt)
+	subOpts := d.buildSubOptions(bucket, prompt, sessionID)
 	subSessionID := newSubSessionID(sessionID)
 
 	subRuntime, err := New(d.ctx, subOpts)
@@ -276,8 +276,9 @@ func (d *memoryDreamer) saveState(bucket string, s memoryDreamState) {
 
 // buildSubOptions 为整理子代理构造自建 Options（对齐抽取子代理）：Memory 整
 // 链路禁用（防递归）、工具收敛白名单、System 换 dream 提示词、无历史（整理
-// 只看桶内记忆文件）、挂桶级严格写守卫并放行沙箱路径。
-func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
+// 只看桶内记忆文件）、挂桶级严格写守卫并放行沙箱路径。originSessionID 是父
+// 会话 ID，供守卫向写入的记忆补写 origin_session_id 溯源键。
+func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt, originSessionID string) Options {
 	sub := d.rt.opts
 	sub.Memory = &MemoryOptions{Enabled: boolValuePtr(false)}
 	sub.EnabledBuiltinTools = strings.Split(memoryDreamTools, ",")
@@ -287,9 +288,10 @@ func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
 	sub.subagentDisabled = true
 	sub.SystemPromptBuilder = nil
 	sub.memoryExtractGuard = &memoryWriteGuard{
-		autoDir:     bucket,
-		sandboxRoot: d.rt.sbRoot,
-		strict:      true,
+		autoDir:         bucket,
+		sandboxRoot:     d.rt.sbRoot,
+		strict:          true,
+		originSessionID: originSessionID,
 	}
 	sub.Sandbox.AllowedPaths = append(append([]string(nil), sub.Sandbox.AllowedPaths...), bucket)
 	return sub

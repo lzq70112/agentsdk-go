@@ -93,3 +93,24 @@ func TestMemoryReviewRegisteredAsBuiltin(t *testing.T) {
 		t.Fatal("memory_review must not register without memory config")
 	}
 }
+
+// TestMemoryBucketDirResolverBucketKey 固化 BucketKey 透传：resolver 按当前
+// 会话经 BucketKey 解析共享桶目录——漏快照会把 memory_review 指回会话私有桶，
+// 梳理结果落错位置、共享召回扫不到。
+func TestMemoryBucketDirResolverBucketKey(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Memory: &MemoryOptions{Dir: dir, PerSession: true,
+		BucketKey: func(string) string { return "project:p_x" }}}
+	resolver := newMemoryBucketDirResolver(opts)
+	if resolver == nil {
+		t.Fatal("resolver must be built when memory is enabled")
+	}
+	got, err := resolver(WithToolSessionID(context.Background(), "dingtalk:user:123"))
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	want := filepath.Join(dir, "sessions", "project-p_x")
+	if got != want {
+		t.Fatalf("bucket dir = %q, want %q", got, want)
+	}
+}

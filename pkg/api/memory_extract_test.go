@@ -19,7 +19,7 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 	g := &memoryWriteGuard{autoDir: memDir, sandboxRoot: outside, strict: true}
 
 	t.Run("topic md inside memory dir passes", func(t *testing.T) {
-		err := g.preToolUse("write", map[string]any{
+		err := g.preToolUse(context.Background(),"write", map[string]any{
 			"file_path": filepath.Join(memDir, "user_role.md"),
 			"content":   "---\nname: u\ndescription: ok\n---\nbody",
 		})
@@ -28,7 +28,7 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 		}
 	})
 	t.Run("outside memory dir denied", func(t *testing.T) {
-		err := g.preToolUse("write", map[string]any{
+		err := g.preToolUse(context.Background(),"write", map[string]any{
 			"file_path": filepath.Join(outside, "evil.md"),
 			"content":   "x",
 		})
@@ -38,7 +38,7 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 	})
 	t.Run("MEMORY.md denied case-insensitively", func(t *testing.T) {
 		for _, name := range []string{"MEMORY.md", "memory.md"} {
-			err := g.preToolUse("write", map[string]any{
+			err := g.preToolUse(context.Background(),"write", map[string]any{
 				"file_path": filepath.Join(memDir, name),
 				"content":   "x",
 			})
@@ -48,7 +48,7 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 		}
 	})
 	t.Run("non-md denied", func(t *testing.T) {
-		err := g.preToolUse("edit", map[string]any{
+		err := g.preToolUse(context.Background(),"edit", map[string]any{
 			"file_path":  filepath.Join(memDir, "state.json"),
 			"new_string": "x",
 		})
@@ -57,7 +57,7 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 		}
 	})
 	t.Run("secret scan still applies", func(t *testing.T) {
-		err := g.preToolUse("write", map[string]any{
+		err := g.preToolUse(context.Background(),"write", map[string]any{
 			"file_path": filepath.Join(memDir, "leak.md"),
 			"content":   "key = sk-abcdefghijklmnopqrstuvwxyz012345",
 		})
@@ -66,13 +66,13 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 		}
 	})
 	t.Run("non-write tools untouched", func(t *testing.T) {
-		if err := g.preToolUse("read", map[string]any{"file_path": filepath.Join(outside, "x")}); err != nil {
+		if err := g.preToolUse(context.Background(),"read", map[string]any{"file_path": filepath.Join(outside, "x")}); err != nil {
 			t.Fatalf("read must not be intercepted, got %v", err)
 		}
 	})
 	t.Run("non-strict guard keeps phase-one behavior", func(t *testing.T) {
 		soft := &memoryWriteGuard{autoDir: memDir, sandboxRoot: outside}
-		if err := soft.preToolUse("write", map[string]any{
+		if err := soft.preToolUse(context.Background(), "write", map[string]any{
 			"file_path": filepath.Join(outside, "evil.md"),
 			"content":   "x",
 		}); err != nil {
@@ -200,9 +200,9 @@ func writeMemoryToolCall(path, content string) model.ToolCall {
 	}}
 }
 
-func readMemoryCursor(t *testing.T, memDir string) memoryStateFile {
+func readMemoryCursor(t *testing.T, memDir, sessionID string) memoryStateFile {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(memDir, memoryStateFileName))
+	data, err := os.ReadFile(filepath.Join(memDir, memoryStateFileNameFor(sessionID)))
 	if err != nil {
 		t.Fatalf("read state file: %v", err)
 	}
@@ -248,7 +248,7 @@ func TestMemoryExtractEndToEnd(t *testing.T) {
 	if !strings.Contains(string(data), "抽取内容") {
 		t.Fatalf("extracted content wrong: %s", data)
 	}
-	if state := readMemoryCursor(t, memDir); state.LastCursorMessageID != 2 {
+	if state := readMemoryCursor(t, memDir, "sess-x"); state.LastCursorMessageID != 2 {
 		t.Fatalf("cursor = %d, want 2 (user + assistant)", state.LastCursorMessageID)
 	}
 	if len(mdl.requests) != 3 {
@@ -287,7 +287,7 @@ func TestMemoryExtractErrorAndScheduledTurns(t *testing.T) {
 		if len(mdl.requests) != 1 {
 			t.Fatalf("model calls = %d, want 1 (no extraction subagent)", len(mdl.requests))
 		}
-		if _, err := os.Stat(filepath.Join(memDir, memoryStateFileName)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(memDir, memoryStateFileNameFor("s"))); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("cursor file must not exist after failed turn, got %v", err)
 		}
 	})
@@ -311,7 +311,7 @@ func TestMemoryExtractErrorAndScheduledTurns(t *testing.T) {
 		if len(mdl.requests) != 1 {
 			t.Fatalf("model calls = %d, want 1 (scheduled turn must not extract)", len(mdl.requests))
 		}
-		if _, err := os.Stat(filepath.Join(memDir, memoryStateFileName)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(memDir, memoryStateFileNameFor("s"))); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("cursor file must not exist for scheduled turn, got %v", err)
 		}
 	})
@@ -352,12 +352,12 @@ func TestMemoryExtractSkipsWhenMainWroteMemory(t *testing.T) {
 		t.Fatalf("readdir: %v", err)
 	}
 	for _, entry := range entries {
-		if entry.Name() == "main_note.md" || entry.Name() == memoryStateFileName {
+		if entry.Name() == "main_note.md" || entry.Name() == memoryStateFileNameFor("sess") {
 			continue
 		}
 		t.Fatalf("extraction must be skipped, unexpected entry: %s", entry.Name())
 	}
-	if state := readMemoryCursor(t, memDir); state.LastCursorMessageID <= 0 {
+	if state := readMemoryCursor(t, memDir, "sess"); state.LastCursorMessageID <= 0 {
 		t.Fatalf("cursor must advance even when skipping, got %d", state.LastCursorMessageID)
 	}
 	if len(mdl.requests) != 2 {
@@ -517,7 +517,7 @@ func TestMemoryExtractFeedsOnlyNewMessages(t *testing.T) {
 	}
 	rt.memory.extractor.extractOnce(sess)
 
-	if state := readMemoryCursor(t, memDir); state.LastCursorMessageID != 4 {
+	if state := readMemoryCursor(t, memDir, "sess-delta"); state.LastCursorMessageID != 4 {
 		t.Fatalf("cursor = %d, want 4", state.LastCursorMessageID)
 	}
 	// 抽取请求依次为：请求[1]=抽取1（全量首轮）、请求[4]=抽取2（应只含第二轮）。
@@ -547,4 +547,109 @@ func messageText(req model.Request) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// TestMemoryCursorPerSessionInSharedBucket 守住游标拆分核心语义：BucketKey
+// 共享桶下多会话同桶，游标文件按会话隔离——saveCursor/loadCursor 互不推进
+// 对方的游标（共享游标会让 A 的抽取把 B 的历史误判为已消化）。
+func TestMemoryCursorPerSessionInSharedBucket(t *testing.T) {
+	dir := t.TempDir()
+	store := &memoryStore{autoDir: dir, perSession: true, bucketKey: func(string) string { return "project:p_1" }}
+	rt := &Runtime{memory: &memoryRuntime{store: store}}
+	e := &memoryExtractor{rt: rt}
+
+	e.saveCursor("dingtalk:user:1001", 10)
+	e.saveCursor("dingtalk:user:2002", 20)
+
+	if got := e.loadCursor("dingtalk:user:1001"); got != 10 {
+		t.Fatalf("session A cursor = %d, want 10", got)
+	}
+	if got := e.loadCursor("dingtalk:user:2002"); got != 20 {
+		t.Fatalf("session B cursor = %d, want 20", got)
+	}
+
+	// 桶内确实存在两份按会话命名的游标文件（共享桶的验收形态）。
+	bucket := store.sessionBucketDir("dingtalk:user:1001")
+	for _, sid := range []string{"dingtalk:user:1001", "dingtalk:user:2002"} {
+		if _, err := os.Stat(filepath.Join(bucket, memoryStateFileNameFor(sid))); err != nil {
+			t.Fatalf("cursor file for %s missing: %v", sid, err)
+		}
+	}
+}
+
+// TestMemoryCursorLegacyFileFallback 守住升级零重抽：桶内只有旧名
+// .memory_state.json（升级前落盘）时 loadCursor 读回旧值；新名落盘后以新名
+// 为准（旧文件闲置）。
+func TestMemoryCursorLegacyFileFallback(t *testing.T) {
+	dir := t.TempDir()
+	store := &memoryStore{autoDir: dir, perSession: true}
+	rt := &Runtime{memory: &memoryRuntime{store: store}}
+	e := &memoryExtractor{rt: rt}
+
+	bucket := store.sessionBucketDir("sess-old")
+	if err := os.MkdirAll(bucket, 0o755); err != nil {
+		t.Fatalf("mkdir bucket: %v", err)
+	}
+	legacy := []byte(`{"last_cursor_message_id": 7}`)
+	if err := os.WriteFile(filepath.Join(bucket, memoryStateFileName), legacy, 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+	if got := e.loadCursor("sess-old"); got != 7 {
+		t.Fatalf("legacy cursor = %d, want 7 (upgrade must not re-extract)", got)
+	}
+
+	e.saveCursor("sess-old", 9)
+	if got := e.loadCursor("sess-old"); got != 9 {
+		t.Fatalf("cursor = %d, want 9", got)
+	}
+}
+
+// TestMemoryExtractEndToEndBucketKey 走真实触发链验证 BucketKey E2E：抽取子
+// 代理落盘进共享桶、游标文件按 sessionID 命名落在共享桶内，另一会话无游标。
+func TestMemoryExtractEndToEndBucketKey(t *testing.T) {
+	memDir := t.TempDir()
+	root := newClaudeProject(t)
+	sharedBucket := filepath.Join(memDir, "sessions", "project-p_1")
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", Content: "好的，我了解了"}}, // 主回合
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{
+			writeMemoryToolCall(filepath.Join(sharedBucket, "extracted.md"),
+				"---\nname: extracted\ndescription: 项目共享记忆\ntype: project\n---\n\n抽取内容"),
+		}}},
+		{Message: model.Message{Role: "assistant", Content: "已保存记忆"}}, // 子代理收尾
+	}}
+	rt, err := New(context.Background(), Options{
+		ProjectRoot: root,
+		Model:       mdl,
+		Memory: &MemoryOptions{Dir: memDir, PerSession: true,
+			BucketKey: func(string) string { return "project:p_1" }},
+	})
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	if _, err := rt.Run(context.Background(), Request{Prompt: "hi", SessionID: "sess-bk"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	rt.memory.extractor.wg.Wait()
+
+	if _, err := os.Stat(filepath.Join(sharedBucket, "extracted.md")); err != nil {
+		t.Fatalf("extracted memory must land in the shared bucket: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(sharedBucket, memoryStateFileNameFor("sess-bk")))
+	if err != nil {
+		t.Fatalf("cursor file missing in shared bucket: %v", err)
+	}
+	var state memoryStateFile
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("unmarshal cursor: %v", err)
+	}
+	// PerSession 模式 dir hint 注入计入历史（hint + user + assistant）。
+	if state.LastCursorMessageID != 3 {
+		t.Fatalf("cursor = %d, want 3 (dir hint + user + assistant)", state.LastCursorMessageID)
+	}
+	if _, err := os.Stat(filepath.Join(sharedBucket, memoryStateFileNameFor("sess-other"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("other session must have no cursor file, got %v", err)
+	}
 }

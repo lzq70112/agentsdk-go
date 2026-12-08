@@ -541,3 +541,59 @@ func TestMemoryDisabledLeavesNoTrace(t *testing.T) {
 		}
 	}
 }
+
+// TestMemoryDirHintSharedBucket 守住共享桶（BucketKey）下的路径提示：同 key
+// 两会话各自注入一条指向同一共享桶的提示（去重按各自历史，互不抑制）；桶
+// 切换（项目归属变更）后旧提示路径失配 → 补注入携带新路径的提示。
+func TestMemoryDirHintSharedBucket(t *testing.T) {
+	dir := t.TempDir()
+	key := func(string) string { return "project:p_1" }
+	rt := &Runtime{memory: &memoryRuntime{
+		cfg:   MemoryOptions{Dir: dir, PerSession: true, BucketKey: key},
+		store: &memoryStore{autoDir: dir, perSession: true, bucketKey: key},
+	}}
+
+	prepA := preparedRun{
+		ctx:        context.Background(),
+		prompt:     "请记住一些信息",
+		history:    message.NewHistory(),
+		normalized: Request{SessionID: "dingtalk:user:1001", RequestID: "r1"},
+	}
+	prepB := preparedRun{
+		ctx:        context.Background(),
+		prompt:     "请记住一些信息",
+		history:    message.NewHistory(),
+		normalized: Request{SessionID: "dingtalk:user:2002", RequestID: "r2"},
+	}
+	rt.injectMemoryDirHint(&prepA)
+	rt.injectMemoryDirHint(&prepB)
+
+	bucket := filepath.ToSlash(rt.memory.store.sessionBucketDir("dingtalk:user:1001"))
+	if got := filepath.ToSlash(rt.memory.store.sessionBucketDir("dingtalk:user:2002")); got != bucket {
+		t.Fatalf("same key must share one bucket: %q vs %q", got, bucket)
+	}
+	if prepA.history.Len() != 1 || prepB.history.Len() != 1 {
+		t.Fatalf("each session injects its own hint: lenA=%d lenB=%d", prepA.history.Len(), prepB.history.Len())
+	}
+	if !strings.Contains(prepA.history.All()[0].Content, bucket) {
+		t.Fatalf("session A hint must carry the shared bucket %q, got %q", bucket, prepA.history.All()[0].Content)
+	}
+	if !strings.Contains(prepB.history.All()[0].Content, bucket) {
+		t.Fatalf("session B hint must carry the shared bucket %q, got %q", bucket, prepB.history.All()[0].Content)
+	}
+
+	// 桶切换：派生键变化 → 当前解析桶 ≠ 历史提示路径 → 补注入。
+	key2 := func(string) string { return "project:p_2" }
+	rtSwitched := &Runtime{memory: &memoryRuntime{
+		cfg:   MemoryOptions{Dir: dir, PerSession: true, BucketKey: key2},
+		store: &memoryStore{autoDir: dir, perSession: true, bucketKey: key2},
+	}}
+	rtSwitched.injectMemoryDirHint(&prepA)
+	if prepA.history.Len() != 2 {
+		t.Fatal("bucket switch must supersede the stale hint")
+	}
+	newBucket := filepath.ToSlash(rtSwitched.memory.store.sessionBucketDir("dingtalk:user:1001"))
+	if !strings.Contains(prepA.history.All()[1].Content, newBucket) {
+		t.Fatalf("new hint must carry the switched bucket %q, got %q", newBucket, prepA.history.All()[1].Content)
+	}
+}

@@ -207,7 +207,7 @@ func newMemoryRuntime(opts Options, sandboxRoot string) *memoryRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &memoryRuntime{
 		cfg:      cfg,
-		store:    &memoryStore{autoDir: dir, extraDirs: extraDirs, perSession: cfg.PerSession},
+		store:    &memoryStore{autoDir: dir, extraDirs: extraDirs, perSession: cfg.PerSession, bucketKey: cfg.BucketKey},
 		selector: selector,
 		guard: &memoryWriteGuard{
 			autoDir:     dir,
@@ -230,12 +230,13 @@ func newMemoryBucketDirResolver(opts Options) func(context.Context) (string, err
 	}
 	dir := strings.TrimSpace(mem.Dir)
 	perSession := mem.PerSession
+	bucketKey := mem.BucketKey
 	return func(ctx context.Context) (string, error) {
 		sessionID, ok := ToolSessionIDFromContext(ctx)
 		if !ok || strings.TrimSpace(sessionID) == "" {
 			return "", errors.New("memory review: no session id in context")
 		}
-		return (&memoryStore{autoDir: dir, perSession: perSession}).sessionBucketDir(sessionID), nil
+		return (&memoryStore{autoDir: dir, perSession: perSession, bucketKey: bucketKey}).sessionBucketDir(sessionID), nil
 	}
 }
 

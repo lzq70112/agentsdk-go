@@ -92,7 +92,7 @@ Relevant memory surfaced for this turn:
 
 - **触发**：`endActiveRun`（cancel.go:43-53）**成功收尾路径**（completed，非 cancel/error；scheduled/cron 回合跳过；回合内必须有真实用户消息）。
 - **实现**：SDK 内部仿 `dispatch`（subagent_tool.go:300-335）自建子 Options（不走 subagent tool）：`HistoryLoader` = `rt.SessionHistory` 克隆快照（"克隆父上下文"）；`ToolWhitelist` = {read, write, edit, glob, grep}（**不含 bash**，见 §8-3）；`MaxIterations` = 5；System = extract.md 渲染（`{{NEW_MESSAGE_COUNT}}` = 本回合新增消息数、`{{MEMORY_TYPE_GUIDE}}` = type_guide 全文、`{{EXISTING_MEMORIES}}` = manifest）；`Memory.Enabled = false`（防递归）。
-- **游标与并发**：记忆桶目录下 `.memory_state.json`（tmp+rename 原子写）存 `last_cursor_message_id`；抽取进行中又来新回合 → pending 标记，当前完成后自动跑一轮合并抽取；全局并发 1。
+- **游标与并发**：记忆桶目录下 `.memory_state_<sanitize(sessionID)>.json`（tmp+rename 原子写）存 `last_cursor_message_id`——文件名带会话后缀，共享桶（见 §11）下多会话同桶互不推进对方游标；升级前的旧名 `.memory_state.json` 仅作读回退（升级零重抽）。抽取进行中又来新回合 → pending 标记，当前完成后自动跑一轮合并抽取；全局并发 1。
 - **防双写**：游标以来主对话已有成功的记忆目录写入（§5 标志）→ 跳过本轮抽取（comate memory_extract.py:243-281 同款）。
 - **工具校验**：抽取子代理的 write/edit 只允许落记忆目录内主题 `.md`（拒绝 MEMORY.md、拒绝删除），越权即 deny。
 - **生命周期**：Runtime.Close 时停掉在途抽取（参照 `subagent.shutdownAsync` agent.go:423）；抽取失败只 warn 日志，绝不影响主回合。
@@ -136,3 +136,9 @@ Relevant memory surfaced for this turn:
 - `SessionStart` 钩子 SDK 内无触发点——所有"会话启动"逻辑放 `New()`/runLoop，不依赖该钩子；
 - 合成消息的 metadata 标记机制需与 `compact_preserve.go` 的豁免判定对齐，实现时以现状代码为准核实字段名；
 - 子 runtime 会完整重建（重载 skills/MCP），抽取子代理用自建轻量 Options 绕开。
+
+## 11. 后补：PerSession 会话桶与 BucketKey 共享桶（2026-12-08）
+
+- **PerSession**（已实现）：`MemoryOptions.PerSession=true` 时 auto 桶按会话细分 `<Dir>/sessions/<sanitizePathComponent(sessionID)>/`，召回只扫当前会话桶、游标落桶内；dir hint（合成 user 消息）按路径去重注入，主对话不再被常驻提示指引写记忆。
+- **BucketKey**（本期新增，详细设计见主仓 spec `docs/spec/2026-12-08-project-shared-memory-bucket.md`）：`MemoryOptions.BucketKey func(sessionID string) string` 定制桶派生键（仅 PerSession=true 生效）——非 nil 时以返回值替代 sessionID 作桶名，多会话共享同一记忆桶（典型：宿主按项目归属返回 `"project:<id>"`）。返回空串/纯空白或 panic 回落 `sanitize(sessionID)`，绝不落 `sanitizePathComponent("")=="default"` 桶；宿主须保证回调线程安全、快速返回。召回/抽取/整理/memory_review resolver 全链路经 `sessionBucketDir` 自动继承。
+- **origin_session_id 溯源**（本期新增，对齐 ZCode 运行时补写）：记忆 write 放行后由 `memoryWriteGuard` 向落桶 `.md` 的 frontmatter 补 `origin_session_id` 行——strict 守卫（抽取/整理子代理）填父会话 ID，主对话守卫从 ctx 解析当前会话 ID；已有键不动、edit 与非 .md 不补、无 frontmatter 不动。dream 提示词同步加「保留既有 origin_session_id」指引。

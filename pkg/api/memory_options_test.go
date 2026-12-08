@@ -133,3 +133,21 @@ func TestMemoryEnabledWithoutUserHome(t *testing.T) {
 		t.Fatalf("derived dir %q should live under HOME %q", opts.Memory.Dir, home)
 	}
 }
+
+// TestMemoryOptionsBucketKeyPassthrough 守住配置透传：withDefaults 后
+// BucketKey 原样保留（值拷贝语义），frozen 克隆同样携带。
+func TestMemoryOptionsBucketKeyPassthrough(t *testing.T) {
+	key := func(sessionID string) string { return "project:" + sessionID }
+	opts := Options{ProjectRoot: t.TempDir(), Memory: &MemoryOptions{BucketKey: key}}
+	cfg := opts.withDefaults()
+	if cfg.Memory == nil || cfg.Memory.BucketKey == nil {
+		t.Fatal("withDefaults must keep BucketKey")
+	}
+	if got := cfg.Memory.BucketKey("p_x"); got != "project:p_x" {
+		t.Fatalf("BucketKey not passed through, got %q", got)
+	}
+	frozen := opts.frozen()
+	if frozen.Memory == nil || frozen.Memory.BucketKey == nil {
+		t.Fatal("frozen must keep BucketKey")
+	}
+}

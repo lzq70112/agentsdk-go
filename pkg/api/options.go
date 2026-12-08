@@ -108,6 +108,14 @@ type MemoryOptions struct {
 	// 记忆，记忆统一由回合后的抽取链路维护（"用户明确要求记住"由抽取兜底）。
 	PerSession bool
 
+	// BucketKey 定制会话桶派生键（仅 PerSession=true 生效）：非 nil 时以返回
+	// 值替代 sessionID 作为桶名，多个会话即可共享同一记忆桶（典型：宿主按
+	// 项目归属返回 "project:<id>"，项目下所有会话记忆互通）。返回空串/纯空白
+	// 回落 sanitize(sessionID)（默认行为，绝不落 "default" 桶）；回调 panic
+	// 同样回落并告警。宿主须保证回调线程安全且快速返回（召回/抽取/整理每回
+	// 合路径都会调用），禁止阻塞。
+	BucketKey func(sessionID string) string
+
 	// Dreaming 三态开关：nil（默认）= 启用后台整理（comate
 	// memory_dreaming_enabled 默认开）；显式 false = 关闭自动整理，仅保留
 	// 抽取与手动 memory_review。
@@ -857,7 +865,8 @@ func (h *runtimeHookAdapter) PreToolUse(ctx context.Context, evt hooks.ToolUsePa
 		}
 	}
 	// 记忆写守卫：命中即 deny（错误经 ErrToolUseDenied 包装），不进用户 hook。
-	if err := h.memoryGuard.preToolUse(evt.Name, params); err != nil {
+	// ctx 供主对话守卫解析当前会话 ID（origin_session_id 溯源补写）。
+	if err := h.memoryGuard.preToolUse(ctx, evt.Name, params); err != nil {
 		return nil, err
 	}
 	if h.executor == nil {

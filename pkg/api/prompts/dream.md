@@ -32,6 +32,8 @@ type: {{user, feedback, project, reference}}
 {{memory content; for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}
 ```
 
+Preserve any existing `origin_session_id` frontmatter key when rewriting a file — do not remove, invent, or modify it.
+
 Memory types:
 
 - `user`: durable facts about the user's role, goals, responsibilities, knowledge, or stable preferences.

@@ -45,18 +45,46 @@ type memoryStore struct {
 	autoDir    string
 	extraDirs  []string
 	perSession bool
+	// bucketKey 是会话桶派生键定制点（来自 MemoryOptions.BucketKey）：nil 时
+	// 桶名即 sessionID。
+	bucketKey func(sessionID string) string
 }
 
 // sessionBucketDir 返回某会话的 auto 记忆目录：PerSession 时为
-// <autoDir>/sessions/<sanitizePathComponent(sessionID)>（sanitizePathComponent
-// 把 ':' 等非法目录字符替换为 '-'，如 dingtalk:user:123 → dingtalk-user-123；
-// 不同会话 ID sanitize 后碰撞即共享桶，语义退化为共享模式，可接受），
-// 否则恒为 autoDir（全局共享桶，现状行为）。
+// <autoDir>/sessions/<sanitizePathComponent(bucketName)>——bucketName 默认为
+// sessionID（sanitizePathComponent 把 ':' 等非法目录字符替换为 '-'，如
+// dingtalk:user:123 → dingtalk-user-123），配置 BucketKey 时为其返回值（多个
+// 会话共享同一桶，如项目会话）；不同键 sanitize 后碰撞即共享桶，语义退化为
+// 共享模式，可接受。非 PerSession 恒为 autoDir（全局共享桶，现状行为）。
 func (s *memoryStore) sessionBucketDir(sessionID string) string {
 	if s == nil || !s.perSession {
 		return s.autoDir
 	}
-	return filepath.Join(s.autoDir, "sessions", sanitizePathComponent(sessionID))
+	name := s.bucketNameFor(sessionID)
+	return filepath.Join(s.autoDir, "sessions", sanitizePathComponent(name))
+}
+
+// bucketNameFor 返回会话桶的派生名：配置了 BucketKey 用其返回值，否则原样
+// 使用 sessionID。返回空串/纯空白或回调 panic 均回落 sessionID——绝不返回
+// 空串：sanitizePathComponent("")=="default"，会把解析失败的会话并进同一个
+// "default" 桶。
+func (s *memoryStore) bucketNameFor(sessionID string) string {
+	if s == nil || s.bucketKey == nil {
+		return sessionID
+	}
+	key := func() (key string) {
+		defer func() {
+			if r := recover(); r != nil {
+				runtimeLogger.warnf("[api:memory] BucketKey panic (session=%s): %v, falling back to sessionID", sessionID, r)
+				key = sessionID
+			}
+		}()
+		return s.bucketKey(sessionID)
+	}()
+	if strings.TrimSpace(key) == "" {
+		return sessionID
+	}
+	return key
 }
 
 func (s *memoryStore) scan(sessionID string) []memoryHeader {

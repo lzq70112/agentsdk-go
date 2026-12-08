@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,10 @@ type memoryWriteGuard struct {
 	// strict 抽取子代理专用模式（spec §7.1 工具校验）：write/edit 只允许落
 	// autoDir 内的主题 .md——拒 MEMORY.md、拒目录外、拒非 .md。
 	strict bool
+	// originSessionID 是溯源补写键 origin_session_id 的取值：strict 守卫（抽
+	// 取/整理子代理）构造时固定父会话 ID；空 = 主对话守卫，preToolUse 时从
+	// ctx 动态解析当前会话 ID。
+	originSessionID string
 }
 
 // memorySecretPatterns 检出即 deny；错误信息只报规则名，绝不回显密钥明文。
@@ -34,7 +39,7 @@ var memorySecretPatterns = []struct {
 
 // preToolUse 对 write/edit 且目标落在记忆目录内的调用做放行/拒绝判定；
 // 其余情况返回 nil（行为不变）。
-func (g *memoryWriteGuard) preToolUse(toolName string, params map[string]any) error {
+func (g *memoryWriteGuard) preToolUse(ctx context.Context, toolName string, params map[string]any) error {
 	if g == nil {
 		return nil
 	}
@@ -70,7 +75,66 @@ func (g *memoryWriteGuard) preToolUse(toolName string, params map[string]any) er
 				ErrToolUseDenied, filepath.ToSlash(target))
 		}
 	}
-	return g.scanSecrets(toolName, params)
+	if err := g.scanSecrets(toolName, params); err != nil {
+		return err
+	}
+	g.stampOriginSessionID(ctx, toolName, params, target)
+	return nil
+}
+
+// stampOriginSessionID 在记忆写入放行后向 write 的 .md 内容补写
+// origin_session_id（frontmatter 行，对齐 ZCode「运行时补写、不由模型生成」）：
+// edit 无法整文重写不做、非 .md 不做、会话 ID 解析不到或键已存在则不动。
+// params 与 PreToolUse 返回值同源，直接改即随放行替换工具实参。
+func (g *memoryWriteGuard) stampOriginSessionID(ctx context.Context, toolName string, params map[string]any, target string) {
+	if canonicalToolName(toolName) != "write" || !strings.EqualFold(filepath.Ext(target), ".md") {
+		return
+	}
+	sessionID := strings.TrimSpace(g.originSessionID)
+	if sessionID == "" && ctx != nil {
+		if id, ok := ToolSessionIDFromContext(ctx); ok {
+			sessionID = strings.TrimSpace(id)
+		}
+	}
+	if sessionID == "" {
+		return
+	}
+	content, _ := params["content"].(string)
+	stamped, changed := stampMemoryOriginSessionID(content, sessionID)
+	if changed {
+		params["content"] = stamped
+	}
+}
+
+// stampMemoryOriginSessionID 向记忆 .md 内容的 frontmatter 补写
+// origin_session_id 行（纯文本处理，SDK 无 YAML 依赖）：键已存在原样返回；
+// 首行 --- 起始的 frontmatter 在其闭合 --- 前插入；无 frontmatter 或畸形（无
+// 闭合 ---）不动。CRLF 文件的插入行以 LF 收尾，YAML 解析按空白容忍。
+func stampMemoryOriginSessionID(content, sessionID string) (string, bool) {
+	nl := strings.IndexByte(content, '\n')
+	if nl < 0 || strings.TrimRight(content[:nl], "\r") != "---" {
+		return content, false
+	}
+	lines := strings.Split(content[nl+1:], "\n")
+	closeIdx := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "..." {
+			closeIdx = i
+			break
+		}
+		if key, _, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "origin_session_id") {
+			return content, false
+		}
+	}
+	if closeIdx < 0 {
+		return content, false
+	}
+	out := make([]string, 0, len(lines)+1)
+	out = append(out, lines[:closeIdx]...)
+	out = append(out, "origin_session_id: "+sessionID)
+	out = append(out, lines[closeIdx:]...)
+	return content[:nl+1] + strings.Join(out, "\n"), true
 }
 
 // resolveTarget 解析 write/edit 的 file_path：与工具侧一致——绝对路径直接
