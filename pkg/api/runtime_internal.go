@@ -195,6 +195,8 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		rt.beginMemoryRecall(&prep)
 		// PerSession 会话桶路径提示（历史去重，每会话仅注入一条）。
 		rt.injectMemoryDirHint(&prep)
+		// 会话 workdir 的 AGENTS.md 项目指令（路径+sha 去重，变更追加 supersede）。
+		rt.injectProjectInstructions(&prep)
 	}
 
 	state := &middleware.State{Values: map[string]any{}}

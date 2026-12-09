@@ -260,6 +260,12 @@ type Options struct {
 	SettingsOverrides *config.Settings
 	SettingsLoader    *config.SettingsLoader
 
+	// SessionWorkdir 返回会话当前绑定的项目工作目录（空串 = 未绑定，跳过
+	// 注入）。每回合现读：目录下存在 AGENTS.md 时以合成消息追加注入其内容
+	//（路径+内容 sha 去重，变更补注入 supersede 版本）。只追加历史末尾、
+	// 注入后不改写既有消息，符合 KV cache 契约。
+	SessionWorkdir func(sessionID string) string
+
 	Model        model.Model
 	ModelFactory ModelFactory
 
