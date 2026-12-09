@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lzq70112/agentsdk-go/pkg/middleware"
+	"github.com/lzq70112/agentsdk-go/pkg/model"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
@@ -259,5 +261,58 @@ func TestBashJobOutputLargeOutputPaginates(t *testing.T) {
 	}
 	if total != 40000 {
 		t.Fatalf("expected 40000 bytes read across pages, got %d", total)
+	}
+}
+
+// TestBashJobsSessionScopedQueries 守住会话隔离的意图：按会话盘点/终止必须
+// 以发起回合的会话 ID 归属 job——清空一个会话绝不能碰到别的会话还在跑的
+// 后台任务（charger /clear 确认弹窗的数据源）。
+func TestBashJobsSessionScopedQueries(t *testing.T) {
+	dir := t.TempDir()
+	bashTool := NewBashToolWithRoot(dir)
+	defer bashTool.ShutdownJobs()
+
+	sessionCtx := func(sessionID string) context.Context {
+		st := &middleware.State{Values: map[string]any{"session_id": sessionID}}
+		return context.WithValue(context.Background(), model.MiddlewareStateKey, st)
+	}
+
+	jobA, err := bashTool.startBackgroundJob(sessionCtx("sess-a"), "sleep 30", ".", 0)
+	if err != nil {
+		t.Fatalf("start job A: %v", err)
+	}
+	jobB, err := bashTool.startBackgroundJob(sessionCtx("sess-b"), "sleep 30", ".", 0)
+	if err != nil {
+		t.Fatalf("start job B: %v", err)
+	}
+
+	jobsA := bashTool.RunningJobsBySession("sess-a")
+	if len(jobsA) != 1 || jobsA[0].ID != jobA.id {
+		t.Fatalf("RunningJobsBySession(sess-a) = %+v, want [%s]", jobsA, jobA.id)
+	}
+	if jobsA[0].Command != "sleep 30" {
+		t.Fatalf("expected command snapshot, got %q", jobsA[0].Command)
+	}
+	if jobs := bashTool.RunningJobsBySession("sess-b"); len(jobs) != 1 || jobs[0].ID != jobB.id {
+		t.Fatalf("RunningJobsBySession(sess-b) = %+v, want [%s]", jobs, jobB.id)
+	}
+	if jobs := bashTool.RunningJobsBySession("sess-other"); len(jobs) != 0 {
+		t.Fatalf("RunningJobsBySession(sess-other) = %+v, want empty", jobs)
+	}
+
+	if n := bashTool.StopJobsBySession("sess-a"); n != 1 {
+		t.Fatalf("StopJobsBySession(sess-a) = %d, want 1", n)
+	}
+	// A 的 job 应离开 running；B 的 job 必须仍在跑。
+	outputTool := NewBashJobOutputTool(bashTool)
+	resA := pollJobStatus(t, outputTool, jobA.id)
+	if status, _ := resA.Data.(map[string]interface{})["status"].(string); status != bashJobStopped {
+		t.Fatalf("job A status = %s, want stopped", status)
+	}
+	if jobs := bashTool.RunningJobsBySession("sess-b"); len(jobs) != 1 || jobs[0].ID != jobB.id {
+		t.Fatalf("job B must keep running after stopping session A: %+v", jobs)
+	}
+	if n := bashTool.StopJobsBySession("sess-a"); n != 0 {
+		t.Fatalf("repeated StopJobsBySession(sess-a) = %d, want 0", n)
 	}
 }

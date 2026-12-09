@@ -42,6 +42,7 @@ type bashJob struct {
 	command    string
 	outputPath string
 	startedAt  time.Time
+	sessionID  string // 发起回合的会话 ID（bashSessionID(ctx)）；按会话盘点/终止后台 job 的归属依据
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -145,6 +146,38 @@ func (r *bashJobRegistry) runningJobs() []*bashJob {
 	return out
 }
 
+// runningJobsBySession 返回指定会话名下仍在运行的 job（按注册顺序）。
+func (r *bashJobRegistry) runningJobsBySession(sessionID string) []*bashJob {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*bashJob
+	for _, j := range r.jobs {
+		if j.sessionID != sessionID {
+			continue
+		}
+		j.mu.Lock()
+		running := j.status == bashJobRunning
+		j.mu.Unlock()
+		if running {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// stopBySession 终止指定会话名下全部在跑 job，返回成功发起终止的数量。
+// 单个 stop 失败不阻断其余 job 的终止。
+func (r *bashJobRegistry) stopBySession(sessionID string) int {
+	jobs := r.runningJobsBySession(sessionID)
+	stopped := 0
+	for _, j := range jobs {
+		if j.stop() {
+			stopped++
+		}
+	}
+	return stopped
+}
+
 func bashJobID() string {
 	var randBuf [4]byte
 	ts := time.Now().UnixNano()
@@ -235,6 +268,7 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 		command:    command,
 		outputPath: outputPath,
 		startedAt:  time.Now(),
+		sessionID:  bashSessionID(ctx),
 		cancel:     cancel,
 		done:       make(chan struct{}),
 		status:     bashJobRunning,
@@ -295,6 +329,35 @@ func (b *BashTool) ShutdownJobs() {
 		}(job)
 	}
 	wg.Wait()
+}
+
+// BashJobInfo 是运行中后台 job 的对外快照。
+type BashJobInfo struct {
+	ID        string
+	Command   string
+	StartedAt time.Time
+}
+
+// RunningJobsBySession 返回指定会话名下仍在运行的后台 job 快照。
+func (b *BashTool) RunningJobsBySession(sessionID string) []BashJobInfo {
+	if b == nil || b.jobs == nil {
+		return nil
+	}
+	jobs := b.jobs.runningJobsBySession(sessionID)
+	out := make([]BashJobInfo, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, BashJobInfo{ID: j.id, Command: j.command, StartedAt: j.startedAt})
+	}
+	return out
+}
+
+// StopJobsBySession 终止指定会话名下全部在跑后台 job，返回成功发起终止的
+// 数量；不触碰其他会话的 job。
+func (b *BashTool) StopJobsBySession(sessionID string) int {
+	if b == nil || b.jobs == nil {
+		return 0
+	}
+	return b.jobs.stopBySession(sessionID)
 }
 
 // executeWithPromotion 超时转后台（默认关闭）：命令以后台 job 形态启动，
