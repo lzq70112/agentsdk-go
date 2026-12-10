@@ -835,23 +835,48 @@ func (rt *Runtime) SessionHistory(sessionID string) ([]message.Message, bool) {
 // Options.TokenLimit，再回退默认窗口。会话未加载（不存在或已被 LRU 逐出）时
 // ok=false。
 func (rt *Runtime) SessionContextUsage(sessionID string) (used, limit int, ok bool) {
+	bd, ok := rt.SessionContextBreakdown(sessionID)
+	return bd.Used, bd.Limit, ok
+}
+
+// ContextBreakdown 描述会话上下文占用的构成分解，供宿主 UI 展示明细。
+// Used 恒等于 Messages+SystemPrompt+Tools 之和，口径与 SessionContextUsage 一致。
+type ContextBreakdown struct {
+	Used         int // 总占用（tokens）
+	Limit        int // 窗口上限（tokens）
+	Messages     int // 历史消息 token
+	SystemPrompt int // 系统提示词（含会话级 extra）token
+	Tools        int // 可用工具定义 token
+}
+
+// SessionContextBreakdown 返回会话上下文占用的构成分解（消息/系统提示词/工具
+// 定义）。口径与 SessionContextUsage 一致（与 compact 触发判定同源）；会话未
+// 加载（不存在或已被 LRU 逐出）时 ok=false。工具不细分来源（内置/MCP/技能在
+// registry 无来源标记）。
+func (rt *Runtime) SessionContextBreakdown(sessionID string) (ContextBreakdown, bool) {
 	if rt == nil || rt.histories == nil {
-		return 0, 0, false
+		return ContextBreakdown{}, false
 	}
 	hist, ok := rt.histories.Loaded(sessionID)
 	if !ok {
-		return 0, 0, false
+		return ContextBreakdown{}, false
 	}
-	limit = defaultClaudeContextLimit
+	limit := defaultClaudeContextLimit
 	if rt.compactor != nil {
 		limit = rt.compactor.limit
 	} else if rt.opts.TokenLimit > 0 {
 		limit = rt.opts.TokenLimit
 	}
-	used = hist.TokenCount() +
-		estimateStringTokens(rt.systemPromptForSession(sessionID, nil)) +
-		estimateToolTokens(availableToolsForSession(rt.registry, nil, rt.deferred, sessionID))
-	return used, limit, true
+	messages := hist.TokenCount()
+	systemPrompt := estimateStringTokens(rt.systemPromptForSession(sessionID, nil))
+	tools := estimateToolTokens(availableToolsForSession(rt.registry, nil, rt.deferred, sessionID))
+	return ContextBreakdown{
+		Used:         messages + systemPrompt + tools,
+		Limit:        limit,
+		Messages:     messages,
+		SystemPrompt: systemPrompt,
+		Tools:        tools,
+	}, true
 }
 
 // ClearSession 清空指定 session 的历史记录。
