@@ -96,3 +96,20 @@ func (rt *Runtime) CancelSession(sessionID string) bool {
 	run.cancel()
 	return true
 }
+
+// SessionBusy 返回会话是否有在途回合（Run/RunStream 经 beginActiveRun 登记
+// 的活跃运行，覆盖一切经运行时发起的回合：IM 渠道、完成唤醒、定时任务等）。
+// 只读查询、无副作用，供宿主做「运行中」状态展示；与 CancelSession 共用
+// activeRuns 注册表，口径一致。
+func (rt *Runtime) SessionBusy(sessionID string) bool {
+	if rt == nil {
+		return false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false
+	}
+	rt.activeMu.Lock()
+	defer rt.activeMu.Unlock()
+	return rt.activeRuns[sessionID] != nil
+}

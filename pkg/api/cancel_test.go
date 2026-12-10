@@ -68,6 +68,53 @@ func TestCancelSession_AbortsTurnAndRollsBackHistory(t *testing.T) {
 	}
 }
 
+// TestSessionBusy 守住运行中标识的意图：在途回合期间（模型调用阻塞中）
+// SessionBusy 必须为 true，回合终态（取消收尾）后必须立即回落 false——
+// 宿主会话列表的转圈标识靠它驱动，残留 true 会让用户误以为会话还在跑。
+func TestSessionBusy(t *testing.T) {
+	ctx := context.Background()
+	gm := &gatedMockModel{gateAt: 1, entered: make(chan struct{}), release: make(chan struct{})}
+	sessionID := "busy-session"
+
+	rt, err := New(ctx, Options{
+		ModelFactory: recordingMockModelFactory{model: gm},
+		ProjectRoot:  t.TempDir(),
+		AutoCompact:  CompactConfig{Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	defer rt.Close()
+
+	if rt.SessionBusy(sessionID) {
+		t.Fatal("idle session should not report busy")
+	}
+	if rt.SessionBusy("   ") {
+		t.Fatal("blank session id should not report busy")
+	}
+
+	events, err := rt.RunStream(ctx, Request{SessionID: sessionID, Prompt: "ping"})
+	if err != nil {
+		t.Fatalf("RunStream: %v", err)
+	}
+
+	select {
+	case <-gm.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("model call never started; turn not in flight")
+	}
+	if !rt.SessionBusy(sessionID) {
+		t.Fatal("in-flight turn should report busy")
+	}
+
+	rt.CancelSession(sessionID)
+	for range events {
+	}
+	if rt.SessionBusy(sessionID) {
+		t.Fatal("finished turn must not keep the session marked busy")
+	}
+}
+
 // TestCancelSession_ReturnsFalseWhenNoActiveRun 验证没有在途回合时取消返回 false，
 // 避免平台误报「已取消」。
 func TestCancelSession_ReturnsFalseWhenNoActiveRun(t *testing.T) {
