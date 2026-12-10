@@ -288,6 +288,8 @@ func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
 	sub.HistoryLoader = func(string) ([]message.Message, error) { return nil, nil }
 	sub.subagentDisabled = true
 	sub.SystemPromptBuilder = nil
+	// 会话环境附加段同 extract fork：dream 提示词自足，宿主环境段是噪音。
+	sub.SessionSystemPromptExtra = nil
 	sub.memoryExtractGuard = &memoryWriteGuard{
 		autoDir:       bucket,
 		sandboxRoot:   d.rt.sbRoot,

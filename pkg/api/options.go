@@ -278,6 +278,16 @@ type Options struct {
 	SystemPromptBuilder *SystemPromptBuilder
 	RulesEnabled        *bool // nil = 默认启用，false = 禁用
 
+	// SessionSystemPromptExtra 按会话返回追加到 system prompt 末尾的环境
+	// 附加段（空串 = 无附加）。每次模型调用现读（systemPromptForSession）：
+	// 宿主用它把会话级常量（绑定工作目录/临时目录等环境上下文）放进
+	// system prompt 层（comate <system_env> 同款思路），替代随每条 user
+	// 消息重复注入——消息历史零拷贝、压缩零影响、会话内累积成本 O(1)。
+	// 仅主对话回合生效：子 agent 与记忆抽取/整理 fork 显式置空（环境段按
+	// 主会话 ID 生成，对 sub-* 隔离会话无意义）。返回文本由宿主自行排版
+	//（纯段落即可，它不在消息流里，无需 <system-reminder> 包装）。
+	SessionSystemPromptExtra func(sessionID string) string
+
 	Middleware             []middleware.Middleware
 	MiddlewareTimeout      time.Duration
 	MaxIterations          int

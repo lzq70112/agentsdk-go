@@ -268,6 +268,9 @@ func (t *subagentTool) buildSubOptions(agentType AgentType, history []message.Me
 	// 主 runtime 实时值（t.opts 是注册时的快照，不含运行期禁用），克隆防共享。
 	subOpts := t.parentContext().BaseOptions
 	subOpts.subagentDisabled = true
+	// 会话环境附加段不继承：宿主回调按主会话 ID 生成环境段，对 sub-* 隔离
+	// 会话无意义（子 agent 的环境上下文随任务指令由父会话下发）。
+	subOpts.SessionSystemPromptExtra = nil
 	identity := strings.TrimSpace(agentType.SystemPrompt)
 	if identity == "" {
 		identity = defaultSubagentIdentityPrompt

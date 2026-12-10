@@ -937,10 +937,15 @@ func TestSubagentTool_BuildSubOptions_KeepsFullToolSetAndInjectsLoader(t *testin
 	st := newSubagentTool(Options{
 		EnabledBuiltinTools: []string{"read", "subagent"},
 		CustomTools:         []tool.Tool{dummyCustomTool{}, fakeSubagentTool{}},
+		// 宿主的会话环境附加段按主会话 ID 生成，不得泄漏进子 runtime。
+		SessionSystemPromptExtra: func(string) string { return "env-extra" },
 	})
 
 	subOpts := st.buildSubOptions(AgentType{}, childHistory)
 
+	if subOpts.SessionSystemPromptExtra != nil {
+		t.Fatal("sub options must not inherit the session system prompt extra hook")
+	}
 	if len(subOpts.EnabledBuiltinTools) != 2 ||
 		!hasTool(subOpts.EnabledBuiltinTools, "read") ||
 		!hasTool(subOpts.EnabledBuiltinTools, subagentToolName) {

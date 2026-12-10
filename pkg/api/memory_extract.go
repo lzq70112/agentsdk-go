@@ -313,8 +313,10 @@ func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Me
 	sub.subagentDisabled = true
 	// 丢弃父 runtime 的 SystemPromptBuilder（其中含 memory-usage 等运行期段落，
 	// 与"Memory 整链路禁用"矛盾）：子 runtime 从 SystemPrompt（extract 提示词）
-	// 重建全新 builder，Memory 禁用时 memory-usage 段自然不注入。
+	// 重建全新 builder，Memory 禁用时 memory-usage 段自然不注入。会话环境附加
+	// 段同理掐断——extract 提示词是自足的，宿主按主会话生成的环境段是噪音。
 	sub.SystemPromptBuilder = nil
+	sub.SessionSystemPromptExtra = nil
 	// 子 runtime 的 Memory 已禁用（memoryGuard 为 nil），改挂抽取专用的严格
 	// 写守卫：write/edit 只允许落本会话记忆桶内的主题 .md（PerSession 时为
 	// 会话子桶，否则为桶根）。
