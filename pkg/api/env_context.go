@@ -17,8 +17,10 @@ const envProbeTimeout = 1500 * time.Millisecond
 
 // buildEnvironmentSection 采集运行环境上下文，对齐 Claude Code 的
 // # Context / <env> + <git_env>：模型不知道自己 cwd、平台、git 状态时只能
-// 靠猜，文件路径与 shell 语义随之打偏。
-func buildEnvironmentSection(projectRoot, sandboxRoot string) string {
+// 靠猜，文件路径与 shell 语义随之打偏。denyRules 是 settings.Permissions.Deny
+// 原文：deny 拦截发生在执行层，模型只能事后看到"被拒"报错，把生效清单写进
+// 系统提示让它在第一次调用前就知道哪些命令模式必拒，从源头减少误试。
+func buildEnvironmentSection(projectRoot, sandboxRoot string, denyRules []string) string {
 	var b strings.Builder
 	b.WriteString("# Environment\n\n")
 	b.WriteString("You have been invoked in the following environment:\n\n")
@@ -35,7 +37,52 @@ func buildEnvironmentSection(projectRoot, sandboxRoot string) string {
 		b.WriteString(fmt.Sprintf("- Shell: %s\n", shell))
 	}
 	b.WriteString(fmt.Sprintf("- Current date: %s\n", time.Now().Format("2006-01-02")))
+	writeDenyRules(&b, denyRules)
 	return b.String()
+}
+
+// writeDenyRules 渲染 deny 清单小节。清单条目取规则原文（保住 Bash(ssh:*)
+// 这类原始拼写），但逐条说明复用 compileDenyRules 的形态分类生成——避免第
+// 二套形态判断与拦截层语义漂移。unenforceable 规则（畸形、非 bash 工具的
+// selector）不进清单：它们不会真的拦截，写成"会被拒绝"反而教模型绕开不
+// 存在的限制。无生效规则时整段省略。
+func writeDenyRules(b *strings.Builder, denyRules []string) {
+	compiled, _ := compileDenyRules(denyRules)
+	if len(compiled) == 0 {
+		return
+	}
+	b.WriteString("\n## Command restrictions (permissions.deny — active rules)\n\n")
+	for _, rule := range compiled {
+		line := "- " + rule.raw
+		if gloss := denyRuleGloss(rule); gloss != "" {
+			line += " — " + gloss
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n模型注意：以上命令模式会被拒绝且不会执行，请从一开始就选用替代路径（如可用的 MCP 工具），不要尝试。\n")
+}
+
+// denyRuleGloss 按 denyKind 生成一句中文说明，让模型不必拆解 shellmatch
+// 语法就能理解匹配范围。仅覆盖四种已编译形态；kind 由 compileDenyRules 判定。
+func denyRuleGloss(rule denyRule) string {
+	switch rule.kind {
+	case denyBare:
+		return "该工具一律拒绝"
+	case denyPrefix:
+		return "以 " + strings.TrimSuffix(denySelectorTarget(rule.raw), ":*") + " 开头的命令一律拒绝"
+	case denyExact:
+		return "命令与 " + denySelectorTarget(rule.raw) + " 完全一致时拒绝"
+	case denyWildcard:
+		return "命令匹配 " + denySelectorTarget(rule.raw) + "（* 为通配段）时拒绝"
+	}
+	return ""
+}
+
+// denySelectorTarget 从 "Tool(selector)" 原文中取 selector 部分。仅对已通过
+// compileDenyRules 校验的 selector 规则调用（恰有一对括号且以 ) 结尾）。
+func denySelectorTarget(raw string) string {
+	open := strings.IndexRune(raw, '(')
+	return strings.TrimSpace(raw[open+1 : len(raw)-1])
 }
 
 // writeGitInfo 报告 git 仓库状态。非 git 目录零 exec：.git 存在性检测先行。

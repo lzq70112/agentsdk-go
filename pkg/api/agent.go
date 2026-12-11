@@ -172,7 +172,13 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts.plugins = plugins
 
 	sbox, sbRoot := buildSandboxManager(opts, settings)
-	builder.AddSection(SystemPromptSectionEnvironment, buildEnvironmentSection(opts.ProjectRoot, sbRoot), SystemPromptPriorityEnvironment)
+	// deny 清单用 settings 原文（非 opts.permissionDeny 编译态）：编译态丢掉了
+	// 规则原始拼写，环境段要给模型看的是与 settings.json 一字不差的生效清单。
+	var denyRules []string
+	if settings.Permissions != nil {
+		denyRules = settings.Permissions.Deny
+	}
+	builder.AddSection(SystemPromptSectionEnvironment, buildEnvironmentSection(opts.ProjectRoot, sbRoot, denyRules), SystemPromptPriorityEnvironment)
 
 	skReg, skErrs := buildSkillsRegistry(opts)
 	for _, err := range skErrs {
