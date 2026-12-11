@@ -84,6 +84,79 @@ func TestHasIndirectExecution(t *testing.T) {
 	}
 }
 
+func TestSplitSegmentsFdRedirect(t *testing.T) {
+	// 2>&1 / &>file / >&- 里的 & 是重定向语法的一部分，不是命令分隔符——
+	// 切开会产生尾部悬空的 "2>"（目标不可辨）与孤段 "1"（allow 语义下
+	// 恒不命中任何模式），名单判权整体失真。
+	cases := []struct {
+		name string
+		cmd  string
+		want []string
+	}{
+		{"fd复制不切", "cmd 2>&1 | head -10", []string{"cmd 2>&1 ", " head -10"}},
+		{"fd复制后双与号", "a 2>&1 && b", []string{"a 2>&1 ", " b"}},
+		{"后台分隔符保持", "sleep 5 & echo done", []string{"sleep 5 ", " echo done"}},
+		{"普通单个&分隔", "a & b", []string{"a ", " b"}},
+		{"双流重定向不切", "x &>/dev/null", []string{"x &>/dev/null"}},
+		{"关闭fd不切", "x >&- && y", []string{"x >&- ", " y"}},
+		{"引号内&不切", `echo "a & b"`, []string{`echo "a & b"`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SplitSegments(tc.cmd)
+			if len(got) != len(tc.want) {
+				t.Fatalf("segments = %q, want %q", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("segment[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestHasIndirectExecutionFdAndDevnull(t *testing.T) {
+	// 意图：> 的目标是 fd（2>&1、>&2、>&-）或黑洞 /dev/null 时输出不落
+	// 任何可读路径，放行——运维命令携带这类重定向是刚需，误杀会让
+	// deny/allow 名单大面积失效；目标为真实文件路径（含畸形目标）时
+	// 数据落点不可控，保持拒绝。
+	no := []string{
+		"dws status 2>&1",
+		"cmd 2>&1 | head -10",
+		"mysql-mcp-server.exe mysql_sources 2>&1 | head -10",
+		"x >/dev/null",
+		"x 2>/dev/null",
+		"x >>/dev/null 2>&1",
+		"x &>/dev/null",
+		"x >&-",
+		"x 2>&1&&y",
+		"x 2>&1|head",
+		"x 2>&3", // 任意 fd 号都是 fd 复制
+	}
+	yes := []string{
+		"x > /tmp/f",
+		"x >> app.log",
+		"dws status > C:/temp/evil.txt",
+		"x >& file",        // >& 后空白再路径 = 双流重定向到文件
+		"x >&f",            // & 后非 fd 号
+		"x 2>&1x",          // fd 号后紧跟字母（畸形，bash 也报错）
+		"x > /dev/nullfoo", // /dev/null 前缀但非终结
+		"x > $HOME/evil",   // 目标走变量展开
+		"mysql < dump.sql", // 输入重定向恒拒
+	}
+	for _, c := range no {
+		if HasIndirectExecution(c) {
+			t.Errorf("HasIndirectExecution(%q) = true, want false", c)
+		}
+	}
+	for _, c := range yes {
+		if !HasIndirectExecution(c) {
+			t.Errorf("HasIndirectExecution(%q) = false, want true", c)
+		}
+	}
+}
+
 func TestPatternCompileKinds(t *testing.T) {
 	if p := Compile("ssh:*"); p.mode != ModePrefix {
 		t.Errorf("ssh:* should be prefix, got %v", p.mode)
@@ -129,6 +202,17 @@ func TestMatchCommandAll(t *testing.T) {
 	}
 	if p.MatchCommandAll("") {
 		t.Error("empty command should not pass")
+	}
+	// fd 合并与黑洞不扩大数据面：名单内命令携带 2>&1 / >/dev/null 应放行；
+	// 真实文件路径重定向照拒（数据落点不可控）。
+	if !p.MatchCommandAll("dws status 2>&1") {
+		t.Error("fd merge 2>&1 must not break allowlist matching")
+	}
+	if !p.MatchCommandAll("dws status > /dev/null 2>&1") {
+		t.Error("redirect to /dev/null must not break allowlist matching")
+	}
+	if p.MatchCommandAll("dws status > /tmp/x") {
+		t.Error("redirect to real file must fail allowlist matching")
 	}
 }
 

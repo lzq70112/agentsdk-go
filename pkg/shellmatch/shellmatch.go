@@ -18,7 +18,7 @@ import (
 // 换行在 bash 语义里就是命令分隔符——多行脚本若压平成单段，前缀匹配会
 // 把第二行的任意命令一并放行（"dws status\nrm -rf x"），必须切段。
 // 引号外词首的 # 按注释丢弃（含注释内容中的分隔符）——技能教法常带行内注释
-//（"validate.py out.docx # XSD checks; ..."），注释里的分号若参与切分会
+// （"validate.py out.docx # XSD checks; ..."），注释里的分号若参与切分会
 // 切出无法命中名单的垃圾段；注释对执行层无贡献，剥离不改变判权面。
 // 切出的段保留原样（含引号），未做归一化。
 func SplitSegments(cmd string) []string {
@@ -69,10 +69,18 @@ func SplitSegments(cmd string) []string {
 		case c == ';':
 			flush()
 		case c == '&':
-			if i+1 < len(cmd) && cmd[i+1] == '&' {
-				i++
+			// fd 复制/关闭（[n]>&m、[n]>&-）与 bash 双流重定向（&>file、&>>file）
+			// 里的 & 是重定向语法的一部分，不是命令分隔符——切开会把 "2>&1"
+			// 劈成尾部悬空的 "2>" 与孤段 "1"：段级检测看不到 &1 无法辨认目标，
+			// allow 语义下孤段 "1" 恒不命中任何模式，名单判权整体失真。
+			if (i > 0 && cmd[i-1] == '>') || (i+1 < len(cmd) && cmd[i+1] == '>') {
+				cur.WriteByte(c)
+			} else {
+				if i+1 < len(cmd) && cmd[i+1] == '&' {
+					i++
+				}
+				flush()
 			}
-			flush()
 		case c == '|':
 			if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
 				i++
@@ -155,8 +163,10 @@ var indirectRe = regexp.MustCompile(`\$\(|` + "`" + `|<\(`)
 //     $VAR 展开放行（值受宿主 env_allowlist 约束，技能引号参数可正常通过）；
 //   - 引号外的 $VAR 间接调用（$CMDB_QUERY）与 ${VAR}——匹配层不做执行期
 //     变量展开，依赖它的命令无法可靠判权；
-//   - 引号外的重定向 > >> <——变更数据流向（dws x > C:\evil 把输出写向任意
-//     路径），名单内命令的教法不携带重定向。
+//   - 引号外的重定向：目标为真实文件路径时变更数据流向（dws x > C:\evil
+//     把输出写向任意路径），名单内命令的教法不携带；目标为 fd（2>&1、>&-）
+//     或黑洞 /dev/null 时放行——输出不落可读路径，且是运维命令连用刚需；
+//   - 引号外的输入重定向 < 恒拒（文件内容喂进命令 stdin，流向同样变更）。
 func HasIndirectExecution(cmd string) bool {
 	var (
 		quote   byte
@@ -176,8 +186,15 @@ func HasIndirectExecution(cmd string) bool {
 		case c == '\'' || c == '"':
 			quote = c
 		default:
-			// 引号外重定向：数据流向变更。
-			if c == '>' || c == '<' {
+			// 引号外输入重定向 <：文件内容喂进命令 stdin，数据流向变更。
+			if c == '<' {
+				return true
+			}
+			// 引号外输出重定向 > >>：数据落点由目标决定——fd 复制/关闭
+			// （2>&1、>&2、>&-）与黑洞 /dev/null 不改落点，放行（2>&1 是
+			// 运维连用刚需，deny/allow 名单都常携带）；目标为真实文件路径
+			// 的照拒（dws x > C:\evil 借名单内命令把输出写向任意路径）。
+			if c == '>' && !redirectTargetDrains(cmd, i) {
 				return true
 			}
 			if c == '$' && i+1 < len(cmd) {
@@ -208,6 +225,43 @@ func HasIndirectExecution(cmd string) bool {
 
 func isVarNameChar(c byte) bool {
 	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// redirectTargetDrains 报告 cmd 中 gt 处（cmd[gt] == '>'）的输出重定向目标
+// 是否"排走即终"：fd 复制/关闭（>&1、>&2、>&-，目标仍是文件描述符）或黑洞
+// /dev/null——输出不落任何可读路径，名单命令携带这类重定向不扩大数据面。
+// 畸形目标（>&1x、>&file、>/dev/nullfoo）与真实文件路径一律 false（拒）。
+func redirectTargetDrains(cmd string, gt int) bool {
+	j := gt + 1
+	for j < len(cmd) && cmd[j] == '>' { // >> 与 > 同判定
+		j++
+	}
+	for j < len(cmd) && (cmd[j] == ' ' || cmd[j] == '\t') {
+		j++
+	}
+	// fd 目标终结字符集：段尾/空白/顶层分隔符（HasIndirectExecution 也会被
+	// MatchCommandAll 以整条复合命令调用，2>&1 后可能直接跟 | 或 &&）。
+	fdFollow := func(k int) bool {
+		return k >= len(cmd) || strings.ContainsRune(" \t\n\r|;&", rune(cmd[k]))
+	}
+	if j < len(cmd) && cmd[j] == '&' {
+		k := j + 1
+		if k < len(cmd) && cmd[k] == '-' {
+			return fdFollow(k + 1)
+		}
+		if k < len(cmd) && cmd[k] >= '0' && cmd[k] <= '9' {
+			for k < len(cmd) && cmd[k] >= '0' && cmd[k] <= '9' {
+				k++
+			}
+			return fdFollow(k)
+		}
+		return false // >&file / >&f 等非 fd 目标
+	}
+	const sink = "/dev/null" // bash 路径大小写敏感，只认小写
+	if strings.HasPrefix(cmd[j:], sink) {
+		return fdFollow(j + len(sink))
+	}
+	return false
 }
 
 // hasIndirectInSegment 报告单段内是否存在引号外的间接执行语法。
