@@ -165,6 +165,40 @@ func (t *subagentTool) clearTasks() {
 	t.taskMu.Lock()
 	defer t.taskMu.Unlock()
 	t.tasks = nil
+	t.lastStatusPoll = nil
+}
+
+// statusPollThrottleInterval 是同一会话两次真实 subagent_status 查询的最小间隔。
+// 后台任务以分钟计，模型若不等待直接连查，每轮迭代不足 1 秒、零文本输出，
+// 实测 300 轮迭代上限 4 分半即被烧光（charger 2026-12-12 工作流编排踩坑）。
+const statusPollThrottleInterval = 30 * time.Second
+
+// allowStatusPoll 判定该会话此刻是否允许真实查询，允许时记录查询时刻。
+// 仅约束"有在途任务"的查询：任务全部结束后模型查一次即得终态，无空转风险；
+// 在途任务的完成结果会经 injectAsyncResult 主动注入 history，被节流不会错过。
+// 节流命中的查询不更新时间戳，保证模型连续空转时每次拦截提示的等待口径一致，
+// 直至真正间隔满 statusPollThrottleInterval 才放行。
+func (t *subagentTool) allowStatusPoll(sessionID string, hasRunning bool) bool {
+	if t == nil || !hasRunning {
+		return true
+	}
+	now := time.Now()
+	t.taskMu.Lock()
+	defer t.taskMu.Unlock()
+	if last, ok := t.lastStatusPoll[sessionID]; ok && now.Sub(last) < statusPollThrottleInterval {
+		return false
+	}
+	if t.lastStatusPoll == nil {
+		t.lastStatusPoll = make(map[string]time.Time)
+	}
+	t.lastStatusPoll[sessionID] = now
+	return true
+}
+
+// statusPollThrottledMsg 是节流命中时返回给模型的引导文案：明确告知等待方式
+// 与后果，把轮询行为纠正为 sleep 等待。
+func statusPollThrottledMsg() string {
+	return fmt.Sprintf("查询过于频繁：距上次状态查询不足 %s，在途子任务仍在运行。连续轮询每秒消耗 1-2 轮迭代，会很快耗尽回合迭代上限导致本回合被强制终止。请立即改用 bash 工具执行 sleep 30 等待后再查；任务完成时其结果会自动注入会话，无需持续轮询。", statusPollThrottleInterval)
 }
 
 // injectAsyncResult 在后台子任务结束后把结果注入主会话 history，使主 agent 在
@@ -212,7 +246,8 @@ func (t *subagentStatusTool) HiddenFromDispatch() bool { return t != nil && t.di
 
 func (t *subagentStatusTool) Description() string {
 	return `查询当前会话中后台派发的子 agent 任务状态。
-不传 sub_session_id 时列出当前会话所有在途（running）子任务；传入任务标识时返回该任务的当前状态（含已结束任务的最终结果）。`
+不传 sub_session_id 时列出当前会话所有在途（running）子任务；传入任务标识时返回该任务的当前状态（含已结束任务的最终结果）。
+后台任务通常运行数分钟，不要频繁连续查询：任务仍在运行时请用 bash sleep 30 等待后再查（间隔不足 30 秒的查询会被节流拒绝）；任务完成时结果会自动注入会话。`
 }
 
 func (t *subagentStatusTool) Schema() *tool.JSONSchema {
@@ -246,12 +281,18 @@ func (t *subagentStatusTool) Execute(ctx context.Context, params map[string]any)
 		if !found {
 			return &tool.ToolResult{Success: false, Output: subtaskNotRegisteredMsg(id)}, nil
 		}
+		if !t.owner.allowStatusPoll(sessionID, task.status == asyncTaskRunning) {
+			return &tool.ToolResult{Success: true, Output: statusPollThrottledMsg()}, nil
+		}
 		return &tool.ToolResult{Success: true, Output: formatTaskDetail(task)}, nil
 	}
 
 	running := t.owner.runningTasks(sessionID)
 	if len(running) == 0 {
 		return &tool.ToolResult{Success: true, Output: "当前会话没有在途的子任务。"}, nil
+	}
+	if !t.owner.allowStatusPoll(sessionID, true) {
+		return &tool.ToolResult{Success: true, Output: statusPollThrottledMsg()}, nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "当前会话在途子任务 %d 个：\n", len(running))

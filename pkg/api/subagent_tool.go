@@ -53,6 +53,11 @@ type subagentTool struct {
 	taskMu sync.Mutex
 	tasks  map[string]*asyncTask
 
+	// lastStatusPoll 记录各会话最近一次真实 subagent_status 查询时刻（taskMu
+	// 保护），供节流判定：后台任务以分钟计，模型若不等待直接连查，每秒可空转
+	// 1-2 轮迭代烧光回合迭代上限。与 tasks 同锁同生命周期。
+	lastStatusPoll map[string]time.Time
+
 	// 后台任务并发上限：bgSlots 容量为 subagentConcurrencyLimit(opts)，拿不到槽位的
 	// 派发直接拒绝，避免无上限地派生后台子 agent。仅约束后台任务，同步派发不受影响。
 	bgSlots chan struct{}
@@ -80,11 +85,12 @@ type subSessionEntry struct {
 func newSubagentTool(opts Options) *subagentTool {
 	opts.AgentTypes = mergeAgentTypes(loadAgentTypesFromDir(opts.ProjectRoot), opts.AgentTypes)
 	return &subagentTool{
-		opts:        opts,
-		disabled:    opts.subagentDisabled,
-		tasks:       make(map[string]*asyncTask),
-		bgSlots:     make(chan struct{}, subagentConcurrencyLimit(opts)),
-		subSessions: make(map[string]*subSessionEntry),
+		opts:           opts,
+		disabled:       opts.subagentDisabled,
+		tasks:          make(map[string]*asyncTask),
+		lastStatusPoll: make(map[string]time.Time),
+		bgSlots:        make(chan struct{}, subagentConcurrencyLimit(opts)),
+		subSessions:    make(map[string]*subSessionEntry),
 	}
 }
 

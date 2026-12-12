@@ -445,3 +445,81 @@ func tailOf(s string, n int) string {
 	}
 	return string(r[len(r)-n:])
 }
+
+// TestSubagentStatusTool_ThrottlesRapidPolling 守住轮询节流语义：在途任务存在时，
+// 间隔不足的重复查询被拦截并引导改用 sleep 等待（不带任务详情）；节流命中不刷新
+// 时间戳，放行时刻不会被连续空转无限推迟；clearTasks 重置节流窗口。
+func TestSubagentStatusTool_ThrottlesRapidPolling(t *testing.T) {
+	st := newControlTestTool(t)
+	st.tasks["sub-a"] = &asyncTask{id: "sub-a", sessionID: "s1", name: "alpha", status: asyncTaskRunning, startedAt: time.Now()}
+
+	statusTool := &subagentStatusTool{owner: st}
+	ctx := WithToolSessionID(context.Background(), "s1")
+
+	res, err := statusTool.Execute(ctx, map[string]any{})
+	if err != nil || !res.Success || !strings.Contains(res.Output, "sub-a") {
+		t.Fatalf("first poll should pass through: err=%v out=%s", err, res.Output)
+	}
+	res, err = statusTool.Execute(ctx, map[string]any{})
+	if err != nil || !res.Success {
+		t.Fatalf("throttled poll is soft guidance, not an error: err=%v", err)
+	}
+	if strings.Contains(res.Output, "sub-a") || !strings.Contains(res.Output, "sleep 30") {
+		t.Fatalf("throttled poll should carry guidance without task detail: %s", res.Output)
+	}
+
+	st.taskMu.Lock()
+	windowStart := time.Now().Add(-statusPollThrottleInterval + 2*time.Second)
+	st.lastStatusPoll["s1"] = windowStart
+	st.taskMu.Unlock()
+	if _, _ = statusTool.Execute(ctx, map[string]any{}); true {
+		st.taskMu.Lock()
+		kept := st.lastStatusPoll["s1"]
+		st.taskMu.Unlock()
+		if !kept.Equal(windowStart) {
+			t.Fatal("throttled poll must not refresh the throttle timestamp")
+		}
+	}
+
+	st.taskMu.Lock()
+	st.lastStatusPoll["s1"] = time.Now().Add(-statusPollThrottleInterval - time.Second)
+	st.taskMu.Unlock()
+	res, err = statusTool.Execute(ctx, map[string]any{})
+	if err != nil || !res.Success || !strings.Contains(res.Output, "sub-a") {
+		t.Fatalf("poll after full interval should pass through: err=%v out=%s", err, res.Output)
+	}
+
+	st.clearTasks()
+	st.registerTask(&asyncTask{id: "sub-b", sessionID: "s1", name: "beta", status: asyncTaskRunning, startedAt: time.Now()})
+	res, err = statusTool.Execute(ctx, map[string]any{})
+	if err != nil || !res.Success || !strings.Contains(res.Output, "sub-b") {
+		t.Fatalf("clearTasks should reset the throttle window: err=%v out=%s", err, res.Output)
+	}
+}
+
+// TestSubagentStatusTool_NoThrottleWithoutRunningTasks 守住节流的豁免边界：
+// 会话无在途任务时查询无空转风险，连续查询不节流；已结束任务按 ID 查详情是
+// 一次性的终态读取，同样不节流。
+func TestSubagentStatusTool_NoThrottleWithoutRunningTasks(t *testing.T) {
+	st := newControlTestTool(t)
+	statusTool := &subagentStatusTool{owner: st}
+	ctx := WithToolSessionID(context.Background(), "s1")
+
+	for i := 0; i < 3; i++ {
+		res, err := statusTool.Execute(ctx, map[string]any{})
+		if err != nil || !res.Success || strings.Contains(res.Output, "查询过于频繁") {
+			t.Fatalf("idle poll %d should not be throttled: err=%v out=%s", i, err, res.Output)
+		}
+	}
+
+	st.tasks["sub-done"] = &asyncTask{
+		id: "sub-done", sessionID: "s1", name: "d", status: asyncTaskSuccess,
+		startedAt: time.Now(), output: "done-out",
+	}
+	for i := 0; i < 3; i++ {
+		res, err := statusTool.Execute(ctx, map[string]any{"sub_session_id": "sub-done"})
+		if err != nil || !res.Success || !strings.Contains(res.Output, "done-out") {
+			t.Fatalf("finished-task detail poll %d should not be throttled: err=%v out=%s", i, err, res.Output)
+		}
+	}
+}
