@@ -49,6 +49,11 @@ type bashJob struct {
 
 	overflow atomic.Bool
 
+	// suppressNotify 终态通知抑制位：以转前台语义启动的 job（promote 窗口
+	// 内前台完成/调用方取消）结果已同步给模型，不重复通知；promotedResult
+	// 转后台语义生效时清除。
+	suppressNotify atomic.Bool
+
 	mu       sync.Mutex
 	status   string
 	exitCode int
@@ -198,13 +203,13 @@ func (b *BashTool) executeBackground(ctx context.Context, command, workdir strin
 		}
 		jobTimeout = dur
 	}
-	job, err := b.startBackgroundJob(ctx, command, workdir, jobTimeout)
+	job, err := b.startBackgroundJob(ctx, command, workdir, jobTimeout, false)
 	if err != nil {
 		return nil, err
 	}
 	return &tool.ToolResult{
 		Success: true,
-		Output: fmt.Sprintf("后台任务已启动：job_id=%s。命令在后台继续运行，用 job_output 带 cursor 读取增量输出，用 job_stop 停止；runtime 关闭时会终止在跑任务。",
+		Output: fmt.Sprintf("后台任务已启动：job_id=%s。命令在后台继续运行；任务结束（完成/失败/停止）时会收到完成通知，届时再用 job_output 读取增量输出并收尾——等待期间不要 sleep 或轮询，结束回合即可。runtime 关闭时会终止在跑任务。",
 			job.id),
 		Data: map[string]interface{}{
 			"job_id":            job.id,
@@ -214,7 +219,9 @@ func (b *BashTool) executeBackground(ctx context.Context, command, workdir strin
 	}, nil
 }
 
-func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir string, timeout time.Duration) (*bashJob, error) {
+// startBackgroundJob 启动后台 job；suppressNotify 置位时不发终态通知
+// （转前台语义：结果经 executeWithPromotion 同步给模型）。
+func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir string, timeout time.Duration, suppressNotify bool) (*bashJob, error) {
 	sessionDir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(bashSessionID(ctx)))
 	if err := ensureBashOutputDir(sessionDir); err != nil {
 		return nil, err
@@ -273,6 +280,8 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 		done:       make(chan struct{}),
 		status:     bashJobRunning,
 	}
+	// goroutine 启动前置位，杜绝"终态先写入、抑制位后设置"的漏抑制竞态。
+	job.suppressNotify.Store(suppressNotify)
 	b.jobs.add(job)
 
 	limit := b.effectiveMaxDiskOutputBytes()
@@ -288,7 +297,6 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 		duration := time.Since(start)
 
 		job.mu.Lock()
-		defer job.mu.Unlock()
 		job.duration = duration
 		job.exitCode = bashExitCode(runErr)
 		switch {
@@ -307,6 +315,10 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 			job.status = bashJobFailed
 			job.errMsg = fmt.Sprintf("command failed: %v", runErr)
 		}
+		job.mu.Unlock()
+		// 终态写入后触发一次（幂等由"终态只在此处写一次"保证）；通知分发
+		// 异步进行，不阻塞 close(done) 与脚本/文件清理。
+		b.notifyJobDone(job)
 	}()
 	return job, nil
 }
@@ -360,11 +372,91 @@ func (b *BashTool) StopJobsBySession(sessionID string) int {
 	return b.jobs.stopBySession(sessionID)
 }
 
+// BashJobDoneEvent 后台 job 终态通知的元数据快照。只带元数据不带输出正文
+// （正文可能巨大，留在盘上按需经 job_output cursor 读取），对齐宿主"完成
+// 通知仅元数据"的唤醒回合契约。
+type BashJobDoneEvent struct {
+	// JobID 是任务 ID（job_output / job_stop 的入参）。
+	JobID string
+	// SessionID 是发起回合的会话 ID（bashSessionID 语义）。
+	SessionID string
+	// Command 是启动命令原文。
+	Command string
+	// Status 是终态：completed / failed / stopped。
+	Status string
+	// ExitCode 是进程退出码（stopped 时无意义）。
+	ExitCode int
+	// ErrMsg 是失败原因（failed 时非空，其余为空）。
+	ErrMsg string
+	// Duration 是命令运行时长。
+	Duration time.Duration
+	// OutputBytes 是盘上输出文件的字节数。
+	OutputBytes int64
+	// OutputPath 是输出文件路径。
+	OutputPath string
+}
+
+// BashJobDoneFunc 宿主注册的 job 终态回调。每个 job 终态只触发一次；回调
+// 在独立 goroutine 中执行，阻塞或 panic 不影响 job 收尾。
+type BashJobDoneFunc func(BashJobDoneEvent)
+
+// SetJobDoneCallback 注册后台 job 终态回调：job 进入 completed/failed/stopped
+// 时以元数据快照回调一次（幂等，防 stop 与自然终态竞态重复触发）。传 nil
+// 注销，运行期可随时更换。
+func (b *BashTool) SetJobDoneCallback(fn BashJobDoneFunc) {
+	if b == nil {
+		return
+	}
+	if fn == nil {
+		b.jobDone.Store(nil)
+		return
+	}
+	b.jobDone.Store(&fn)
+}
+
+// notifyJobDone 在 job 终态写入后分发通知：事件快照在当前 goroutine 组装
+// （终态已写入，快照必为终态），触发放独立 goroutine 并 recover——宿主回调
+// 的阻塞/panic 不反噬 job 收尾（close(done)、脚本清理仍在后面排队）。
+func (b *BashTool) notifyJobDone(job *bashJob) {
+	if b == nil {
+		return
+	}
+	fn := b.jobDone.Load()
+	if fn == nil || *fn == nil {
+		return
+	}
+	if job.suppressNotify.Load() {
+		return
+	}
+	status, exitCode, errMsg, duration := job.snapshot()
+	var outputBytes int64
+	if info, err := os.Stat(job.outputPath); err == nil {
+		outputBytes = info.Size()
+	}
+	event := BashJobDoneEvent{
+		JobID:       job.id,
+		SessionID:   job.sessionID,
+		Command:     job.command,
+		Status:      status,
+		ExitCode:    exitCode,
+		ErrMsg:      errMsg,
+		Duration:    duration,
+		OutputBytes: outputBytes,
+		OutputPath:  job.outputPath,
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		(*fn)(event)
+	}()
+}
+
 // executeWithPromotion 超时转后台（默认关闭）：命令以后台 job 形态启动，
 // 同步等待到超时点——超时不杀树而是转注册表继续跑，返回 jobId 与已产出
 // 输出；正常完成按前台语义收尾，调用方取消则终止命令（不转后台）。
 func (b *BashTool) executeWithPromotion(ctx context.Context, command, workdir string, timeout time.Duration) (*tool.ToolResult, error) {
-	job, err := b.startBackgroundJob(ctx, command, workdir, 0)
+	// 转前台语义启动：超时前完成/调用方取消时结果同步返回给模型，不发终态
+	// 通知；超时转后台后由 promotedResult 清除抑制位，恢复通知。
+	job, err := b.startBackgroundJob(ctx, command, workdir, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +521,8 @@ func (b *BashTool) foregroundResultFromJob(job *bashJob, timeout time.Duration) 
 // promotedResult 超时点组装转后台结果：jobId+已产出输出（超阈值给头部
 // 预览并标注体量）+续读/停止指引，命令在注册表里继续跑。
 func (b *BashTool) promotedResult(job *bashJob, timeout time.Duration) *tool.ToolResult {
+	// 转后台语义生效：模型已拿到"继续在后台跑"的回执，恢复终态通知。
+	job.suppressNotify.Store(false)
 	threshold := b.effectiveOutputThresholdBytes()
 	var preview string
 	var total int64
@@ -452,7 +546,7 @@ func (b *BashTool) promotedResult(job *bashJob, timeout time.Duration) *tool.Too
 			fmt.Fprintf(&bld, "\n已产出输出：\n%s", preview)
 		}
 	}
-	bld.WriteString("\n之后用 job_output 读取增量输出（cursor 续读），用 job_stop 停止。")
+	bld.WriteString("\n之后任务结束时（含停止）会收到完成通知，届时用 job_output 读取增量输出收尾——等待期间不要 sleep 或轮询。如需提前停止用 job_stop。")
 	return &tool.ToolResult{
 		Success: true,
 		Output:  bld.String(),

@@ -277,11 +277,11 @@ func TestBashJobsSessionScopedQueries(t *testing.T) {
 		return context.WithValue(context.Background(), model.MiddlewareStateKey, st)
 	}
 
-	jobA, err := bashTool.startBackgroundJob(sessionCtx("sess-a"), "sleep 30", ".", 0)
+	jobA, err := bashTool.startBackgroundJob(sessionCtx("sess-a"), "sleep 30", ".", 0, false)
 	if err != nil {
 		t.Fatalf("start job A: %v", err)
 	}
-	jobB, err := bashTool.startBackgroundJob(sessionCtx("sess-b"), "sleep 30", ".", 0)
+	jobB, err := bashTool.startBackgroundJob(sessionCtx("sess-b"), "sleep 30", ".", 0, false)
 	if err != nil {
 		t.Fatalf("start job B: %v", err)
 	}
@@ -314,5 +314,181 @@ func TestBashJobsSessionScopedQueries(t *testing.T) {
 	}
 	if n := bashTool.StopJobsBySession("sess-a"); n != 0 {
 		t.Fatalf("repeated StopJobsBySession(sess-a) = %d, want 0", n)
+	}
+}
+
+// TestBashJobDoneCallbackMetadataAndOnce 终态回调契约：job 完成后回调恰一次，
+// 元数据完整（会话归属、命令原文、终态、退出码、耗时、输出字节数与路径）；
+// 通知只带元数据，正文由模型收到唤醒后经 job_output 按需读取。
+func TestBashJobDoneCallbackMetadataAndOnce(t *testing.T) {
+	dir := cleanTempDir(t)
+	bashTool := NewBashToolWithRoot(dir)
+	bashTool.AllowShellMetachars(true)
+	defer bashTool.ShutdownJobs()
+
+	events := make(chan BashJobDoneEvent, 8)
+	bashTool.SetJobDoneCallback(func(e BashJobDoneEvent) { events <- e })
+
+	st := &middleware.State{Values: map[string]any{"session_id": "sess-cb"}}
+	ctx := context.WithValue(context.Background(), model.MiddlewareStateKey, st)
+	res, err := bashTool.Execute(ctx, map[string]interface{}{
+		"command":           "echo hello-job",
+		"workdir":           ".",
+		"run_in_background": true,
+	})
+	if err != nil {
+		t.Fatalf("start background job: %v", err)
+	}
+	jobID, _ := res.Data.(map[string]interface{})["job_id"].(string)
+	if jobID == "" {
+		t.Fatalf("expected job_id in data: %v", res.Data)
+	}
+	if !strings.Contains(res.Output, "完成通知") {
+		t.Fatalf("start output must teach the notification contract: %q", res.Output)
+	}
+
+	select {
+	case e := <-events:
+		if e.JobID != jobID {
+			t.Fatalf("event job_id = %q, want %q", e.JobID, jobID)
+		}
+		if e.SessionID != "sess-cb" {
+			t.Fatalf("event session = %q, want sess-cb", e.SessionID)
+		}
+		if e.Command != "echo hello-job" {
+			t.Fatalf("event command = %q", e.Command)
+		}
+		if e.Status != bashJobCompleted {
+			t.Fatalf("event status = %q, want completed", e.Status)
+		}
+		if e.ExitCode != 0 {
+			t.Fatalf("event exit code = %d, want 0", e.ExitCode)
+		}
+		if e.Duration <= 0 {
+			t.Fatalf("event duration = %v, want > 0", e.Duration)
+		}
+		info, statErr := os.Stat(e.OutputPath)
+		if statErr != nil {
+			t.Fatalf("stat output file: %v", statErr)
+		}
+		if info.Size() != e.OutputBytes || e.OutputBytes == 0 {
+			t.Fatalf("event output bytes = %d, want file size %d (non-zero)", e.OutputBytes, info.Size())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timeout waiting for done callback")
+	}
+
+	// 幂等：终态只触发一次，多等一拍不应有第二个事件。
+	time.Sleep(1 * time.Second)
+	select {
+	case e := <-events:
+		t.Fatalf("expected exactly one callback, got extra: %+v", e)
+	default:
+	}
+}
+
+// TestBashJobDoneCallbackNotifiesOnStop 主动停止也通知（status=stopped）：
+// 模型收到"已被停止"的唤醒回合后自行决定下一步，不留下悬空的等待。
+func TestBashJobDoneCallbackNotifiesOnStop(t *testing.T) {
+	dir := cleanTempDir(t)
+	bashTool := NewBashToolWithRoot(dir)
+	bashTool.AllowShellMetachars(true)
+	defer bashTool.ShutdownJobs()
+
+	events := make(chan BashJobDoneEvent, 8)
+	bashTool.SetJobDoneCallback(func(e BashJobDoneEvent) { events <- e })
+
+	jobID := startBackgroundJobForTest(t, bashTool, "sleep 30")
+	stopTool := NewBashJobStopTool(bashTool)
+	if _, err := stopTool.Execute(context.Background(), map[string]interface{}{"job_id": jobID}); err != nil {
+		t.Fatalf("job_stop: %v", err)
+	}
+
+	select {
+	case e := <-events:
+		if e.Status != bashJobStopped {
+			t.Fatalf("event status = %q, want stopped", e.Status)
+		}
+		if e.JobID != jobID {
+			t.Fatalf("event job_id = %q, want %q", e.JobID, jobID)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timeout waiting for stopped callback")
+	}
+}
+
+// TestBashJobDoneCallbackSuppressedForForegroundOutcome promote 窗口内前台
+// 语义收尾的 job（超时前自然完成）结果已同步给模型，不得再发终态通知；
+// 同工具上后续常规后台 job 照常通知——抑制是 per-job 的。
+func TestBashJobDoneCallbackSuppressedForForegroundOutcome(t *testing.T) {
+	dir := cleanTempDir(t)
+	bashTool := NewBashToolWithRoot(dir)
+	bashTool.AllowShellMetachars(true)
+	bashTool.SetPromoteOnTimeout(true)
+	defer bashTool.ShutdownJobs()
+
+	events := make(chan BashJobDoneEvent, 8)
+	bashTool.SetJobDoneCallback(func(e BashJobDoneEvent) { events <- e })
+
+	// 快命令在 promote 窗口（timeout=30s）内完成 → 前台结果，不通知。
+	if _, err := bashTool.Execute(context.Background(), map[string]interface{}{
+		"command": "echo foreground-fast",
+		"timeout": 30,
+	}); err != nil {
+		t.Fatalf("foreground execute: %v", err)
+	}
+
+	// 常规后台 job 照常通知；若前台语义泄漏成通知，这里会先收到错误事件。
+	jobID := startBackgroundJobForTest(t, bashTool, "echo background-later")
+	select {
+	case e := <-events:
+		if e.JobID != jobID || e.Status != bashJobCompleted {
+			t.Fatalf("unexpected event %+v (want job %s completed)", e, jobID)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timeout waiting for background callback")
+	}
+
+	// 前台完成不应产生任何事件。
+	time.Sleep(1 * time.Second)
+	select {
+	case e := <-events:
+		t.Fatalf("foreground outcome must not notify, got %+v", e)
+	default:
+	}
+}
+
+// TestBashJobDoneCallbackFiresAfterPromotion 超时转后台后终态必须通知：
+// promotedResult 已把"继续在后台跑"的回执同步给模型并清除抑制位——否则
+// promote 出来的 job 永远等不到完成通知。
+func TestBashJobDoneCallbackFiresAfterPromotion(t *testing.T) {
+	dir := cleanTempDir(t)
+	bashTool := NewBashToolWithRoot(dir)
+	bashTool.AllowShellMetachars(true)
+	bashTool.SetPromoteOnTimeout(true)
+	defer bashTool.ShutdownJobs()
+
+	events := make(chan BashJobDoneEvent, 8)
+	bashTool.SetJobDoneCallback(func(e BashJobDoneEvent) { events <- e })
+
+	res, err := bashTool.Execute(context.Background(), map[string]interface{}{
+		"command": "echo started; sleep 2; echo finished",
+		"timeout": 1,
+	})
+	if err != nil {
+		t.Fatalf("promoted execute: %v", err)
+	}
+	jobID, _ := res.Data.(map[string]interface{})["job_id"].(string)
+	if jobID == "" {
+		t.Fatalf("expected job_id after promotion: %v", res.Data)
+	}
+
+	select {
+	case e := <-events:
+		if e.JobID != jobID || e.Status != bashJobCompleted {
+			t.Fatalf("unexpected event %+v (want job %s completed)", e, jobID)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timeout waiting for promoted-job callback")
 	}
 }

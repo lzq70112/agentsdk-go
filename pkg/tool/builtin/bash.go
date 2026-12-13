@@ -44,7 +44,7 @@ const (
 	Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked.
 	An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}.
 	A non-zero exit code is not a tool failure: the result returns normally with an "Exit code: N" note appended to the output (grep exit 1 = no match, diff exit 1 = differences, scripts use their own codes). Read the output and the note to decide what to do next; do not retry blindly. Timeouts and commands that fail to start are still reported as errors.
-	Set run_in_background to true for any command that does not exit on its own: servers, listeners, daemons, dev servers, port forwards, watchers, tail -f, interactive repls, long builds and training jobs. A foreground call blocks the whole turn until the command exits or the timeout hits (up to 60 minutes) — never launch a server in the foreground. The background call returns a job_id immediately; poll job_output for incremental output and stop it with job_stop.
+	Set run_in_background to true for any command that does not exit on its own: servers, listeners, daemons, dev servers, port forwards, watchers, tail -f, interactive repls, long builds and training jobs. A foreground call blocks the whole turn until the command exits or the timeout hits (up to 60 minutes) — never launch a server in the foreground. The background call returns a job_id immediately; the job's terminal state (completed/failed/stopped) is delivered as a completion notification in a new turn — never sleep or poll job_output while waiting, just end the turn and do other work; when notified, read the output with job_output to continue. job_stop stops a running job.
 	When the runtime enables promote-on-timeout, a foreground command that hits its timeout is promoted to a background job (returns a job_id and the output produced so far) instead of being killed.
 	`
 )
@@ -100,6 +100,8 @@ type BashTool struct {
 	diskLimitBytes       int64
 	promoteOnTimeout     bool
 	jobs *bashJobRegistry
+	// jobDone 后台 job 终态回调（宿主经 SetJobDoneCallback 注册；nil = 不通知）。
+	jobDone atomic.Pointer[BashJobDoneFunc]
 	// openPipes 为 cmd 挂接输出管道并返回读端（测试注入点；默认手动 os.Pipe，
 	// 见 openCommandPipes）。closeWriteEnds 须在 cmd.Start 成功后调用。
 	openPipes func(cmd *exec.Cmd) (stdout, stderr io.ReadCloser, closeWriteEnds func(), err error)
