@@ -198,6 +198,66 @@ func TestOpenAIModel_CompleteStream_AccumulatesDeltasReasoningUsageAndToolCalls(
 	}
 }
 
+// 思考增量必须驱动 cb：stall 计时器（pkg/api/model_recovery.go）只由回调重置，
+// reasoning_content 只累积不回调会让思考型模型深度思考期间被判流式停滞 cancel
+// （实测 hico-max 思考 300s 零可见事件被误杀、网关照常计费）。断言：每个非空
+// reasoning 增量触发一次空 Delta 回调（纯进展信号），且不泄漏成可见 text delta。
+func TestOpenAIModel_CompleteStream_ReasoningDeltaTriggersCallback(t *testing.T) {
+	decoder := &fakeSSEDecoder{
+		events: []ssestream.Event{
+			{Data: []byte(`{"choices":[{"delta":{"reasoning_content":"think1"},"finish_reason":""}],"usage":{"total_tokens":0}}`)},
+			{Data: []byte(`{"choices":[{"delta":{"reasoning_content":"think2"},"finish_reason":""}],"usage":{"total_tokens":0}}`)},
+			{Data: []byte(`{"choices":[{"delta":{"content":"answer"},"finish_reason":""}],"usage":{"total_tokens":0}}`)},
+			{Data: []byte(`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)},
+		},
+	}
+	stream := ssestream.NewStream[openai.ChatCompletionChunk](decoder, nil)
+	m := &openaiModel{
+		completions: stubCompletions{
+			newStreamingFn: func(context.Context, openai.ChatCompletionNewParams, ...option.RequestOption) *ssestream.Stream[openai.ChatCompletionChunk] {
+				return stream
+			},
+		},
+		model:      "gpt",
+		maxTokens:  16,
+		maxRetries: 0,
+	}
+
+	var (
+		calls       []StreamResult
+		visibleText []string
+		final       *Response
+	)
+	err := m.CompleteStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, func(sr StreamResult) error {
+		calls = append(calls, sr)
+		if sr.Delta != "" {
+			visibleText = append(visibleText, sr.Delta)
+		}
+		if sr.Final {
+			final = sr.Response
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("CompleteStream: %v", err)
+	}
+	// 两个 reasoning 增量各一次空回调 + 一个 content delta + 最终 final
+	if len(calls) != 4 {
+		t.Fatalf("callback count=%d, want 4 (2 reasoning + 1 content + 1 final)", len(calls))
+	}
+	for i := 0; i < 2; i++ {
+		if calls[i].Delta != "" || calls[i].Final || calls[i].ToolCall != nil {
+			t.Fatalf("reasoning callback %d must be pure progress signal, got %+v", i, calls[i])
+		}
+	}
+	if len(visibleText) != 1 || visibleText[0] != "answer" {
+		t.Fatalf("visible deltas=%v, reasoning must not leak as text delta", visibleText)
+	}
+	if final == nil || final.Message.ReasoningContent != "think1think2" || final.Message.Content != "answer" {
+		t.Fatalf("final=%+v", final)
+	}
+}
+
 func TestConvertOpenAIResponse_ExtractsReasoningContentAndToolCalls(t *testing.T) {
 	var completion openai.ChatCompletion
 	if err := json.Unmarshal([]byte(`{

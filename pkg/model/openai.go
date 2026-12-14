@@ -201,6 +201,18 @@ func (m *openaiModel) CompleteStream(ctx context.Context, req Request, cb Stream
 							var s string
 							if json.Unmarshal(rc, &s) == nil {
 								accumulatedReasoning.WriteString(s)
+								// 思考增量也要调一次 cb：stall 计时器只由回调驱动
+								// （pkg/api/model_recovery.go 的 runStreamCollection
+								// 收到任意回调即重置计时），思考型模型深度思考期间
+								// 没有可见 content，不喂信号会被误判停滞 cancel——
+								// 实测 2026-12-14 hico-max 深度思考 300s 零可见事件
+								// 被 stall 收掉，网关侧已生成 27478 tokens 照常计费。
+								// Delta 置空：上游不透传 text_delta，仅重置计时器。
+								if s != "" {
+									if err := cb(StreamResult{}); err != nil {
+										return err
+									}
+								}
 							}
 						}
 					}
