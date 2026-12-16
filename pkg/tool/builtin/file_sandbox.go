@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/lzq70112/agentsdk-go/pkg/media"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 )
 
@@ -91,6 +92,11 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 		return "", fmt.Errorf("read file: %w", err)
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
+		// 图片字节必含 NUL，先嗅探：命中时把模型引向 view_image，而不是
+		// 让它对着"binary not supported"反复重试 read。
+		if mediaType, ok := media.Sniff(data); ok {
+			return "", fmt.Errorf("binary file %s is not supported; it looks like an image (%s) — use the view_image tool to view it", path, mediaType)
+		}
 		return "", fmt.Errorf("binary file %s is not supported", path)
 	}
 	return string(data), nil

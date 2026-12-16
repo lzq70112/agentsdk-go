@@ -24,6 +24,7 @@ Usage:
 - offset/limit can be used for large files.
 - Lines longer than 2000 characters are truncated.
 - Text files only (no images/PDFs/notebooks); binary files error.
+- To view an image file, use view_image instead.
 - Directories are rejected.`
 )
 

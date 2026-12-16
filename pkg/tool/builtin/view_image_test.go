@@ -138,6 +138,26 @@ func TestViewImageVisionDisabled(t *testing.T) {
 	}
 }
 
+// read 读到图片文件时错误文案把模型引向 view_image；非图片二进制保持原文案。
+func TestReadImageHintsViewImage(t *testing.T) {
+	dir := t.TempDir()
+	sb := newFileSandbox(dir)
+	pngPath := filepath.Join(dir, "pic.png")
+	if err := os.WriteFile(pngPath, viewImageTinyPNG(t, 4, 4), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sb.readFile(pngPath); err == nil || !strings.Contains(err.Error(), "view_image") {
+		t.Fatalf("read on image should hint view_image, got: %v", err)
+	}
+	binPath := filepath.Join(dir, "blob.bin")
+	if err := os.WriteFile(binPath, []byte("abc\x00def"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sb.readFile(binPath)
+	if err == nil || !strings.Contains(err.Error(), "binary file") || strings.Contains(err.Error(), "view_image") {
+		t.Fatalf("non-image binary should keep original text, got: %v", err)
+	}
+}
 // 超长边图片经 media.Process 规整：注入的图长边已缩到约束内。
 func TestViewImageScalesOversizedImage(t *testing.T) {
 	dir := t.TempDir()
