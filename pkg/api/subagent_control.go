@@ -100,6 +100,38 @@ func (t *subagentTool) runningTasks(sessionID string) []asyncTask {
 	return out
 }
 
+// recentTasks 返回会话在途任务与最近结束的 finishedLimit 个终态任务，按派发
+// 时间升序。终态记录随注册表保留到 Runtime 关闭，这里按结束时间倒序截取最近
+// 的若干条，供上层做「最近完成」展示；finishedLimit<=0 等价于只返回在途任务。
+func (t *subagentTool) recentTasks(sessionID string, finishedLimit int) []asyncTask {
+	if t == nil {
+		return nil
+	}
+	t.taskMu.Lock()
+	defer t.taskMu.Unlock()
+	var out, finished []asyncTask
+	for _, task := range t.tasks {
+		if task.sessionID != sessionID {
+			continue
+		}
+		if task.status == asyncTaskRunning {
+			out = append(out, *task)
+		} else {
+			finished = append(finished, *task)
+		}
+	}
+	sort.Slice(finished, func(i, j int) bool { return finished[i].finishedAt.After(finished[j].finishedAt) })
+	switch {
+	case finishedLimit <= 0:
+		finished = nil
+	case len(finished) > finishedLimit:
+		finished = finished[:finishedLimit]
+	}
+	out = append(out, finished...)
+	sort.Slice(out, func(i, j int) bool { return out[i].startedAt.Before(out[j].startedAt) })
+	return out
+}
+
 // lookupTask 按子会话标识取任务，并校验归属：只允许访问当前会话派发的任务，
 // 防止跨会话误查误停。
 func (t *subagentTool) lookupTask(sessionID, id string) (asyncTask, bool) {

@@ -2,16 +2,27 @@ package api
 
 import "time"
 
-// SubagentTaskInfo 是对外暴露的后台子任务快照（Runtime.SubagentsRunning 返回）。
+// subagentSummaryMaxRunes 是终态结果摘要的截断上限（rune 口径）：摘要只供
+// 悬浮条等轻量展示，完整输出走结果注入消息或 subagent_output 工具。
+const subagentSummaryMaxRunes = 200
+
+// SubagentTaskInfo 是对外暴露的后台子任务快照（Runtime.SubagentsRunning /
+// Runtime.SubagentsRecent 返回）。
 type SubagentTaskInfo struct {
 	// ID 是子会话 ID（形如 {sessionID}-sub-{uuid}），取消时作为 CancelSubagent 的入参。
 	ID string
 	// Name 是子任务名；Instruction 是派发指令。
 	Name, Instruction string
-	// Status 当前为 "running"；已结束的任务不会出现在 SubagentsRunning 列表中。
+	// Status 是任务状态："running" 在途；"success"/"error"/"canceled" 为终态
+	//（SubagentsRunning 只含在途，终态仅出现在 SubagentsRecent）。
 	Status string
 	// StartedAt 是派发时间。
 	StartedAt time.Time
+	// FinishedAt 是终态时刻；在途任务为零值。
+	FinishedAt time.Time
+	// Summary 是终态结果摘要：成功取输出前 subagentSummaryMaxRunes 个字符，
+	// 失败取错误信息，取消/在途为空。完整输出不在此处（结果已注入主会话）。
+	Summary string
 }
 
 // SubagentsRunning 返回会话当前全部在途的后台子任务，按派发时间升序。
@@ -32,6 +43,48 @@ func (rt *Runtime) SubagentsRunning(sessionID string) []SubagentTaskInfo {
 		})
 	}
 	return out
+}
+
+// SubagentsRecent 返回会话在途任务与最近结束的 finishedLimit 个终态后台子任务，
+// 按派发时间升序；finishedLimit<=0 等价于 SubagentsRunning。终态任务附状态、
+// 结束时刻与结果摘要，供上层展示「已完成/失败/已取消」。终态记录保留在注册表
+// 中直到 Runtime 关闭（进程重启后不在册）；同步派发的子任务不进注册表、不出
+// 现在列表中。
+func (rt *Runtime) SubagentsRecent(sessionID string, finishedLimit int) []SubagentTaskInfo {
+	if rt == nil || rt.subagent == nil {
+		return nil
+	}
+	tasks := rt.subagent.recentTasks(sessionID, finishedLimit)
+	out := make([]SubagentTaskInfo, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, SubagentTaskInfo{
+			ID:          t.id,
+			Name:        t.name,
+			Instruction: t.instruction,
+			Status:      t.status,
+			StartedAt:   t.startedAt,
+			FinishedAt:  t.finishedAt,
+			Summary:     subagentSummary(t),
+		})
+	}
+	return out
+}
+
+// subagentSummary 生成终态结果摘要：成功取输出前缀（rune 安全截断），失败取
+// 错误信息，取消与在途为空串。
+func subagentSummary(t asyncTask) string {
+	switch t.status {
+	case asyncTaskSuccess:
+		r := []rune(t.output)
+		if len(r) > subagentSummaryMaxRunes {
+			return string(r[:subagentSummaryMaxRunes]) + "…"
+		}
+		return t.output
+	case asyncTaskError:
+		return t.err
+	default:
+		return ""
+	}
 }
 
 // CancelSubagent 取消会话派发的指定后台子任务：仅当任务在途时发起取消并返回

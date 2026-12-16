@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,88 @@ func TestSubagentsRunningAndCancelSubagent(t *testing.T) {
 	}
 	if rt.CancelSubagent("s1", "s2-sub-1") {
 		t.Fatal("cross-session cancel must be rejected")
+	}
+}
+
+// TestSubagentsRecent 守住「在途 + 最近终态」查询契约：recent 返回本会话在途
+// 任务与最近结束的 finishedLimit 个终态任务（按派发时间升序），终态附结束时刻
+// 与结果摘要（成功=输出前缀、失败=错误信息、取消=空）；跨会话任务不混入；
+// SubagentsRunning 仍只含在途任务——悬浮条取消语义依赖这一口径。
+func TestSubagentsRecent(t *testing.T) {
+	ctx := context.Background()
+	rt, err := New(ctx, Options{
+		ModelFactory: recordingMockModelFactory{model: &recordingMockModel{}},
+		ProjectRoot:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	defer rt.Close()
+
+	start := time.Now()
+	finished := start.Add(-time.Hour)
+	rt.subagent.registerTask(&asyncTask{
+		id: "s1-sub-1", sessionID: "s1", name: "task-run",
+		status: asyncTaskRunning, startedAt: start, cancel: func() {},
+	})
+	rt.subagent.registerTask(&asyncTask{
+		id: "s1-sub-2", sessionID: "s1", name: "task-ok",
+		status: asyncTaskSuccess, startedAt: start.Add(-2 * time.Hour), finishedAt: finished,
+		output: strings.Repeat("好", subagentSummaryMaxRunes+10),
+	})
+	rt.subagent.registerTask(&asyncTask{
+		id: "s1-sub-3", sessionID: "s1", name: "task-bad",
+		status: asyncTaskError, startedAt: start.Add(-3 * time.Hour), finishedAt: finished.Add(-time.Minute),
+		err: "boom",
+	})
+	rt.subagent.registerTask(&asyncTask{
+		id: "s1-sub-4", sessionID: "s1", name: "task-stale",
+		status: asyncTaskSuccess, startedAt: start.Add(-9 * time.Hour), finishedAt: finished.Add(-8 * time.Hour),
+	})
+	rt.subagent.registerTask(&asyncTask{
+		id: "s2-sub-1", sessionID: "s2", name: "task-other",
+		status: asyncTaskSuccess, startedAt: start.Add(-time.Hour), finishedAt: finished,
+	})
+
+	// SubagentsRunning 契约不变：只含在途，终态任务不出现
+	running := rt.SubagentsRunning("s1")
+	if len(running) != 1 || running[0].ID != "s1-sub-1" {
+		t.Fatalf("SubagentsRunning 应只含在途任务，got %+v", running)
+	}
+
+	// limit=2：按结束时间取最近两个终态（s1-sub-2、s1-sub-3），加上在途共 3 条
+	recent := rt.SubagentsRecent("s1", 2)
+	if len(recent) != 3 {
+		t.Fatalf("expected 3 recent tasks, got %+v", recent)
+	}
+	if recent[0].ID != "s1-sub-3" || recent[1].ID != "s1-sub-2" || recent[2].ID != "s1-sub-1" {
+		t.Fatalf("应按派发时间升序排列，got %+v", recent)
+	}
+	ok := recent[1]
+	if ok.Status != asyncTaskSuccess || ok.FinishedAt != finished {
+		t.Fatalf("终态任务应带状态与结束时刻，got %+v", ok)
+	}
+	if want := strings.Repeat("好", subagentSummaryMaxRunes) + "…"; ok.Summary != want {
+		t.Fatalf("成功摘要应为输出前缀截断，got len=%d", len([]rune(ok.Summary)))
+	}
+	bad := recent[0]
+	if bad.Summary != "boom" {
+		t.Fatalf("失败摘要应为错误信息，got %q", bad.Summary)
+	}
+	run := recent[2]
+	if !run.FinishedAt.IsZero() || run.Summary != "" {
+		t.Fatalf("在途任务不应带终态字段，got %+v", run)
+	}
+
+	// limit<=0 等价于只查在途
+	if got := rt.SubagentsRecent("s1", 0); len(got) != 1 || got[0].ID != "s1-sub-1" {
+		t.Fatalf("limit=0 应等价于在途查询，got %+v", got)
+	}
+	// 跨会话不混入
+	for _, t2 := range rt.SubagentsRecent("s1", 10) {
+		if t2.ID == "s2-sub-1" {
+			t.Fatalf("跨会话任务混入: %+v", t2)
+		}
 	}
 }
 
