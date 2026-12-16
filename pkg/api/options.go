@@ -324,6 +324,11 @@ type Options struct {
 	// runtime。运行时可通过 Runtime.SetDisabledMCP 调整。
 	DisabledMCP []string
 
+	// DisableVision 声明部署的模型不支持多模态输入：view_image 工具调用时
+	// 返回固定拒绝文案（不报错中断回合）。缺省 false（支持视觉，零配置可用），
+	// 并随 buildSubOptions 继承给子 runtime。宿主的 agent.vision 配置取反映射。
+	DisableVision bool
+
 	// PluginsDir 指向插件注册表根目录（installed_plugins.json 所在）：非空则
 	// New() 时经 plugin.Discover 自动发现已安装且启用的插件，四类资源
 	// （skills/agents/commands/MCP）并入运行时；空串=不自动发现。宿主典型值

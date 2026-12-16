@@ -27,7 +27,7 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			skReg = skills.NewRegistry()
 		}
 
-		factories := builtinToolFactories(opts.ProjectRoot, sandboxDisabled, entry, settings, skReg)
+		factories := builtinToolFactories(opts.ProjectRoot, sandboxDisabled, entry, settings, skReg, !opts.DisableVision)
 		names := builtinOrder(entry)
 		selectedNames := filterBuiltinNames(opts.EnabledBuiltinTools, names)
 		for _, name := range selectedNames {
@@ -150,7 +150,7 @@ func withToolSearch(tools []tool.Tool) []tool.Tool {
 	return append(tools, toolbuiltin.NewToolSearchTool(tools))
 }
 
-func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, settings *config.Settings, skReg *skills.Registry) map[string]func() tool.Tool {
+func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, settings *config.Settings, skReg *skills.Registry, visionEnabled bool) map[string]func() tool.Tool {
 	factories := map[string]func() tool.Tool{}
 
 	readCtor := func() tool.Tool {
@@ -204,6 +204,9 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 	factories["edit"] = editCtor
 	factories["grep"] = grepCtor
 	factories["glob"] = globCtor
+	factories["view_image"] = func() tool.Tool {
+		return toolbuiltin.NewViewImageToolWithRoot(root, visionEnabled)
+	}
 	factories["skill"] = func() tool.Tool { return toolbuiltin.NewSkillTool(skReg, nil) }
 	factories["task"] = func() tool.Tool { return toolbuiltin.NewTaskTool(&toolbuiltin.TaskStore{}) }
 	factories[toolbuiltin.AskUserQuestionName] = func() tool.Tool { return toolbuiltin.NewAskUserQuestionTool() }
@@ -213,7 +216,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "write", "edit", "glob", "grep", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

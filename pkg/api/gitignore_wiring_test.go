@@ -52,7 +52,7 @@ func TestBuiltinToolsRespectGitignoreSetting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			respect := tc.respectGitignore
 			settings := &config.Settings{RespectGitignore: &respect}
-			factories := builtinToolFactories(root, false, EntryPointCLI, settings, nil)
+			factories := builtinToolFactories(root, false, EntryPointCLI, settings, nil, true)
 
 			globTool := factories["glob"]()
 			require.NotNil(t, globTool)
@@ -118,7 +118,7 @@ func TestBuiltinToolsGitignoreDefaultsWhenUnset(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "ignored.txt"), []byte("HELLO\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "keep.txt"), []byte("HELLO\n"), 0o600))
 
-	factories := builtinToolFactories(root, false, EntryPointCLI, nil, nil)
+	factories := builtinToolFactories(root, false, EntryPointCLI, nil, nil, true)
 
 	globRes, err := factories["glob"]().Execute(context.Background(), map[string]interface{}{"pattern": "*"})
 	require.NoError(t, err)
