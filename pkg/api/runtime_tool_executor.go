@@ -264,6 +264,7 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 
 	appendToolResult(content)
+	t.appendImageInjection(call, result)
 	t.activateDeferredTools(call, result)
 	return result, err
 }
@@ -279,6 +280,44 @@ func (t *runtimeToolExecutor) appendCallResult(call model.ToolCall, result *tool
 			Name:   call.Name,
 			Result: toolCallResultContent(result, err),
 		}},
+	})
+	t.appendImageInjection(call, result)
+}
+
+// appendImageInjection 在工具结果落盘后，把工具返回的图片以合成 user 消息
+// 注入会话历史：工具结果通道（tool role 消息）是纯文本，无法携带图片，图片
+// 块经 user 消息的 ContentBlocks 进入下一轮模型请求（消息层与两个模型适配器
+// 均已支持 image block，Data 以 data URI 发送）。串行段（execute）与并发段
+// （appendCallResult）两个结果落盘点都会调用；注入只发生在主 goroutine 的
+// 落盘时序里，顺序与工具调用顺序一致，无并发写。图片 base64 只进 history
+// 消息，不进日志与 hooks payload（两者只取 Output 文本）。
+func (t *runtimeToolExecutor) appendImageInjection(call model.ToolCall, result *tool.CallResult) {
+	if t == nil || t.history == nil || result == nil || result.Result == nil || len(result.Result.Images) == 0 {
+		return
+	}
+	blocks := make([]message.ContentBlock, 0, len(result.Result.Images))
+	for _, img := range result.Result.Images {
+		if img.Data == "" {
+			continue
+		}
+		blocks = append(blocks, message.ContentBlock{
+			Type:      message.ContentBlockImage,
+			MediaType: img.MediaType,
+			Data:      img.Data,
+		})
+	}
+	if len(blocks) == 0 {
+		return
+	}
+	t.history.Append(message.Message{
+		Role:          "user",
+		Content:       fmt.Sprintf("[system] 工具 %s 返回的 %d 张图片已注入本条消息，请直接查看。", call.Name, len(blocks)),
+		ContentBlocks: blocks,
+		Metadata: map[string]any{
+			metadataTimestamp: time.Now().UnixMilli(),
+			"kind":            "tool_image",
+			"tool":            call.Name,
+		},
 	})
 }
 
