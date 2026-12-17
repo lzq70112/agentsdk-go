@@ -319,9 +319,13 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	}
 	defer subRuntime.Close()
 
+	// 子代理跟随父会话的推理力度档位：档位经回合 ctx 传递（runLoop 注入），
+	// 编程式派发可用 WithTurnReasoningEffort 显式指定。采样参数不进消息前缀，
+	// 父子会话的 KV/prompt cache 均不受档位影响。
 	res, err := subRuntime.Run(subCtx, Request{
-		SessionID: subSessionID,
-		Prompt:    prompt,
+		SessionID:       subSessionID,
+		Prompt:          prompt,
+		ReasoningEffort: TurnReasoningEffortFromContext(subCtx),
 	})
 	// 无论成功失败都取一次子会话历史快照：成功用于追问续跑与落盘，失败用于排查。
 	// SessionHistory 返回克隆，可安全交给回调与缓存。

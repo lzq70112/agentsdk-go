@@ -438,10 +438,16 @@ type Request struct {
 	RequestID         string    `json:"request_id,omitempty"` // Auto-generated UUID or user-provided
 	Model             ModelTier // Optional: override model tier for this request
 	EnablePromptCache *bool     // Optional: enable prompt caching (nil uses global default)
-	Traits            []string
-	Tags              map[string]string
-	Channels          []string
-	Metadata          map[string]any
+	// ReasoningEffort 是本回合的推理力度档位（low/medium/high；空 = 模型默认）。
+	// 经 model.Request 透传为 OpenAI 兼容请求体的 reasoning_effort 采样参数——
+	// 不进 messages/system/tools，切换档位不改变请求前缀，KV/prompt cache
+	// 零失效（宿主实现会话级档位切换的机制基础）。子代理派发自动继承父回合
+	// 档位（经回合 ctx 传递），无需逐次显式传入。
+	ReasoningEffort string
+	Traits          []string
+	Tags            map[string]string
+	Channels        []string
+	Metadata        map[string]any
 	// UserMetadata 随本回合的 user 消息写入会话历史 Metadata（与时间戳等
 	// 框架键共存，键冲突时以宿主为准），随历史序列化自动落盘；不参与子任务
 	// dispatch 元数据（那是 Metadata 的用途）。

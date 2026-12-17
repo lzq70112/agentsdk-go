@@ -21,6 +21,31 @@ type toolSessionIDKey string
 
 const toolSessionIDCtxKey toolSessionIDKey = "agentsdk.tool.sessionID"
 
+// turnReasoningEffortKey 是回合推理力度档位的 ctx 键：runLoop 注入本回合档位，
+// 工具执行 ctx 由回合 ctx 派生，子代理派发据此继承父回合档位（父会话切换
+// 档位后，后续派发的子代理回合同档执行）。
+type turnReasoningEffortKey string
+
+const turnReasoningEffortCtxKey turnReasoningEffortKey = "agentsdk.turn.reasoningEffort"
+
+// WithTurnReasoningEffort 把回合的推理力度档位注入 ctx（low/medium/high）。
+func WithTurnReasoningEffort(ctx context.Context, effort string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnReasoningEffortCtxKey, strings.TrimSpace(effort))
+}
+
+// TurnReasoningEffortFromContext 返回当前回合的推理力度档位；未注入返回空串
+// （模型默认）。
+func TurnReasoningEffortFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	effort, _ := ctx.Value(turnReasoningEffortCtxKey).(string)
+	return effort
+}
+
 // WithToolSessionID injects the current session id into the context so that
 // custom tools (e.g. a subagent tool) can retrieve it via ToolSessionIDFromContext.
 func WithToolSessionID(ctx context.Context, sessionID string) context.Context {

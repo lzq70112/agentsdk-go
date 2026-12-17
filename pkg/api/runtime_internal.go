@@ -214,6 +214,11 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 	}
 
 	ctx = context.WithValue(ctx, model.MiddlewareStateKey, state)
+	// 回合档位注入 ctx：工具执行 ctx 由本 ctx 派生，子代理派发（dispatch）据此
+	// 继承父回合档位，无需改动工具与派发的函数签名。
+	if effort := strings.TrimSpace(prep.normalized.ReasoningEffort); effort != "" {
+		ctx = WithTurnReasoningEffort(ctx, effort)
+	}
 
 	systemPrompt := rt.systemPromptForSession(prep.normalized.SessionID, prep.toolWhitelist)
 
@@ -288,6 +293,7 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 			Tools:             toolDefs,
 			System:            systemPrompt,
 			EnablePromptCache: enableCache,
+			ReasoningEffort:   strings.TrimSpace(prep.normalized.ReasoningEffort),
 		}
 		inputChars := 0
 		for _, m := range req.Messages {

@@ -20,6 +20,9 @@ type SubagentDispatchRequest struct {
 	// Type 是 AgentType 名（Options.AgentTypes 或 .agents/subagents/ 类型文件注册）；
 	// 空串使用默认通用型。
 	Type string
+	// ReasoningEffort 是子任务的推理力度档位（low/medium/high；空 = 模型默认）。
+	// 经 ctx 传入派发链，子回合以请求参数携带，不影响 KV/prompt cache。
+	ReasoningEffort string
 }
 
 // RunSubagent 同步派发一个隔离子 agent 并返回其最终输出与子会话 ID。
@@ -54,6 +57,6 @@ func (rt *Runtime) RunSubagent(ctx context.Context, req SubagentDispatchRequest)
 	prompt := buildDelegationMessage(name, instruction)
 	// 完成回调由 dispatch 内部触发（成功/失败/创建失败三路径各一次），此处不得
 	// 重复调用 notifySubagentCompletion。
-	output, err = st.dispatch(ctx, sessionID, subSessionID, name, prompt, agentType, time.Now(), subOpts)
+	output, err = st.dispatch(WithTurnReasoningEffort(ctx, req.ReasoningEffort), sessionID, subSessionID, name, prompt, agentType, time.Now(), subOpts)
 	return output, subSessionID, err
 }
