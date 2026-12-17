@@ -290,6 +290,8 @@ func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
 	sub.SystemPromptBuilder = nil
 	// 会话环境附加段同 extract fork：dream 提示词自足，宿主环境段是噪音。
 	sub.SessionSystemPromptExtra = nil
+	// 归档回调同掐断：dream 子会话独立存储，压缩归档只属于主会话，否则落孤儿归档。
+	sub.CompactArchiver = nil
 	sub.memoryExtractGuard = &memoryWriteGuard{
 		autoDir:       bucket,
 		sandboxRoot:   d.rt.sbRoot,

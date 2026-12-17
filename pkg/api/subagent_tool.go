@@ -277,6 +277,9 @@ func (t *subagentTool) buildSubOptions(agentType AgentType, history []message.Me
 	// 会话环境附加段不继承：宿主回调按主会话 ID 生成环境段，对 sub-* 隔离
 	// 会话无意义（子 agent 的环境上下文随任务指令由父会话下发）。
 	subOpts.SessionSystemPromptExtra = nil
+	// 压缩归档回调不继承：归档只接主会话（宿主按主会话 ID 落盘），sub-* 隔离
+	// 会话压缩会写出无 history.json 的孤儿归档目录。
+	subOpts.CompactArchiver = nil
 	identity := strings.TrimSpace(agentType.SystemPrompt)
 	if identity == "" {
 		identity = defaultSubagentIdentityPrompt

@@ -133,6 +133,26 @@ func TestMaybeStartMemoryExtractionGate(t *testing.T) {
 	})
 }
 
+// TestMemorySubOptionsDropCompactArchiver 锁「压缩归档只属于主会话」契约：抽取与
+// 整理子 runtime 继承父 Options 时必须丢弃宿主注入的 CompactArchiver——子会话
+// 独立存储、无 history.json，带着回调压缩会写出宿主不可见、删主会话也不清的
+// 孤儿归档目录（2026-12-17 生产实机已发生）。
+func TestMemorySubOptionsDropCompactArchiver(t *testing.T) {
+	rt := &Runtime{memory: newTestMemoryRuntime(t.TempDir())}
+	rt.opts.CompactArchiver = func(CompactArchive) error { return nil }
+	rt.memory.initExtractor(rt)
+	rt.memory.initDreamer(rt)
+
+	extractOpts := rt.memory.extractor.buildSubOptions("sess", nil, "extract prompt")
+	if extractOpts.CompactArchiver != nil {
+		t.Fatal("extract sub options must not inherit the compact archiver callback")
+	}
+	dreamOpts := rt.memory.dreamer.buildSubOptions(t.TempDir(), "dream prompt")
+	if dreamOpts.CompactArchiver != nil {
+		t.Fatal("dream sub options must not inherit the compact archiver callback")
+	}
+}
+
 // TestMemoryExtractPendingMerge 固化并发语义：抽取进行中再来的请求合并为
 // pending，当前一轮完成后自动补跑一轮；空闲时的两次触发只跑一轮。
 func TestMemoryExtractPendingMerge(t *testing.T) {

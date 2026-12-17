@@ -317,6 +317,8 @@ func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Me
 	// 段同理掐断——extract 提示词是自足的，宿主按主会话生成的环境段是噪音。
 	sub.SystemPromptBuilder = nil
 	sub.SessionSystemPromptExtra = nil
+	// 归档回调同掐断：抽取子会话独立存储，压缩归档只属于主会话，否则落孤儿归档。
+	sub.CompactArchiver = nil
 	// 子 runtime 的 Memory 已禁用（memoryGuard 为 nil），改挂抽取专用的严格
 	// 写守卫：write/edit 只允许落本会话记忆桶内的主题 .md（PerSession 时为
 	// 会话子桶，否则为桶根）。

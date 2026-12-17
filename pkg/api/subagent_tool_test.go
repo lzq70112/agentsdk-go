@@ -939,12 +939,17 @@ func TestSubagentTool_BuildSubOptions_KeepsFullToolSetAndInjectsLoader(t *testin
 		CustomTools:         []tool.Tool{dummyCustomTool{}, fakeSubagentTool{}},
 		// 宿主的会话环境附加段按主会话 ID 生成，不得泄漏进子 runtime。
 		SessionSystemPromptExtra: func(string) string { return "env-extra" },
+		// 压缩归档回调按主会话落盘，同样不得泄漏进子 runtime。
+		CompactArchiver: func(CompactArchive) error { return nil },
 	})
 
 	subOpts := st.buildSubOptions(AgentType{}, childHistory)
 
 	if subOpts.SessionSystemPromptExtra != nil {
 		t.Fatal("sub options must not inherit the session system prompt extra hook")
+	}
+	if subOpts.CompactArchiver != nil {
+		t.Fatal("sub options must not inherit the compact archiver callback")
 	}
 	if len(subOpts.EnabledBuiltinTools) != 2 ||
 		!hasTool(subOpts.EnabledBuiltinTools, "read") ||
