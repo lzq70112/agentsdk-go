@@ -51,7 +51,7 @@ func TestCompactSummarizesSyntheticMessages(t *testing.T) {
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 2, Threshold: 0.1}, 1)
 	stub := &compactStubModel{resp: "summary"}
-	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil)
+	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil, "")
 	if err != nil || !ok {
 		t.Fatalf("maybeCompact ok=%v err=%v", ok, err)
 	}
@@ -97,7 +97,7 @@ func TestCompactSummarizesRealUserMessages(t *testing.T) {
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 2, Threshold: 0.1}, 1)
 	stub := &compactStubModel{resp: "summary"}
-	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil)
+	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil, "")
 	if err != nil || !ok {
 		t.Fatalf("maybeCompact ok=%v err=%v", ok, err)
 	}
@@ -140,7 +140,7 @@ func TestCompactCliffOnInjectHeavyHistory(t *testing.T) {
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 3, Threshold: 0.1}, 1)
 	stub := &compactStubModel{resp: "summary"}
-	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil)
+	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil, "")
 	if err != nil || !ok {
 		t.Fatalf("maybeCompact ok=%v err=%v", ok, err)
 	}
@@ -175,7 +175,7 @@ func TestReactiveCompactSummarizesAll(t *testing.T) {
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 4, Threshold: 0.1}, 1)
 	stub := &compactStubModel{resp: "summary"}
-	ok, err := comp.reactiveCompact(context.Background(), hist, stub)
+	ok, err := comp.reactiveCompact(context.Background(), hist, stub, "")
 	if err != nil || !ok {
 		t.Fatalf("reactiveCompact ok=%v err=%v", ok, err)
 	}

@@ -62,6 +62,8 @@ type compactor struct {
 	cfg   CompactConfig
 	limit int
 	mu    sync.Mutex
+	// archiver 是宿主注入的压缩归档回调（nil = 不归档，行为与旧版一致）。
+	archiver CompactArchiver
 }
 
 func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
@@ -74,6 +76,34 @@ func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
 		limit = defaultClaudeContextLimit
 	}
 	return &compactor{cfg: cfg, limit: limit}
+}
+
+// withArchiver 注入压缩归档回调（nil 表示不归档），返回自身以支持链式构造。
+func (c *compactor) withArchiver(fn CompactArchiver) *compactor {
+	if c != nil {
+		c.archiver = fn
+	}
+	return c
+}
+
+// notifyArchive 在压缩提交点（hist.Replace 之后）把被替换的原始消息与边界
+// 元数据递给宿主注入的归档回调。回调失败仅记日志：归档是旁路能力，不能影响
+// 压缩提交与回合推进；未注入回调时直接返回、零开销。
+func (c *compactor) notifyArchive(sessionID, trigger string, summarized, preserved []message.Message) {
+	if c == nil || c.archiver == nil {
+		return
+	}
+	payload := CompactArchive{
+		SessionID:       sessionID,
+		Trigger:         trigger,
+		SummarizedCount: len(summarized),
+		PreserveCount:   len(preserved),
+		Messages:        summarized,
+	}
+	if err := c.archiver(payload); err != nil {
+		runtimeLogger.warnf("agentsdk: compact archive callback failed: session=%s trigger=%s msgs=%d err=%v",
+			sessionID, trigger, len(summarized), err)
+	}
 }
 
 // effectiveLimit 是触发判断的安全输入窗口：整体 token 上限扣除输出预留与
@@ -127,7 +157,7 @@ func estimateToolTokens(tools []model.ToolDefinition) int {
 	return total
 }
 
-func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl model.Model, systemPrompt string, tools []model.ToolDefinition) (bool, error) {
+func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl model.Model, systemPrompt string, tools []model.ToolDefinition, sessionID string) (bool, error) {
 	if c == nil || hist == nil || !c.cfg.Enabled {
 		return false, nil
 	}
@@ -191,6 +221,8 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	out = append(out, compactSummaryMessage(summary))
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)
+	// 归档提交点：把被替换的原始区间（含工具消息）与边界元数据递给宿主。
+	c.notifyArchive(sessionID, CompactTriggerThreshold, snapshot[:cut], snapshot[cut:])
 	runtimeLogger.printf("[compact] executed: before=%d after=%d summaryChars=%d", len(snapshot), len(out), len(summary))
 	return true, nil
 }

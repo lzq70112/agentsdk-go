@@ -219,7 +219,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		WithMaxOutputSize(opts.MaxToolOutputSize)
 
 	hooks := newHookExecutor(opts, settings)
-	compactor := newCompactor(opts.AutoCompact, opts.TokenLimit)
+	compactor := newCompactor(opts.AutoCompact, opts.TokenLimit).withArchiver(opts.CompactArchiver)
 
 	tracer, err := newTracer(opts.OTEL)
 	if err != nil {

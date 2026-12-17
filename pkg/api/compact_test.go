@@ -58,7 +58,7 @@ func TestCompactorMaybeCompact(t *testing.T) {
 		t.Fatalf("expected compactor")
 	}
 	stub := &compactStubModel{resp: "summary"}
-	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil)
+	ok, err := comp.maybeCompact(context.Background(), hist, stub, "", nil, "")
 	if err != nil || !ok {
 		t.Fatalf("unexpected compact result ok=%v err=%v", ok, err)
 	}
@@ -100,7 +100,7 @@ func TestCompactorPreservesToolTransactionSpans(t *testing.T) {
 	hist.Append(message.Message{Role: "user", Content: "u2"})
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 2, Threshold: 0.1}, 1)
-	ok, err := comp.maybeCompact(context.Background(), hist, &compactStubModel{resp: "summary"}, "", nil)
+	ok, err := comp.maybeCompact(context.Background(), hist, &compactStubModel{resp: "summary"}, "", nil, "")
 	if err != nil || !ok {
 		t.Fatalf("maybeCompact ok=%v err=%v", ok, err)
 	}
@@ -159,7 +159,7 @@ func TestCompactorSummaryCarriesWrapper(t *testing.T) {
 	hist.Append(message.Message{Role: "user", Content: "two"})
 
 	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 1, Threshold: 0.1}, 1)
-	if ok, err := comp.maybeCompact(context.Background(), hist, &compactStubModel{resp: "<summary>keep this</summary>"}, "", nil); err != nil || !ok {
+	if ok, err := comp.maybeCompact(context.Background(), hist, &compactStubModel{resp: "<summary>keep this</summary>"}, "", nil, ""); err != nil || !ok {
 		t.Fatalf("maybeCompact ok=%v err=%v", ok, err)
 	}
 	msgs := hist.All()

@@ -250,6 +250,34 @@ func (fn ModelFactoryFunc) Model(ctx context.Context) (model.Model, error) {
 	return fn(ctx)
 }
 
+// 压缩归档触发方式：CompactTriggerThreshold 为水位达到阈值触发的主动压缩，
+// CompactTriggerReactive 为 prompt-too-long 触发的反应式压缩（含自动压缩未
+// 配置时的兜底路径）。
+const (
+	CompactTriggerThreshold = "threshold"
+	CompactTriggerReactive  = "reactive"
+)
+
+// CompactArchive 是压缩归档回调的载荷：一次压缩提交后，被替换出内存历史的
+// 原始消息切片与边界元数据。SDK 不接触磁盘——存哪里、怎么存全部由宿主决定。
+type CompactArchive struct {
+	// SessionID 是发生压缩的会话 ID。
+	SessionID string
+	// Trigger 是压缩触发方式：CompactTriggerThreshold 或 CompactTriggerReactive。
+	Trigger string
+	// SummarizedCount 是被摘要掉的消息条数（含工具消息）。
+	SummarizedCount int
+	// PreserveCount 是压缩提交后保留在内存历史的原始消息条数（不含摘要消息）。
+	PreserveCount int
+	// Messages 是被替换掉的原始消息切片（含工具消息），为独立克隆，宿主可
+	// 长期持有。
+	Messages []message.Message
+}
+
+// CompactArchiver 在压缩提交点被调用，把被替换的原始消息递给宿主归档。
+// 注入即开启；返回错误仅记日志、压缩照常提交，回合不受影响。
+type CompactArchiver func(CompactArchive) error
+
 // Options configures the unified SDK runtime.
 type Options struct {
 	EntryPoint        EntryPoint
@@ -364,8 +392,13 @@ type Options struct {
 	// Memory 配置 auto memory 子系统；nil = 默认启用并派生默认目录（仅一期
 	// 语义：常驻提示/召回/写守卫；后台抽取需宿主显式配置 Memory 才启用）。
 	// 见 MemoryOptions 与 docs/spec/2026-10-31-auto-memory.md。
-	Memory           *MemoryOptions
-	AutoCompact      CompactConfig
+	Memory      *MemoryOptions
+	AutoCompact CompactConfig
+	// CompactArchiver 在压缩提交点（内存历史被替换之后）接收被替换的原始消息
+	// 与边界元数据，供宿主在 SDK 之外落盘归档。SDK 不接触磁盘——存哪里、怎么
+	// 存全部由宿主决定。注入即开启；回调返回错误仅记日志、压缩照常提交；为
+	// nil 时不归档、行为与旧版一致。
+	CompactArchiver  CompactArchiver
 	OTEL             OTELConfig
 	LogDir           string // directory for runtime logs; empty disables file logging (typical: <ProjectRoot>/.agents/logs)
 	Verbose          bool   // when true, routine logs are also mirrored to stderr
@@ -473,6 +506,14 @@ func WithMaxSessions(n int) func(*Options) {
 func WithAutoCompact(config CompactConfig) func(*Options) {
 	return func(o *Options) {
 		o.AutoCompact = config
+	}
+}
+
+// WithCompactArchiver 注入压缩归档回调。注入即开启（CompactConfig 无开关字段）；
+// 传 nil 恢复默认（不归档，行为与未注入一致）。
+func WithCompactArchiver(fn CompactArchiver) func(*Options) {
+	return func(o *Options) {
+		o.CompactArchiver = fn
 	}
 }
 

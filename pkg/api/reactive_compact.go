@@ -16,7 +16,7 @@ func isPromptTooLongError(err error) bool {
 	return strings.Contains(msg, "prompt_too_long") || strings.Contains(msg, "http 413") || strings.Contains(msg, " 413")
 }
 
-func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, mdl model.Model) (bool, error) {
+func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, mdl model.Model, sessionID string) (bool, error) {
 	if c == nil || hist == nil || mdl == nil {
 		return false, nil
 	}
@@ -65,5 +65,8 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	out = append(out, compactSummaryMessage(summary))
 	out = append(out, snapshot[cut:]...)
 	hist.Replace(out)
+	// 归档提交点：反应式压缩与阈值压缩同语义，被替换的原始区间（含工具消息）
+	// 一并递给宿主。
+	c.notifyArchive(sessionID, CompactTriggerReactive, snapshot[:cut], snapshot[cut:])
 	return true, nil
 }

@@ -57,7 +57,7 @@ func TestCompactor_StripsToolIOFromCompressionInput(t *testing.T) {
 
 	c := newCompactor(CompactConfig{Enabled: true, Threshold: 0.01, PreserveCount: 2}, 1)
 	mdl := &recordingModel{}
-	did, err := c.maybeCompact(context.Background(), hist, mdl, "", nil)
+	did, err := c.maybeCompact(context.Background(), hist, mdl, "", nil, "")
 	if err != nil {
 		t.Fatalf("compact: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestCompactor_NilModelErrors(t *testing.T) {
 	hist.Append(message.Message{Role: "assistant", Content: strings.Repeat("a", 1200)})
 
 	c := newCompactor(CompactConfig{Enabled: true, Threshold: 0.01, PreserveCount: 1}, 1)
-	_, err := c.maybeCompact(context.Background(), hist, nil, "", nil)
+	_, err := c.maybeCompact(context.Background(), hist, nil, "", nil, "")
 	if err == nil {
 		t.Fatal("expected error")
 	}

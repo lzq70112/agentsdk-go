@@ -38,7 +38,7 @@ func (rt *Runtime) completeWithRecovery(ctx context.Context, mdl model.Model, re
 			if !reactiveRetried && isPromptTooLongError(err) {
 				reactiveRetried = true
 				if comp := rt.reactiveCompactor(); comp != nil && hist != nil {
-					if _, compactErr := comp.reactiveCompact(ctx, hist, mdl); compactErr != nil {
+					if _, compactErr := comp.reactiveCompact(ctx, hist, mdl, strings.TrimSpace(normalized.SessionID)); compactErr != nil {
 						return nil, compactErr
 					}
 					req.Messages = convertMessages(hist.All())
@@ -220,7 +220,9 @@ func (rt *Runtime) reactiveCompactor() *compactor {
 		cfg = rt.opts.AutoCompact
 	}
 	cfg.Enabled = true
-	return newCompactor(cfg, defaultTokenLimit(rt))
+	// 兜底构造的 compactor 同样要携带归档回调：prompt-too-long 兜底压缩
+	// （AutoCompact 未配置时）与阈值压缩走同一条归档通道。
+	return newCompactor(cfg, defaultTokenLimit(rt)).withArchiver(rt.opts.CompactArchiver)
 }
 
 func defaultTokenLimit(rt *Runtime) int {

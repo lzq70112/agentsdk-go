@@ -55,7 +55,7 @@ func TestCompactor_MicroCompactsOldMessagesBeforeLLMCompaction(t *testing.T) {
 		MicroPreserveCount: 2,
 	}, defaultClaudeContextLimit)
 
-	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil)
+	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, "")
 	if err != nil {
 		t.Fatalf("maybeCompact returned error: %v", err)
 	}
@@ -119,11 +119,11 @@ func TestCompactor_MicroCompactionIsIdempotent(t *testing.T) {
 		MicroPreserveCount: 2,
 	}, defaultClaudeContextLimit)
 
-	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil); err != nil || !did {
+	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, ""); err != nil || !did {
 		t.Fatalf("first maybeCompact did=%v err=%v", did, err)
 	}
 	first := hist.All()
-	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil); err != nil {
+	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, ""); err != nil {
 		t.Fatalf("second maybeCompact err=%v", err)
 	} else if did {
 		t.Fatal("expected second micro-compaction to be a no-op")
@@ -182,7 +182,7 @@ func TestCompactor_MicroCompactNeverCutsIntoCurrentTurn(t *testing.T) {
 		MicroPreserveCount: 2,
 	}, defaultClaudeContextLimit)
 
-	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil)
+	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, "")
 	if err != nil {
 		t.Fatalf("maybeCompact returned error: %v", err)
 	}

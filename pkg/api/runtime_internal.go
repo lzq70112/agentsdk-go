@@ -272,7 +272,7 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		}
 
 		if rt.compactor != nil {
-			if _, err := rt.compactor.maybeCompact(ctx, prep.history, mdl, systemPrompt, toolDefs); err != nil {
+			if _, err := rt.compactor.maybeCompact(ctx, prep.history, mdl, systemPrompt, toolDefs, strings.TrimSpace(prep.normalized.SessionID)); err != nil {
 				runErr = err
 				return last, err
 			}
