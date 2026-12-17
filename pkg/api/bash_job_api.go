@@ -39,6 +39,15 @@ func (rt *Runtime) StopSessionJobs(sessionID string) int {
 	return rt.bash.StopJobsBySession(sessionID)
 }
 
+// StopBashJob 终止会话名下指定的单个在跑 bash 后台任务，返回是否成功发起
+// 终止；不在册、不属于该会话或已结束时返回 false（Admin 悬浮条单任务取消用）。
+func (rt *Runtime) StopBashJob(sessionID, jobID string) bool {
+	if rt == nil || rt.bash == nil {
+		return false
+	}
+	return rt.bash.StopJob(sessionID, jobID)
+}
+
 // BashJobDoneEvent 是后台 bash job 终态通知的元数据快照（与工具层回调同构）。
 // 只带元数据不带输出正文——正文留在盘上，模型收到通知后经 job_output 按
 // cursor 读取，防大输出撑爆唤醒回合。

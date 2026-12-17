@@ -183,6 +183,25 @@ func (r *bashJobRegistry) stopBySession(sessionID string) int {
 	return stopped
 }
 
+// stopJob 终止指定会话名下的单个在跑 job：仅当 job 在册、归属该会话且仍在
+// 跑时发起终止并返回 true；不在册、不属于该会话或已结束时返回 false，上层
+// 据此提示"任务已结束"。
+func (r *bashJobRegistry) stopJob(sessionID, jobID string) bool {
+	r.mu.Lock()
+	job, ok := r.jobs[jobID]
+	var owned bool
+	if ok {
+		job.mu.Lock()
+		owned = job.sessionID == sessionID && job.status == bashJobRunning
+		job.mu.Unlock()
+	}
+	r.mu.Unlock()
+	if !ok || !owned {
+		return false
+	}
+	return job.stop()
+}
+
 func bashJobID() string {
 	var randBuf [4]byte
 	ts := time.Now().UnixNano()
@@ -370,6 +389,15 @@ func (b *BashTool) StopJobsBySession(sessionID string) int {
 		return 0
 	}
 	return b.jobs.stopBySession(sessionID)
+}
+
+// StopJob 终止指定会话名下的单个在跑后台 job，返回是否成功发起终止；不在册、
+// 不属于该会话或已结束时返回 false。
+func (b *BashTool) StopJob(sessionID, jobID string) bool {
+	if b == nil || b.jobs == nil {
+		return false
+	}
+	return b.jobs.stopJob(sessionID, jobID)
 }
 
 // BashJobDoneEvent 后台 job 终态通知的元数据快照。只带元数据不带输出正文
