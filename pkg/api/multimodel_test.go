@@ -129,16 +129,16 @@ func TestSelectModelForSubagent(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		mdl, tier := rt.selectModelForSubagent(tt.subagentType, tt.requestTier)
+		mdl, tier, _ := rt.selectTurnModel(tt.subagentType, tt.requestTier, "")
 		mock, ok := mdl.(*mockModel)
 		if !ok {
-			t.Fatalf("selectModelForSubagent(%q, %q) returned non-mockModel type", tt.subagentType, tt.requestTier)
+			t.Fatalf("selectTurnModel(%q, %q) returned non-mockModel type", tt.subagentType, tt.requestTier)
 		}
 		if mock.name != tt.expectedName {
-			t.Errorf("selectModelForSubagent(%q, %q) model = %q, want %q", tt.subagentType, tt.requestTier, mock.name, tt.expectedName)
+			t.Errorf("selectTurnModel(%q, %q) model = %q, want %q", tt.subagentType, tt.requestTier, mock.name, tt.expectedName)
 		}
 		if tier != tt.expectedTier {
-			t.Errorf("selectModelForSubagent(%q, %q) tier = %q, want %q", tt.subagentType, tt.requestTier, tier, tt.expectedTier)
+			t.Errorf("selectTurnModel(%q, %q) tier = %q, want %q", tt.subagentType, tt.requestTier, tier, tt.expectedTier)
 		}
 	}
 }
@@ -162,16 +162,16 @@ func TestSelectModelForSubagentCaseInsensitive(t *testing.T) {
 	// Test case insensitivity
 	tests := []string{"explore", "EXPLORE", "Explore", "  explore  "}
 	for _, input := range tests {
-		mdl, tier := rt.selectModelForSubagent(input, "")
+		mdl, tier, _ := rt.selectTurnModel(input, "", "")
 		mock, ok := mdl.(*mockModel)
 		if !ok {
-			t.Fatalf("selectModelForSubagent(%q) returned non-mockModel type", input)
+			t.Fatalf("selectTurnModel(%q) returned non-mockModel type", input)
 		}
 		if mock.name != "haiku" {
-			t.Errorf("selectModelForSubagent(%q) model = %q, want haiku (case insensitive)", input, mock.name)
+			t.Errorf("selectTurnModel(%q) model = %q, want haiku (case insensitive)", input, mock.name)
 		}
 		if tier != ModelTierLow {
-			t.Errorf("selectModelForSubagent(%q) tier = %q, want low", input, tier)
+			t.Errorf("selectTurnModel(%q) tier = %q, want low", input, tier)
 		}
 	}
 }
@@ -188,7 +188,7 @@ func TestSelectModelForSubagentNoPool(t *testing.T) {
 		},
 	}
 
-	mdl, tier := rt.selectModelForSubagent("explore", "")
+	mdl, tier, _ := rt.selectTurnModel("explore", "", "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -214,7 +214,7 @@ func TestSelectModelForSubagentNoMapping(t *testing.T) {
 		},
 	}
 
-	mdl, tier := rt.selectModelForSubagent("explore", "")
+	mdl, tier, _ := rt.selectTurnModel("explore", "", "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -248,9 +248,9 @@ func TestSelectModelForSubagentConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rt.selectModelForSubagent("explore", "")
-			rt.selectModelForSubagent("plan", "")
-			rt.selectModelForSubagent("", ModelTierLow)
+			rt.selectTurnModel("explore", "", "")
+			rt.selectTurnModel("plan", "", "")
+			rt.selectTurnModel("", ModelTierLow, "")
 		}()
 	}
 	wg.Wait()
@@ -286,7 +286,7 @@ func TestSelectModelForSubagentPoolTierMissing(t *testing.T) {
 		},
 	}
 
-	mdl, tier := rt.selectModelForSubagent("plan", "")
+	mdl, tier, _ := rt.selectTurnModel("plan", "", "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -316,7 +316,7 @@ func TestSelectModelForSubagentNilModelInPool(t *testing.T) {
 		},
 	}
 
-	mdl, tier := rt.selectModelForSubagent("explore", "")
+	mdl, tier, _ := rt.selectTurnModel("explore", "", "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -349,7 +349,7 @@ func TestSelectModelForSubagentRequestTierNilInPool(t *testing.T) {
 	}
 
 	// Request tier points to nil model, should check mapping next
-	mdl, tier := rt.selectModelForSubagent("explore", ModelTierHigh)
+	mdl, tier, _ := rt.selectTurnModel("explore", ModelTierHigh, "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -380,7 +380,7 @@ func TestSelectModelForSubagentEmptyInputs(t *testing.T) {
 		},
 	}
 
-	mdl, tier := rt.selectModelForSubagent("", "")
+	mdl, tier, _ := rt.selectTurnModel("", "", "")
 	mock, ok := mdl.(*mockModel)
 	if !ok {
 		t.Fatal("selectModelForSubagent returned non-mockModel type")
@@ -390,5 +390,62 @@ func TestSelectModelForSubagentEmptyInputs(t *testing.T) {
 	}
 	if tier != "" {
 		t.Errorf("tier should be empty with empty inputs, got %q", tier)
+	}
+}
+
+func TestSelectTurnModelNamedOverride(t *testing.T) {
+	defaultModel := &mockModel{name: "default"}
+	haiku := &mockModel{name: "haiku"}
+	big := &mockModel{name: "big"}
+
+	rt := &Runtime{
+		opts: Options{
+			Model: defaultModel,
+			ModelPool: map[ModelTier]model.Model{
+				ModelTierLow: haiku,
+			},
+			SubagentModelMapping: map[string]ModelTier{
+				"explore": ModelTierLow,
+			},
+			NamedModels: map[string]model.Model{
+				"GLM-4.6": big,
+			},
+		},
+	}
+
+	// 命名命中优先于档位与子代理映射，并回传名字供回合 ctx 传递。
+	mdl, tier, name := rt.selectTurnModel("explore", ModelTierLow, "GLM-4.6")
+	if mock, ok := mdl.(*mockModel); !ok || mock.name != "big" {
+		t.Errorf("named override model = %v, want big", mdl)
+	}
+	if tier != "" || name != "GLM-4.6" {
+		t.Errorf("named override returned tier=%q name=%q, want tier=\"\" name=\"GLM-4.6\"", tier, name)
+	}
+
+	// 名字两侧空白容忍。
+	mdl, _, name = rt.selectTurnModel("", "", "  GLM-4.6  ")
+	if mock, ok := mdl.(*mockModel); !ok || mock.name != "big" {
+		t.Errorf("named override (trimmed) model = %v, want big", mdl)
+	}
+	if name != "GLM-4.6" {
+		t.Errorf("trimmed name = %q, want GLM-4.6", name)
+	}
+
+	// 未注册名字：告警回落档位路径，不炸回合。
+	mdl, tier, name = rt.selectTurnModel("", ModelTierLow, "no-such-model")
+	if mock, ok := mdl.(*mockModel); !ok || mock.name != "haiku" {
+		t.Errorf("unknown name fallback model = %v, want haiku", mdl)
+	}
+	if tier != ModelTierLow || name != "" {
+		t.Errorf("unknown name fallback returned tier=%q name=%q, want tier=low name=\"\"", tier, name)
+	}
+
+	// 空名字：走既有档位/映射路径。
+	mdl, tier, name = rt.selectTurnModel("explore", "", "")
+	if mock, ok := mdl.(*mockModel); !ok || mock.name != "haiku" {
+		t.Errorf("empty name mapping model = %v, want haiku", mdl)
+	}
+	if tier != ModelTierLow || name != "" {
+		t.Errorf("empty name mapping returned tier=%q name=%q, want tier=low name=\"\"", tier, name)
 	}
 }

@@ -46,6 +46,30 @@ func TurnReasoningEffortFromContext(ctx context.Context) string {
 	return effort
 }
 
+// turnModelNameKey 是回合所选模型名的 ctx 键：runAgentWithMiddleware 在选模
+// 命中 NamedModels 时注入，子代理派发据此继承父会话所选模型（与档位继承
+// 同一机制脉络——采样/选模参数走回合 ctx，不改动工具与派发函数签名）。
+type turnModelNameKey string
+
+const turnModelNameCtxKey turnModelNameKey = "agentsdk.turn.modelName"
+
+// WithTurnModelName 把回合选用的模型名注入 ctx（NamedModels 的键）。
+func WithTurnModelName(ctx context.Context, name string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnModelNameCtxKey, strings.TrimSpace(name))
+}
+
+// TurnModelNameFromContext 返回当前回合选用的模型名；未注入返回空串（默认模型）。
+func TurnModelNameFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	name, _ := ctx.Value(turnModelNameCtxKey).(string)
+	return name
+}
+
 // WithToolSessionID injects the current session id into the context so that
 // custom tools (e.g. a subagent tool) can retrieve it via ToolSessionIDFromContext.
 func WithToolSessionID(ctx context.Context, sessionID string) context.Context {

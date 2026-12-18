@@ -100,9 +100,14 @@ func (rt *Runtime) runAgent(prep preparedRun) (runResult, error) {
 }
 
 func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware.Middleware) (runResult, error) {
-	// Select model based on request tier or subagent mapping
-	selectedModel, selectedTier := rt.selectModelForSubagent(prep.normalized.TargetSubagent, prep.normalized.Model)
+	// 选模：请求级命名/档位覆盖优先，其次子代理类型映射，最后默认模型
+	//（见 selectTurnModel）。选中的模型名随回合 ctx 下传（WithTurnModelName），
+	// 子代理派发据此继承会话所选模型。
+	selectedModel, selectedTier, selectedName := rt.selectTurnModel(prep.normalized.TargetSubagent, prep.normalized.Model, prep.normalized.ModelName)
 	_ = selectedTier
+	if selectedName != "" {
+		prep.ctx = WithTurnModelName(prep.ctx, selectedName)
+	}
 
 	// Determine cache enablement: request-level overrides global default
 	enableCache := rt.opts.DefaultEnableCache
@@ -629,34 +634,45 @@ func (rt *Runtime) executeSubagent(ctx context.Context, prompt string, activatio
 	return &res, prompt, nil
 }
 
-// selectModelForSubagent returns the appropriate model for the given subagent type.
-// Priority: 1) Request.Model override, 2) SubagentModelMapping, 3) default Model.
-// Returns the selected model and the tier used (empty string if default).
-func (rt *Runtime) selectModelForSubagent(subagentType string, requestTier ModelTier) (model.Model, ModelTier) {
+// selectTurnModel 返回本回合应使用的模型实例（主对话回合与子代理回合共用）。
+// 优先级：1) Request.ModelName 命名覆盖（会话级模型选择的机制基础，名字来自
+// Options.NamedModels），2) Request.Model 档位覆盖，3) SubagentModelMapping
+// 按子代理类型映射，4) 默认 Model。返回选中的模型、档位与名字——名字仅在
+// 命名路径命中时非空，供回合 ctx 传递、子代理派发继承。
+func (rt *Runtime) selectTurnModel(subagentType string, requestTier ModelTier, requestName string) (model.Model, ModelTier, string) {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 
-	// Priority 1: Request-level override (方案 C)
+	// Priority 1: 命名模型覆盖（会话级模型选择）。名字未注册时告警回落，
+	// 不让配置漂移（模型被删/改名）炸掉在途会话的回合。
+	if name := strings.TrimSpace(requestName); name != "" {
+		if m, ok := rt.opts.NamedModels[name]; ok && m != nil {
+			return m, "", name
+		}
+		runtimeLogger.warnf("[api] 请求模型 %q 未在 NamedModels 注册，回落默认选模 (subagent=%q tier=%q)", name, subagentType, requestTier)
+	}
+
+	// Priority 2: Request-level tier override (方案 C)
 	if requestTier != "" {
 		if m, ok := rt.opts.ModelPool[requestTier]; ok && m != nil {
-			return m, requestTier
+			return m, requestTier, ""
 		}
 	}
 
-	// Priority 2: Subagent type mapping (方案 A)
+	// Priority 3: Subagent type mapping (方案 A)
 	if rt.opts.SubagentModelMapping != nil {
 		canonical := strings.ToLower(strings.TrimSpace(subagentType))
 		if tier, ok := rt.opts.SubagentModelMapping[canonical]; ok {
 			if rt.opts.ModelPool != nil {
 				if m, ok := rt.opts.ModelPool[tier]; ok && m != nil {
-					return m, tier
+					return m, tier, ""
 				}
 			}
 		}
 	}
 
-	// Priority 3: Default model
-	return rt.opts.Model, ""
+	// Priority 4: Default model
+	return rt.opts.Model, "", ""
 }
 
 func (rt *Runtime) newTrimmer() *message.Trimmer {

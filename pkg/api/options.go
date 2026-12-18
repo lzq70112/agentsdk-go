@@ -300,6 +300,12 @@ type Options struct {
 	ModelPool            map[ModelTier]model.Model
 	SubagentModelMapping map[string]ModelTier
 
+	// NamedModels 按名字注册可选模型（宿主在 New 前为每个配置条目构建好
+	// 实例）。回合请求经 Request.ModelName 按名选用——会话级模型选择的机制
+	// 基础：模型名是请求级参数（业界惯例），实例池启动时固化、切换零重启。
+	// 名字匹配大小写敏感（宿主保证配置清单内名字唯一）。
+	NamedModels map[string]model.Model
+
 	DefaultEnableCache bool
 
 	SystemPrompt        string
@@ -431,13 +437,17 @@ func DefaultSubagentDefinitions() []subagents.Definition {
 }
 
 type Request struct {
-	Prompt            string
-	ContentBlocks     []model.ContentBlock // Multimodal content; when non-empty, used alongside Prompt
-	Mode              ModeContext
-	SessionID         string
-	RequestID         string    `json:"request_id,omitempty"` // Auto-generated UUID or user-provided
-	Model             ModelTier // Optional: override model tier for this request
-	EnablePromptCache *bool     // Optional: enable prompt caching (nil uses global default)
+	Prompt        string
+	ContentBlocks []model.ContentBlock // Multimodal content; when non-empty, used alongside Prompt
+	Mode          ModeContext
+	SessionID     string
+	RequestID     string    `json:"request_id,omitempty"` // Auto-generated UUID or user-provided
+	Model         ModelTier // Optional: override model tier for this request
+	// ModelName 按名字选用 NamedModels 中注册的模型（优先于 Model 档位）；
+	// 空串或名字未注册时回落默认选模路径（tier → 子代理映射 → 默认模型）。
+	// 宿主用它实现会话级模型选择：会话侧车存名字，每回合现读随请求下发。
+	ModelName         string
+	EnablePromptCache *bool // Optional: enable prompt caching (nil uses global default)
 	// ReasoningEffort 是本回合的推理力度档位（low/medium/high；空 = 模型默认）。
 	// 经 model.Request 透传为 OpenAI 兼容请求体的 reasoning_effort 采样参数——
 	// 不进 messages/system/tools，切换档位不改变请求前缀，KV/prompt cache
@@ -720,6 +730,9 @@ func (o Options) frozen() Options {
 	if len(o.SubagentModelMapping) > 0 {
 		o.SubagentModelMapping = maps.Clone(o.SubagentModelMapping)
 	}
+	if len(o.NamedModels) > 0 {
+		o.NamedModels = maps.Clone(o.NamedModels)
+	}
 
 	return o
 }
@@ -873,6 +886,16 @@ func WithSubagentModelMapping(mapping map[string]ModelTier) func(*Options) {
 	return func(o *Options) {
 		if mapping != nil {
 			o.SubagentModelMapping = mapping
+		}
+	}
+}
+
+// WithNamedModels 注册按名字选用的模型池（Request.ModelName 消费）。
+// 宿主为每个配置条目构建 model.Model 实例后传入；nil 不覆盖已有注册。
+func WithNamedModels(models map[string]model.Model) func(*Options) {
+	return func(o *Options) {
+		if models != nil {
+			o.NamedModels = models
 		}
 	}
 }
