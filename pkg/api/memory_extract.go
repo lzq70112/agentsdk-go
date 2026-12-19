@@ -30,9 +30,10 @@ var memoryTypeGuidePrompt string
 
 // 抽取子系统常量。
 const (
-	// memoryExtractMaxIterations 是抽取子代理的回合预算。原值 5（comate
+	// memoryExtractMaxIterations 是抽取子代理的回合预算兜底。原值 5（comate
 	// max_turns=5）：抽取常需多轮 write 落盘多条记忆，5 轮打满即整批丢失
-	// （失败后游标照推不重试），放宽到 12。
+	// （失败后游标照推不重试），放宽到 12。预算跟随宿主配置
+	//（Options.MaxIterations），仅宿主未配置（0）时回落本值。
 	memoryExtractMaxIterations = 12
 	// memoryStateFileName 是游标状态文件的旧名（共享桶上线前游标随桶唯一）：
 	// 仅作读回退——升级后游标恒写新名（带会话后缀，共享桶下多会话互不推进
@@ -305,7 +306,19 @@ func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Me
 	// 子回合也就不会再触发抽取。
 	sub.Memory = &MemoryOptions{Enabled: boolValuePtr(false)}
 	sub.EnabledBuiltinTools = memoryExtractToolWhitelist()
-	sub.MaxIterations = memoryExtractMaxIterations
+	// 工具彻底收敛（同 dream）：EnabledBuiltinTools 白名单只作用 SDK 内置工具，
+	// 宿主 CustomTools/MCP/插件工具整体继承会让子代理背着全套无关工具跑，放大
+	// 单迭代输入并分散模型注意力。抽取只需 read/write/glob/grep 四件套。
+	sub.CustomTools = nil
+	sub.MCPServers = nil
+	sub.DisabledMCP = nil
+	sub.PluginsDir = ""
+	sub.Plugins = nil
+	// 迭代预算跟随宿主配置（同 dream）：>0 原样继承，0 回落兜底——runtime 对
+	// MaxIterations<=0 视为不限次，后台子代理不能不限。
+	if sub.MaxIterations <= 0 {
+		sub.MaxIterations = memoryExtractMaxIterations
+	}
 	sub.SystemPrompt = extractPrompt
 	sub.HistoryLoader = func(string) ([]message.Message, error) {
 		return message.CloneMessages(history), nil

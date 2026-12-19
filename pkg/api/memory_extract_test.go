@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/lzq70112/agentsdk-go/pkg/model"
+	"github.com/lzq70112/agentsdk-go/pkg/plugin"
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 func TestMemoryExtractGuardStrictMode(t *testing.T) {
@@ -150,6 +152,51 @@ func TestMemorySubOptionsDropCompactArchiver(t *testing.T) {
 	dreamOpts := rt.memory.dreamer.buildSubOptions(t.TempDir(), "dream prompt")
 	if dreamOpts.CompactArchiver != nil {
 		t.Fatal("dream sub options must not inherit the compact archiver callback")
+	}
+}
+
+// TestMemorySubOptionsToolAndBudget 锁后台记忆子代理的两个资源收敛契约：
+// ①工具彻底收敛——EnabledBuiltinTools 白名单只作用 SDK 内置工具，宿主注入的
+// CustomTools/MCP/插件若随 Options 整体继承，dream/extract 子代理会背着全套
+// 无关工具跑（生产实测 tools=72、单迭代 inputTokens 5-9 万，是预算全灭根因
+// 之一）；②迭代预算跟随宿主配置——宿主显式配置 MaxIterations（>0）原样继承，
+// 未配置（0）回落各自兜底常量：runtime 对 MaxIterations<=0 视为不限次，后台
+// 子代理不能不限。
+func TestMemorySubOptionsToolAndBudget(t *testing.T) {
+	rt := &Runtime{memory: newTestMemoryRuntime(t.TempDir())}
+	rt.opts.CustomTools = []tool.Tool{&namedTool{name: "host-custom"}}
+	rt.opts.MCPServers = []string{"context7"}
+	rt.opts.DisabledMCP = []string{"context7"}
+	rt.opts.PluginsDir = t.TempDir()
+	rt.opts.Plugins = []plugin.Plugin{{}}
+	rt.memory.initExtractor(rt)
+	rt.memory.initDreamer(rt)
+
+	extractOpts := rt.memory.extractor.buildSubOptions("sess", nil, "extract prompt")
+	if len(extractOpts.CustomTools) != 0 || len(extractOpts.MCPServers) != 0 ||
+		len(extractOpts.DisabledMCP) != 0 || extractOpts.PluginsDir != "" || len(extractOpts.Plugins) != 0 {
+		t.Fatal("extract sub options must not inherit host custom/MCP/plugin tools")
+	}
+	if extractOpts.MaxIterations != memoryExtractMaxIterations {
+		t.Fatalf("extract budget = %d, want fallback %d", extractOpts.MaxIterations, memoryExtractMaxIterations)
+	}
+
+	dreamOpts := rt.memory.dreamer.buildSubOptions(t.TempDir(), "dream prompt")
+	if len(dreamOpts.CustomTools) != 0 || len(dreamOpts.MCPServers) != 0 ||
+		len(dreamOpts.DisabledMCP) != 0 || dreamOpts.PluginsDir != "" || len(dreamOpts.Plugins) != 0 {
+		t.Fatal("dream sub options must not inherit host custom/MCP/plugin tools")
+	}
+	if dreamOpts.MaxIterations != memoryDreamMaxIterations {
+		t.Fatalf("dream budget = %d, want fallback %d", dreamOpts.MaxIterations, memoryDreamMaxIterations)
+	}
+
+	// 宿主显式配置预算时原样继承（「跟着配置走」：config.yaml agent.max_iterations）。
+	rt.opts.MaxIterations = 300
+	if got := rt.memory.extractor.buildSubOptions("sess", nil, "extract prompt").MaxIterations; got != 300 {
+		t.Fatalf("extract budget = %d, want host-configured 300", got)
+	}
+	if got := rt.memory.dreamer.buildSubOptions(t.TempDir(), "dream prompt").MaxIterations; got != 300 {
+		t.Fatalf("dream budget = %d, want host-configured 300", got)
 	}
 }
 

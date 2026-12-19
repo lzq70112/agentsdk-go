@@ -30,7 +30,8 @@ const (
 	memoryDreamLockFileName  = ".memory_dream.lock"
 	// memoryDreamMinFiles 是发起整理的最少主题文件数：单文件无合并对象。
 	memoryDreamMinFiles = 2
-	// memoryDreamMaxIterations 是整理子代理的回合预算（对齐抽取子代理）。
+	// memoryDreamMaxIterations 是整理子代理的回合预算兜底（对齐抽取子代理）：
+	// 预算跟随宿主配置（Options.MaxIterations），仅宿主未配置（0）时回落本值。
 	memoryDreamMaxIterations = 12
 	// memoryDreamTools 是整理子代理的工具白名单：与抽取同款，无 bash、无 edit
 	//（记忆文件更新统一走"一次整读 → write 整文件覆盖"）。
@@ -283,7 +284,21 @@ func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
 	sub := d.rt.opts
 	sub.Memory = &MemoryOptions{Enabled: boolValuePtr(false)}
 	sub.EnabledBuiltinTools = strings.Split(memoryDreamTools, ",")
-	sub.MaxIterations = memoryDreamMaxIterations
+	// 工具彻底收敛：EnabledBuiltinTools 白名单只作用 SDK 内置工具，宿主注入的
+	// CustomTools/MCP/插件工具若随 Options 整体继承，子代理会背着全套无关工具
+	// 跑（生产实测 tools=72、单迭代 inputTokens 5-9 万），既放大成本又分散模型
+	// 注意力。整理只需 read/write/glob/grep 四件套。
+	sub.CustomTools = nil
+	sub.MCPServers = nil
+	sub.DisabledMCP = nil
+	sub.PluginsDir = ""
+	sub.Plugins = nil
+	// 迭代预算跟随宿主配置（Options.MaxIterations）：宿主显式配置（>0）原样
+	// 继承；未配置（0）回落固定兜底——runtime 对 MaxIterations<=0 视为不限次，
+	// 后台子代理不能不限。
+	if sub.MaxIterations <= 0 {
+		sub.MaxIterations = memoryDreamMaxIterations
+	}
 	sub.SystemPrompt = dreamPrompt
 	sub.HistoryLoader = func(string) ([]message.Message, error) { return nil, nil }
 	sub.subagentDisabled = true
