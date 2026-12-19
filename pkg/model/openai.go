@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sort"
@@ -156,6 +157,12 @@ func (m *openaiModel) CompleteStream(ctx context.Context, req Request, cb Stream
 
 	recordModelRequest(ctx, req)
 
+	// 流截断防护：SSE 数据中间的连接断开在 openai-go 侧表现为正常结束
+	// （[DONE] 标记不导出，Err 为 nil），只能以 finish_reason 缺失判异常。
+	// 首次判异常触发重试（链路恢复即自愈）；若重试仍无 finish_reason，则
+	// 视为该网关的规范缺失而放行——避免从不回 finish_reason 的兼容网关
+	// 被重试打满误杀。截断重试期间 cb 会重复收到上一尝试的 delta 增量。
+	truncationSeen := false
 	return m.doWithRetry(ctx, func(ctx context.Context) error {
 		params := m.buildParams(req)
 
@@ -248,6 +255,14 @@ func (m *openaiModel) CompleteStream(ctx context.Context, req Request, cb Stream
 
 		if err := stream.Err(); err != nil {
 			return err
+		}
+
+		if finishReason == "" {
+			if !truncationSeen {
+				truncationSeen = true
+				return errors.New("openai: stream ended without finish_reason (likely dropped mid-stream)")
+			}
+			// 第二次仍无 finish_reason：放行（fail-open），不再重试。
 		}
 
 		// Emit completed tool calls in order (sort by index to preserve order)
@@ -365,8 +380,14 @@ func (m *openaiModel) doWithRetry(ctx context.Context, fn func(context.Context) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !isOpenAIRetryable(err) || attempts >= m.maxRetries {
+		if !isOpenAIRetryable(err) {
 			return err
+		}
+		if attempts >= m.maxRetries {
+			// 可重试错误打满预算：错误文本带上实际尝试次数（宿主/前端据此
+			// 提示「已自动重试仍未恢复」）；%w 保持错误链，上层 errors.As
+			// 对 *openai.Error 的判定不受影响。
+			return fmt.Errorf("model request failed after %d attempts: %w", attempts+1, err)
 		}
 		attempts++
 		backoff := time.Duration(attempts*attempts) * 100 * time.Millisecond
