@@ -14,6 +14,9 @@ type BashJobInfo struct {
 	Command string
 	// StartedAt 是启动时间。
 	StartedAt time.Time
+	// Pid 是任务子进程 PID（0 表示未知：进程尚未起跑或启动失败）。宿主对
+	// 服务重启遗留的任务做孤儿进程存活探测的数据源。
+	Pid int
 }
 
 // SessionRunningJobs 返回会话名下仍在运行的 bash 后台任务快照。job 归属
@@ -25,7 +28,7 @@ func (rt *Runtime) SessionRunningJobs(sessionID string) []BashJobInfo {
 	jobs := rt.bash.RunningJobsBySession(sessionID)
 	out := make([]BashJobInfo, 0, len(jobs))
 	for _, j := range jobs {
-		out = append(out, BashJobInfo{ID: j.ID, Command: j.Command, StartedAt: j.StartedAt})
+		out = append(out, BashJobInfo{ID: j.ID, Command: j.Command, StartedAt: j.StartedAt, Pid: j.Pid})
 	}
 	return out
 }

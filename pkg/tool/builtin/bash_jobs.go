@@ -44,6 +44,10 @@ type bashJob struct {
 	startedAt  time.Time
 	sessionID  string // 发起回合的会话 ID（bashSessionID(ctx)）；按会话盘点/终止后台 job 的归属依据
 
+	// pid 是任务子进程 PID：cmd.Start 成功瞬间在 mu 下写入，0 表示尚未起跑
+	// 或启动失败。宿主（Admin 侧）对重启遗留任务做孤儿进程存活探测的数据源。
+	pid int
+
 	cancel context.CancelFunc
 	done   chan struct{}
 
@@ -311,7 +315,15 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 
 		stopWatch := watchFileLimit(jobCtx, []*os.File{file}, func() { _ = bashKillProcessTree(cmd.Process) }, limit, &job.overflow)
 		start := time.Now()
-		runErr := cmd.Run()
+		// Start/Wait 拆分与 cmd.Run() 等价（Cancel/WaitDelay 语义不变），只为
+		// 在进程起跑瞬间把 PID 记入 job 供宿主探测失联孤儿进程。
+		runErr := cmd.Start()
+		if runErr == nil {
+			job.mu.Lock()
+			job.pid = cmd.Process.Pid
+			job.mu.Unlock()
+			runErr = cmd.Wait()
+		}
 		stopWatch()
 		duration := time.Since(start)
 
@@ -367,6 +379,8 @@ type BashJobInfo struct {
 	ID        string
 	Command   string
 	StartedAt time.Time
+	// Pid 是任务子进程 PID（0 表示未知：进程尚未起跑或启动失败）。
+	Pid int
 }
 
 // RunningJobsBySession 返回指定会话名下仍在运行的后台 job 快照。
@@ -377,7 +391,10 @@ func (b *BashTool) RunningJobsBySession(sessionID string) []BashJobInfo {
 	jobs := b.jobs.runningJobsBySession(sessionID)
 	out := make([]BashJobInfo, 0, len(jobs))
 	for _, j := range jobs {
-		out = append(out, BashJobInfo{ID: j.id, Command: j.command, StartedAt: j.startedAt})
+		j.mu.Lock()
+		pid := j.pid
+		j.mu.Unlock()
+		out = append(out, BashJobInfo{ID: j.id, Command: j.command, StartedAt: j.startedAt, Pid: pid})
 	}
 	return out
 }
