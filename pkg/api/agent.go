@@ -208,11 +208,11 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	mcpServers := collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins))
-	if listing := buildMCPInstructionsListing(mcpServers); listing != "" {
+	// 先连接再构建说明清单：单个 MCP 连接失败只降级跳过（不炸 New），清单
+	// 按实际连通名单生成，避免模型看到配了却不可用的工具面。
+	connectedMCPServers := registerMCPServers(ctx, registry, sbox, mcpServers)
+	if listing := buildMCPInstructionsListing(connectedMCPServers); listing != "" {
 		builder.AddSection(SystemPromptSectionMCPInstructions, listing, SystemPromptPriorityMCPInstructions)
-	}
-	if err := registerMCPServers(ctx, registry, sbox, mcpServers); err != nil {
-		return nil, err
 	}
 	executor := tool.NewExecutor(registry, sbox).
 		WithOutputPersister(tool.NewOutputPersister()).

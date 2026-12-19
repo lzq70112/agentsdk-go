@@ -20,6 +20,10 @@ type SettingsLoader struct {
 	ProjectRoot      string
 	RuntimeOverrides *Settings
 	FS               *FS
+	// Verbose 控制 layer 解析过程的 info 级日志（applying/skipped/not
+	// found）。加载每次 New 都会发生且命中失败属常态，默认关闭防刷屏；
+	// 真正的加载错误不受此开关影响，始终经 error 返回。
+	Verbose bool
 }
 
 // Load resolves and merges settings across all layers.
@@ -69,13 +73,15 @@ func (l *SettingsLoader) Load() (*Settings, error) {
 	}
 
 	for _, layer := range layers {
-		if err := applySettingsLayerCandidates(&merged, layer.name, layer.paths, l.FS); err != nil {
+		if err := applySettingsLayerCandidates(&merged, layer.name, layer.paths, l.FS, l.Verbose); err != nil {
 			return nil, err
 		}
 	}
 
 	if l.RuntimeOverrides != nil {
-		log.Printf("settings: applying runtime overrides")
+		if l.Verbose {
+			log.Printf("settings: applying runtime overrides")
+		}
 		if next := MergeSettings(&merged, l.RuntimeOverrides); next != nil {
 			merged = *next
 		}
@@ -141,7 +147,7 @@ func loadJSONFile(path string, filesystem *FS) (*Settings, error) {
 	return &s, nil
 }
 
-func applySettingsLayerCandidates(dst *Settings, name string, paths []string, filesystem *FS) error {
+func applySettingsLayerCandidates(dst *Settings, name string, paths []string, filesystem *FS, verbose bool) error {
 	nonEmpty := 0
 	for _, path := range paths {
 		if strings.TrimSpace(path) == "" {
@@ -156,7 +162,9 @@ func applySettingsLayerCandidates(dst *Settings, name string, paths []string, fi
 			continue
 		}
 
-		log.Printf("settings: applying %s layer from %s", name, path)
+		if verbose {
+			log.Printf("settings: applying %s layer from %s", name, path)
+		}
 		if next := MergeSettings(dst, cfg); next != nil {
 			*dst = *next
 		}
@@ -164,15 +172,19 @@ func applySettingsLayerCandidates(dst *Settings, name string, paths []string, fi
 	}
 
 	if nonEmpty == 0 {
-		log.Printf("settings: %s layer skipped (no path)", name)
+		if verbose {
+			log.Printf("settings: %s layer skipped (no path)", name)
+		}
 		return nil
 	}
 
-	log.Printf("settings: %s layer not found", name)
+	if verbose {
+		log.Printf("settings: %s layer not found", name)
+	}
 	return nil
 }
 
 // applySettingsLayer is kept for internal tests that target edge branches.
 func applySettingsLayer(dst *Settings, name, path string, filesystem *FS) error {
-	return applySettingsLayerCandidates(dst, name, []string{path}, filesystem)
+	return applySettingsLayerCandidates(dst, name, []string{path}, filesystem, true)
 }

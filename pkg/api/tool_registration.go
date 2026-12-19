@@ -255,7 +255,13 @@ func effectiveEntryPoint(opts Options) EntryPoint {
 	return entry
 }
 
-func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *sandbox.Manager, servers []mcpServer) error {
+// registerMCPServers 逐个注册 MCP server，返回实际连通的名单。单个 server
+// 连接失败或被沙箱拒绝只告警跳过，不阻断 Runtime 创建——此前任一 MCP 失败
+// 会让 New() 整体报错、宿主进程退出（stdio 型冷启动超时即炸），是单点故障。
+// 连接失败的 server 也不进系统提示的 MCP 说明清单，避免模型调用不存在的
+// 工具面；子代理后续 spawn 时会经池自然重试补连。
+func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *sandbox.Manager, servers []mcpServer) []mcpServer {
+	connected := make([]mcpServer, 0, len(servers))
 	for _, server := range servers {
 		spec := server.Spec
 		name := server.Name
@@ -264,7 +270,7 @@ func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *s
 		}
 		if err := enforceSandboxHost(manager, spec); err != nil {
 			runtimeLogger.warnf("[mcp] name=%s spec=%s denied by sandbox: %v", name, spec, err)
-			return err
+			continue
 		}
 		opts := tool.MCPServerOptions{
 			Headers:       server.Headers,
@@ -288,11 +294,12 @@ func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *s
 		if err != nil {
 			runtimeLogger.warnf("[mcp] name=%s spec=%s timeout=%s toolTimeout=%s headers=%d register failed: %v",
 				name, spec, opts.Timeout, opts.ToolTimeout, len(opts.Headers), err)
-			return fmt.Errorf("api: register MCP %s: %w", spec, err)
+			continue
 		}
 		runtimeLogger.printf("[mcp] name=%s spec=%s registered", name, spec)
+		connected = append(connected, server)
 	}
-	return nil
+	return connected
 }
 
 func hasMCPServerOptions(opts tool.MCPServerOptions) bool {

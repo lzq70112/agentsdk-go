@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -396,4 +398,35 @@ func TestSettingsLoader_ProjectOverridesGlobal(t *testing.T) {
 
 	got := loadSettings(t, projectRoot, nil)
 	require.Equal(t, "project", got.Model)
+}
+
+// Verbose=false（默认）时 layer 解析的 info 日志全部静默——每次 New（含子
+// 代理 spawn）都会加载 settings，not found 属常态，不该刷 stderr；Verbose=true
+// 时日志恢复。加载错误不受开关影响（其余测试已覆盖错误路径仍返回）。
+func TestSettingsLoader_VerboseGatesLayerLogs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	projectRoot, projectPath, _ := newIsolatedPaths(t)
+	writeSettingsFile(t, projectPath, Settings{Model: "project"})
+
+	captureLoad := func(verbose bool) string {
+		t.Helper()
+		var buf bytes.Buffer
+		orig := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(orig)
+		loader := SettingsLoader{ProjectRoot: projectRoot, RuntimeOverrides: &Settings{Model: "runtime"}, Verbose: verbose}
+		_, err := loader.Load()
+		require.NoError(t, err)
+		return buf.String()
+	}
+
+	silent := captureLoad(false)
+	require.NotContains(t, silent, "settings: ")
+
+	verbose := captureLoad(true)
+	require.Contains(t, verbose, "settings: applying project layer")
+	require.Contains(t, verbose, "settings: global layer not found")
+	require.Contains(t, verbose, "settings: applying runtime overrides")
 }

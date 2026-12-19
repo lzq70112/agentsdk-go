@@ -22,11 +22,22 @@ func TestNewMCPClientWithOptionsDefaultPath(t *testing.T) {
 	})
 	defer restore()
 
+	// 默认实现走进程级会话池：acquire 后必须按引用归还，直关会在池里留下
+	// 已关闭的脏条目，污染后续同 key 的 acquire。
 	session, err := newMCPClientWithOptions(context.Background(), "fake", MCPServerOptions{}, nil)
 	if err != nil || session == nil {
 		t.Fatalf("expected session, got %v", err)
 	}
-	_ = session.Close()
+	key := poolKeyIfPooled("fake", MCPServerOptions{}, session)
+	if key == "" {
+		t.Fatalf("expected default dialer session to be pool-tracked")
+	}
+	if err := releaseMCPSession(key, session); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if !server.Closed() {
+		t.Fatalf("expected session closed after refcnt reached zero")
+	}
 }
 
 func TestRegisterMCPServerInitializeResultMissing(t *testing.T) {

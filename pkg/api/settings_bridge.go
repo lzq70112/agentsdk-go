@@ -22,6 +22,9 @@ func loadSettings(opts Options) (*config.Settings, error) {
 		loader = &clone
 	}
 	loader.FS = opts.fsLayer
+	// layer 解析日志跟随 Runtime 的 Verbose 开关：每次 New（含子代理 spawn）
+	// 都会加载 settings，not found 属常态，非 Verbose 运行不刷 stderr。
+	loader.Verbose = opts.Verbose
 
 	if opts.SettingsOverrides != nil {
 		loader.RuntimeOverrides = config.MergeSettings(loader.RuntimeOverrides, opts.SettingsOverrides)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
@@ -289,7 +290,7 @@ func TestRuntimeToolExecutor_PropagatesOutputRef(t *testing.T) {
 	}
 }
 
-func TestNewRejectsDisallowedMCPServer(t *testing.T) {
+func TestNewDegradesDisallowedMCPServer(t *testing.T) {
 	root := newClaudeProject(t)
 	mdl := &stubModel{responses: []*model.Response{{Message: model.Message{Role: "assistant", Content: "ok"}}}}
 	opts := Options{
@@ -298,8 +299,18 @@ func TestNewRejectsDisallowedMCPServer(t *testing.T) {
 		Sandbox:     SandboxOptions{NetworkAllow: []string{"allowed.example"}},
 		MCPServers:  []string{"http://bad.example"},
 	}
-	if _, err := New(context.Background(), opts); err == nil {
-		t.Fatal("expected MCP host guard error")
+	// 沙箱拒绝的 MCP server 降级跳过：New 不再整体失败（旧行为是返回 host
+	// guard error 炸掉 Runtime），server 既不注册也不进 MCP 说明清单。
+	rt, err := New(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("expected degraded New (denied MCP server skipped), got error: %v", err)
+	}
+	defer rt.Close()
+	if servers := rt.ListMCPServers(); len(servers) != 0 {
+		t.Fatalf("expected denied MCP server to be skipped, got %+v", servers)
+	}
+	if strings.Contains(rt.GetSystemPrompt(), "bad.example") {
+		t.Fatalf("expected denied server excluded from MCP instructions listing")
 	}
 }
 

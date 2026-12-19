@@ -27,8 +27,12 @@ type Registry struct {
 
 type mcpListChangedHandler = func(context.Context, *mcp.ClientSession)
 
+// 默认实现走进程级会话池：同一 (spec, options) 全进程只建一条连接，主
+// Runtime 与子 Runtime 的 spawn 共享（见 mcp_pool.go）。测试经替换本变量
+// 注入 stub——stub 会话不入池，池化语义对其透明（release 兜底直关）。
 var newMCPClient = func(ctx context.Context, spec string, handler mcpListChangedHandler) (*mcp.ClientSession, error) {
-	return connectMCPClientWithOptions(ctx, spec, MCPServerOptions{}, handler)
+	session, _, err := acquireMCPSession(ctx, spec, MCPServerOptions{}, handler)
+	return session, err
 }
 
 var buildMCPTransport = mcp.BuildSessionTransport //nolint:staticcheck // TODO: migrate to ConnectSession
@@ -51,7 +55,8 @@ type MCPServerInfo struct {
 }
 
 var newMCPClientWithOptions = func(ctx context.Context, spec string, opts MCPServerOptions, handler mcpListChangedHandler) (*mcp.ClientSession, error) {
-	return connectMCPClientWithOptions(ctx, spec, opts, handler)
+	session, _, err := acquireMCPSession(ctx, spec, opts, handler)
+	return session, err
 }
 
 // NewRegistry creates a registry backed by the default validator.
@@ -162,7 +167,8 @@ func (r *Registry) RegisterMCPServer(ctx context.Context, serverPath, serverName
 	success := false
 	defer func() {
 		if !success {
-			_ = session.Close()
+			// 会话来自池（或测试 stub）：池化会话按引用归还，stub 走兜底直关。
+			_ = releaseMCPSession(mcpPoolKey(serverPath, MCPServerOptions{}), session)
 		}
 	}()
 
@@ -227,7 +233,8 @@ func (r *Registry) RegisterMCPServerWithOptions(ctx context.Context, serverPath,
 	success := false
 	defer func() {
 		if !success {
-			_ = session.Close()
+			// 会话来自池（或测试 stub）：池化会话按引用归还，stub 走兜底直关。
+			_ = releaseMCPSession(mcpPoolKey(serverPath, opts), session)
 		}
 	}()
 
@@ -273,10 +280,7 @@ func (r *Registry) Close() {
 	r.mu.Unlock()
 
 	for _, info := range sessions {
-		if info == nil || info.session == nil {
-			continue
-		}
-		if err := info.session.Close(); err != nil {
+		if err := closeMCPSessionInfo(info); err != nil {
 			log.Printf("tool registry: close MCP session: %v", err)
 		}
 	}
@@ -331,7 +335,7 @@ func (r *Registry) RemoveMCPServer(serverID string) error {
 	r.mu.Unlock()
 
 	if info.session != nil {
-		_ = info.session.Close()
+		_ = closeMCPSessionInfo(info)
 	}
 	return nil
 }
@@ -432,6 +436,21 @@ type mcpSessionInfo struct {
 	session    *mcp.ClientSession
 	toolNames  map[string]struct{}
 	opts       MCPServerOptions
+	// poolKey 非空表示会话来自进程级会话池，关闭时按引用归还而非直关
+	// （测试注入的 stub 等非池化会话保持空串 → 直关语义）。
+	poolKey string
+}
+
+// closeMCPSessionInfo 释放一条已登记的 MCP 会话：池化会话走引用计数归还，
+// 非池化会话直关。
+func closeMCPSessionInfo(info *mcpSessionInfo) error {
+	if info == nil || info.session == nil {
+		return nil
+	}
+	if info.poolKey != "" {
+		return releaseMCPSession(info.poolKey, info.session)
+	}
+	return info.session.Close()
 }
 
 func (r *Registry) registerMCPSession(serverID, serverName string, session *mcp.ClientSession, wrappers []Tool, names []string, opts MCPServerOptions) error {
@@ -459,6 +478,7 @@ func (r *Registry) registerMCPSession(serverID, serverName string, session *mcp.
 		session:    session,
 		toolNames:  toNameSet(names),
 		opts:       cloneMCPServerOptions(opts),
+		poolKey:    poolKeyIfPooled(serverID, opts, session),
 	}
 	r.mcpSessions = append(r.mcpSessions, info)
 	return nil

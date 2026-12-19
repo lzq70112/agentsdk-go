@@ -91,24 +91,24 @@ func TestEnforceSandboxHostIgnoresSTDIO(t *testing.T) {
 func TestRegisterMCPServersDeniesUnauthorizedHost(t *testing.T) {
 	registry := tool.NewRegistry()
 	mgr := sandbox.NewManager(nil, sandbox.NewDomainAllowList("allowed.example"), nil)
-	err := registerMCPServers(context.Background(), registry, mgr, []mcpServer{{Spec: "http://denied.example"}})
-	if err == nil {
-		t.Fatal("expected host denial error")
+	// 沙箱拒绝的 server 降级跳过：不阻断注册流程（旧行为整体报错），
+	// 连通名单不含被拒 server。
+	connected := registerMCPServers(context.Background(), registry, mgr, []mcpServer{{Spec: "http://denied.example"}})
+	if len(connected) != 0 {
+		t.Fatalf("expected denied server skipped, got %v", connected)
 	}
-	if !errors.Is(err, sandbox.ErrDomainDenied) {
-		t.Fatalf("expected domain denied error, got %v", err)
+	if len(registry.ListMCPServers()) != 0 {
+		t.Fatalf("expected no MCP sessions registered")
 	}
 }
 
-func TestRegisterMCPServersPropagatesRegistryErrors(t *testing.T) {
+func TestRegisterMCPServersSkipsInvalidSpec(t *testing.T) {
 	registry := tool.NewRegistry()
 	mgr := sandbox.NewManager(nil, sandbox.NewDomainAllowList(), nil)
-	err := registerMCPServers(context.Background(), registry, mgr, []mcpServer{{Spec: ""}})
-	if err == nil {
-		t.Fatal("expected registry error")
-	}
-	if !strings.Contains(err.Error(), "server path is empty") {
-		t.Fatalf("unexpected error: %v", err)
+	// 非法 spec（空路径）同样降级跳过，不返回错误。
+	connected := registerMCPServers(context.Background(), registry, mgr, []mcpServer{{Spec: ""}})
+	if len(connected) != 0 {
+		t.Fatalf("expected invalid spec skipped, got %v", connected)
 	}
 }
 
