@@ -407,8 +407,8 @@ func (m *memoryRuntime) noteSuccessfulMemoryWrite(toolName string, params map[st
 	}
 }
 
-// shutdown 停掉 memory 子系统的全部后台工作（召回预取 + 抽取）并等待退出，
-// 由 Runtime.Close 调用。
+// shutdown 停掉 memory 子系统的全部后台工作（召回预取 + 抽取 + 整理）并等待
+// 退出，由 Runtime.Close 调用。
 func (m *memoryRuntime) shutdown() {
 	if m == nil {
 		return
@@ -424,5 +424,13 @@ func (m *memoryRuntime) shutdown() {
 			e.cancel()
 		}
 		e.wg.Wait()
+	}
+	if d := m.dreamer; d != nil {
+		// 整理子代理同抽取：cancel 其 ctx 再等待——Close 返回后不得再有后台
+		// goroutine 持续写记忆目录（否则宿主清理目录会与之竞争）。
+		if d.cancel != nil {
+			d.cancel()
+		}
+		d.wg.Wait()
 	}
 }

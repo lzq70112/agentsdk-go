@@ -90,10 +90,10 @@ func (t *ToolSearchTool) Execute(_ context.Context, params map[string]any) (*too
 	if exact := t.byNames(params["names"], deferred); len(exact) > 0 {
 		seen := make(map[string]struct{}, len(matches))
 		for _, impl := range matches {
-			seen[strings.ToLower(strings.TrimSpace(impl.Name()))] = struct{}{}
+			seen[canonicalNameKey(impl.Name())] = struct{}{}
 		}
 		for _, impl := range exact {
-			key := strings.ToLower(strings.TrimSpace(impl.Name()))
+			key := canonicalNameKey(impl.Name())
 			if _, dup := seen[key]; dup {
 				continue
 			}
@@ -150,7 +150,7 @@ func (t *ToolSearchTool) matches(query string, deferred []tool.Tool) []tool.Tool
 	}
 	var matches []tool.Tool
 	for _, impl := range deferred {
-		name := strings.ToLower(strings.TrimSpace(impl.Name()))
+		name := canonicalNameKey(impl.Name())
 		desc := strings.ToLower(strings.TrimSpace(impl.Description()))
 		if strings.Contains(name, query) || strings.Contains(desc, query) {
 			matches = append(matches, impl)
@@ -178,7 +178,7 @@ func (t *ToolSearchTool) byNames(raw any, deferred []tool.Tool) []tool.Tool {
 		if !ok {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(name))
+		key := canonicalNameKey(name)
 		if key == "" {
 			continue
 		}

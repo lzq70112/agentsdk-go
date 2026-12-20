@@ -46,9 +46,9 @@ func TestOpenAIRetryPolicy_UnknownErrorNotRetried(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Add(0), "未知错误应立即失败，不重试")
 }
 
-// TestOpenAIRetryPolicy_E2E_Complete400NeverRetried：400 参数类错误重试也必然
+// TestOpenAIRetryPolicy_LocalHTTP_Complete400NeverRetried：400 参数类错误重试也必然
 // 失败（请求本身不变），必须首次即返回，不做无谓重试。
-func TestOpenAIRetryPolicy_E2E_Complete400NeverRetried(t *testing.T) {
+func TestOpenAIRetryPolicy_LocalHTTP_Complete400NeverRetried(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -69,11 +69,11 @@ func TestOpenAIRetryPolicy_E2E_Complete400NeverRetried(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 }
 
-// TestOpenAIRetryPolicy_E2E_Stream429SingleRetryLayer：429 永远拒绝 + Retry-After: 0
+// TestOpenAIRetryPolicy_LocalHTTP_Stream429SingleRetryLayer：429 永远拒绝 + Retry-After: 0
 // 时，MaxRetries=2 应恰好 3 次 HTTP 请求（1 首次 + 2 重试）。该计数同时锁定
 // 「重试只发生在 doWithRetry 一层」——若 openai-go 内部重试未禁用，同样的配置
 // 会打出 9 次请求。
-func TestOpenAIRetryPolicy_E2E_Stream429SingleRetryLayer(t *testing.T) {
+func TestOpenAIRetryPolicy_LocalHTTP_Stream429SingleRetryLayer(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -95,11 +95,11 @@ func TestOpenAIRetryPolicy_E2E_Stream429SingleRetryLayer(t *testing.T) {
 	assert.Contains(t, err.Error(), "model request failed after 3 attempts", "打满预算的错误文本带尝试次数")
 }
 
-// TestOpenAIRetryPolicy_E2E_Stream5xxRecovers：首个外层 attempt 整体 503、
+// TestOpenAIRetryPolicy_LocalHTTP_Stream5xxRecovers：首个外层 attempt 整体 503、
 // 第二个 attempt 成功，流式回合应自愈，且恰好 2 次请求（单层重试语义）。
 // handler 以 X-Stainless-Retry-Count==0 识别每次外层 attempt 的首个请求，
 // 避免误把 openai-go 内部重试的后续请求当成新 attempt。
-func TestOpenAIRetryPolicy_E2E_Stream5xxRecovers(t *testing.T) {
+func TestOpenAIRetryPolicy_LocalHTTP_Stream5xxRecovers(t *testing.T) {
 	var (
 		attempts   atomic.Int32
 		totalCalls atomic.Int32
@@ -142,9 +142,9 @@ func TestOpenAIRetryPolicy_E2E_Stream5xxRecovers(t *testing.T) {
 	assert.Equal(t, "recovered ", got)
 }
 
-// TestOpenAIRetryPolicy_E2E_MaxRetriesOverride：OpenAIConfig.MaxRetries 覆写默认值，
+// TestOpenAIRetryPolicy_LocalHTTP_MaxRetriesOverride：OpenAIConfig.MaxRetries 覆写默认值，
 // MaxRetries=1 时 503×∞ 应恰好 2 次请求（1 首次 + 1 重试）。
-func TestOpenAIRetryPolicy_E2E_MaxRetriesOverride(t *testing.T) {
+func TestOpenAIRetryPolicy_LocalHTTP_MaxRetriesOverride(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)

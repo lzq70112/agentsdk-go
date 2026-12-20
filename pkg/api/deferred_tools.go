@@ -148,21 +148,33 @@ func (s *deferredToolState) rebuildFromHistory(sessionID string, msgs []message.
 	s.activate(sessionID, names)
 }
 
+// deferredToolDefinition 是激活消息 payload 的单条工具定义：写侧
+// （deferredActivationMessage）与读侧（deferredNamesFromMessages）共用同一
+// 结构体，name/description/parameters 键经 json tag 编译期绑定，替代两侧
+// 各写一份字面量键的 map。字段声明序即 JSON 输出序（description < name <
+// parameters 字典序，与原 map 序列化一致）——激活消息进 history 的注入字节
+// 必须逐字节不变（KV cache 契约②，守护测试 C1/C2 锁定）。
+type deferredToolDefinition struct {
+	Description string         `json:"description"`
+	Name        string         `json:"name"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
 // deferredActivationMessage 构建激活注入消息：合成 user 消息追加 history 末尾
 // （appendImageInjection 同款只追加注入模式），内容为本次新激活工具的完整定义
 // JSON——tools 数组不变，模型经消息流获得定义，缓存前缀不受影响。
 func deferredActivationMessage(activated []tool.Tool) message.Message {
-	payload := make([]map[string]any, 0, len(activated))
+	payload := make([]deferredToolDefinition, 0, len(activated))
 	names := make([]string, 0, len(activated))
 	for _, impl := range activated {
 		if impl == nil {
 			continue
 		}
 		names = append(names, strings.TrimSpace(impl.Name()))
-		payload = append(payload, map[string]any{
-			"name":        impl.Name(),
-			"description": strings.TrimSpace(impl.Description()),
-			"parameters":  schemaToMap(impl.Schema()),
+		payload = append(payload, deferredToolDefinition{
+			Name:        impl.Name(),
+			Description: strings.TrimSpace(impl.Description()),
+			Parameters:  schemaToMap(impl.Schema()),
 		})
 	}
 	raw, err := json.Marshal(payload)
@@ -199,14 +211,13 @@ func deferredNamesFromMessages(msgs []message.Message) []string {
 		if start < 0 || end <= start {
 			continue
 		}
-		var payload []map[string]any
+		var payload []deferredToolDefinition
 		if err := json.Unmarshal([]byte(rest[start:end+1]), &payload); err != nil {
 			continue
 		}
 		for _, entry := range payload {
-			name, _ := entry["name"].(string)
-			if strings.TrimSpace(name) != "" {
-				names = append(names, name)
+			if strings.TrimSpace(entry.Name) != "" {
+				names = append(names, entry.Name)
 			}
 		}
 	}

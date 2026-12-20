@@ -10,10 +10,12 @@ import (
 
 func TestNewAPILoggerCreatesLogFile(t *testing.T) {
 	dir := t.TempDir()
-	l, err := newAPILogger(dir, false)
+	cfg, err := newAPILogConfig(dir, false)
 	if err != nil {
-		t.Fatalf("newAPILogger: %v", err)
+		t.Fatalf("newAPILogConfig: %v", err)
 	}
+	l := &apiLogger{}
+	l.cfg.Store(cfg)
 	l.printf("hello %s", "world")
 	l.warnf("warning %d", 42)
 
@@ -39,10 +41,12 @@ func TestNewAPILoggerCreatesLogFile(t *testing.T) {
 }
 
 func TestNewAPILoggerEmptyDir(t *testing.T) {
-	l, err := newAPILogger("", false)
+	cfg, err := newAPILogConfig("", false)
 	if err != nil {
-		t.Fatalf("newAPILogger: %v", err)
+		t.Fatalf("newAPILogConfig: %v", err)
 	}
+	l := &apiLogger{}
+	l.cfg.Store(cfg)
 	l.printf("no file")
 	l.warnf("still no file")
 }

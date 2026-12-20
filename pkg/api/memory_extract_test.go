@@ -87,8 +87,13 @@ func TestMemoryExtractGuardStrictMode(t *testing.T) {
 // prompt、scheduled 前缀、Memory 禁用一律不发起抽取；正常回合恰好发起一次。
 func TestMaybeStartMemoryExtractionGate(t *testing.T) {
 	memDir := memoryRecallFixture(t)
+	dreamOff := false
 	newGateRuntime := func() (*Runtime, *memoryExtractor) {
 		rt := &Runtime{memory: newTestMemoryRuntime(memDir)}
+		// 本测试只锁抽取门控：fixture 恰有 ≥2 个记忆文件，会连带满足 dream 触发
+		// 条件，后台整理 goroutine 起来后无人等待，其落盘（.memory_dream.json/
+		// 锁文件）与 TempDir 清理竞争——显式关闭 Dreaming 保持测试单线程收敛。
+		rt.memory.cfg.Dreaming = &dreamOff
 		rt.memory.initExtractor(rt)
 		return rt, rt.memory.extractor
 	}

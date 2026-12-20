@@ -63,17 +63,6 @@ func newAPILogConfig(dir string, verbose bool) (*apiLogConfig, error) {
 	return cfg, nil
 }
 
-// newAPILogger creates a logger configured by newAPILogConfig.
-func newAPILogger(dir string, verbose bool) (*apiLogger, error) {
-	cfg, err := newAPILogConfig(dir, verbose)
-	if err != nil {
-		return nil, err
-	}
-	l := &apiLogger{}
-	l.cfg.Store(cfg)
-	return l, nil
-}
-
 // printf writes a routine diagnostic to the file sink, and to stderr only
 // when verbose mode is enabled.
 func (l *apiLogger) printf(format string, args ...any) {

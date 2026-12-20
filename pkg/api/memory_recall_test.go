@@ -456,6 +456,12 @@ func TestMemoryRecallEndToEnd(t *testing.T) {
 	if resp == nil {
 		t.Fatal("nil response")
 	}
+	// 显式关闭后再断言：回合末触发的后台抽取/整理子代理继承同一 stubModel
+	//（并发 append requests）并持续写记忆目录，不等待退出会让 mdl.requests
+	// 断言构成 race、TempDir 清理与之竞争（"The directory is not empty"）。
+	// Close 幂等（closeOnce），t.Cleanup 中的重复调用无害。
+	_ = rt.Close()
+
 	if len(mdl.requests) == 0 {
 		t.Fatal("no model request captured")
 	}
