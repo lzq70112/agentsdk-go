@@ -614,9 +614,12 @@ func TestIsOpenAIRetryable(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "generic error retryable",
+			// 重试保守化（票 2026-12-20-runtime-efficiency-02）：未知错误
+			// （非 API 状态码、非网络错误）默认不重试，快速失败暴露问题，
+			// 避免静默打满重试预算把回合挂死。
+			name: "generic error not retryable",
 			err:  errors.New("connection reset"),
-			want: true,
+			want: false,
 		},
 	}
 
@@ -937,7 +940,9 @@ func TestOpenAIModel_DoWithRetry(t *testing.T) {
 		err := mdl.doWithRetry(context.Background(), func(ctx context.Context) error {
 			attempts++
 			if attempts < 3 {
-				return errors.New("transient error")
+				// 网络超时属可重试错误；未知错误（errors.New）自重试保守化
+				// 后不再重试，不能再用作可重试样本。
+				return stubNetError{timeout: true}
 			}
 			return nil
 		})
@@ -965,7 +970,7 @@ func TestOpenAIModel_DoWithRetry(t *testing.T) {
 
 		err := mdl.doWithRetry(context.Background(), func(ctx context.Context) error {
 			attempts++
-			return errors.New("always fails")
+			return stubNetError{timeout: true}
 		})
 
 		require.Error(t, err)

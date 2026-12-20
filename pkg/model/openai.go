@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/openai/openai-go"
@@ -49,7 +52,16 @@ type openaiModel struct {
 const (
 	defaultOpenAIModel      = "gpt-4o"
 	defaultOpenAIMaxTokens  = 4096
-	defaultOpenAIMaxRetries = 10
+	defaultOpenAIMaxRetries = 3
+	// maxOpenAIRetryWait 单次重试等待上限：退避公式与 Retry-After 都封顶在
+	// 此，防止网关下发超大 Retry-After 或调大 MaxRetries 时退避无界增长。
+	maxOpenAIRetryWait = 10 * time.Second
+	// openAIResponseHeaderTimeout 等待响应头（含连接建立）的上限：网关断连
+	// 或挂起时单次调用最多 ~2 分钟返回，不再无限阻塞 agent 迭代。
+	openAIResponseHeaderTimeout = 120 * time.Second
+	// openAIIdleReadTimeout 响应体读空闲上限：连续无字节到达才掐断连接。
+	// 活跃 SSE 长流不受影响——这是空闲判定，不是整体 Deadline。
+	openAIIdleReadTimeout = 120 * time.Second
 )
 
 // normalizeOpenAIBaseURL ensures OpenAI-compatible endpoints receive a BaseURL
@@ -96,12 +108,18 @@ func NewOpenAI(cfg OpenAIConfig) (Model, error) {
 
 	opts := []option.RequestOption{
 		option.WithAPIKey(apiKey),
+		// 重试统一收敛到 doWithRetry 一层（可重试矩阵 + 退避封顶 +
+		// Retry-After）。禁用 openai-go 内部重试，否则两层叠加会把
+		// MaxRetries=3 放大成最多 9 次请求，且内部层绕过这里的判定矩阵。
+		option.WithMaxRetries(0),
 	}
 	if baseURL := normalizeOpenAIBaseURL(cfg.BaseURL); baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
+	} else {
+		opts = append(opts, option.WithHTTPClient(newOpenAIHTTPClient()))
 	}
 
 	client := openai.NewClient(opts...)
@@ -128,6 +146,88 @@ func NewOpenAI(cfg OpenAIConfig) (Model, error) {
 		temperature:     cfg.Temperature,
 		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 	}, nil
+}
+
+// newOpenAIHTTPClient 构造默认 HTTP client：响应头超时 + 响应体读空闲超时。
+// 刻意不设 http.Client.Timeout——整体 Deadline 覆盖到 body 读完为止，长回合
+// SSE 流式连接会被误杀；挂死连接由 ResponseHeaderTimeout（等响应头）和
+// 读空闲超时（等下一个字节）分别收敛。
+func newOpenAIHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = openAIResponseHeaderTimeout
+	return &http.Client{
+		Transport: &openAIIdleTimeoutTransport{
+			base:        transport,
+			idleTimeout: openAIIdleReadTimeout,
+		},
+	}
+}
+
+// openAIIdleTimeoutTransport 给每个响应体套上读空闲超时。
+type openAIIdleTimeoutTransport struct {
+	base        http.RoundTripper
+	idleTimeout time.Duration
+}
+
+func (t *openAIIdleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body == nil {
+		return resp, nil
+	}
+	resp.Body = newOpenAIIdleTimeoutBody(resp.Body, t.idleTimeout)
+	return resp, nil
+}
+
+// errOpenAIIdleTimeout：响应体连续 openAIIdleReadTimeout 无字节到达时返回，
+// 属网络级断连，计入可重试错误。
+var errOpenAIIdleTimeout = errors.New("openai: response body idle timeout exceeded")
+
+// errOpenAIStreamTruncated：SSE 数据中间断流（无 finish_reason 正常结束），
+// 属已知网络级故障而非未知错误——重试保守化不影响其「链路恢复即自愈」的
+// 截断防护语义，故显式计入可重试。
+var errOpenAIStreamTruncated = errors.New("openai: stream ended without finish_reason (likely dropped mid-stream)")
+
+// openAIIdleTimeoutBody 每成功读到字节就重置计时器；计时器到期关闭底层连接
+// 并让后续 Read 返回 errOpenAIIdleTimeout。
+type openAIIdleTimeoutBody struct {
+	body     io.ReadCloser
+	idle     time.Duration
+	timer    *time.Timer
+	timedOut atomic.Bool
+}
+
+func newOpenAIIdleTimeoutBody(body io.ReadCloser, idleTimeout time.Duration) io.ReadCloser {
+	b := &openAIIdleTimeoutBody{body: body, idle: idleTimeout}
+	b.timer = time.AfterFunc(idleTimeout, func() {
+		b.timedOut.Store(true)
+		_ = body.Close() // 唤醒阻塞中的 Read
+	})
+	return b
+}
+
+func (b *openAIIdleTimeoutBody) Read(p []byte) (int, error) {
+	if b.timedOut.Load() {
+		return 0, errOpenAIIdleTimeout
+	}
+	n, err := b.body.Read(p)
+	if n > 0 || err == nil {
+		b.timer.Reset(b.idle)
+		return n, err
+	}
+	if b.timedOut.Load() {
+		// 读失败恰逢空闲超时触发（连接已被回调关闭）：归因为空闲超时，
+		// 而不是把底层连接关闭错误透传给上层。
+		return n, errOpenAIIdleTimeout
+	}
+	return n, err
+}
+
+func (b *openAIIdleTimeoutBody) Close() error {
+	b.timer.Stop()
+	return b.body.Close()
 }
 
 // Complete issues a non-streaming completion.
@@ -260,7 +360,7 @@ func (m *openaiModel) CompleteStream(ctx context.Context, req Request, cb Stream
 		if finishReason == "" {
 			if !truncationSeen {
 				truncationSeen = true
-				return errors.New("openai: stream ended without finish_reason (likely dropped mid-stream)")
+				return errOpenAIStreamTruncated
 			}
 			// 第二次仍无 finish_reason：放行（fail-open），不再重试。
 		}
@@ -390,7 +490,7 @@ func (m *openaiModel) doWithRetry(ctx context.Context, fn func(context.Context) 
 			return fmt.Errorf("model request failed after %d attempts: %w", attempts+1, err)
 		}
 		attempts++
-		backoff := time.Duration(attempts*attempts) * 100 * time.Millisecond
+		backoff := openAIBackoff(attempts, err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -399,14 +499,56 @@ func (m *openaiModel) doWithRetry(ctx context.Context, fn func(context.Context) 
 	}
 }
 
+// openAIBackoff 计算第 attempts 次重试前的等待时长：网关下发的 Retry-After
+// 优先并封顶；无有效 Retry-After 时退避公式 attempts²×100ms 同样封顶。
+func openAIBackoff(attempts int, err error) time.Duration {
+	if after, ok := openAIRetryAfter(err, time.Now()); ok {
+		return min(after, maxOpenAIRetryWait)
+	}
+	return min(time.Duration(attempts*attempts)*100*time.Millisecond, maxOpenAIRetryWait)
+}
+
+// openAIRetryAfter 从 *openai.Error 的响应头解析 Retry-After（RFC 7231：
+// delta-seconds 或 HTTP 日期）。解析失败或时刻已过返回 false，由调用方回退
+// 退避公式。
+func openAIRetryAfter(err error, now time.Time) (time.Duration, bool) {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.Response == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(apiErr.Response.Header.Get("Retry-After"))
+	if raw == "" {
+		return 0, false
+	}
+	if secs, convErr := strconv.Atoi(raw); convErr == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, convErr := http.ParseTime(raw); convErr == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0, false
+		}
+		return d, true
+	}
+	return 0, false
+}
+
 func isOpenAIRetryable(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, errOpenAIIdleTimeout) {
+		return true
+	}
+	if errors.Is(err, errOpenAIStreamTruncated) {
+		return true
+	}
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
-		// Don't retry authentication errors
-		return apiErr.StatusCode != http.StatusUnauthorized
+		return isOpenAIStatusRetryable(apiErr.StatusCode)
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
@@ -416,7 +558,25 @@ func isOpenAIRetryable(err error) bool {
 		//nolint:staticcheck // Temporary is deprecated but retained for transient errors
 		return netErr.Temporary()
 	}
-	return true
+	// 未知错误保守不重试：宁可快速失败暴露问题，不静默打满重试预算把
+	// agent 迭代挂死。
+	return false
+}
+
+// isOpenAIStatusRetryable 判定 HTTP 状态码是否值得重试：4xx 仅 408/429 这类
+// 瞬时错误可重试，400/401/403/404/422 等永久错误绝不重试；5xx 服务端瞬时
+// 故障可重试；其余状态码不重试。
+func isOpenAIStatusRetryable(statusCode int) bool {
+	switch {
+	case statusCode == http.StatusRequestTimeout, statusCode == http.StatusTooManyRequests:
+		return true
+	case statusCode >= 400 && statusCode < 500:
+		return false
+	case statusCode >= 500 && statusCode < 600:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *openaiModel) selectModel(override string) string {
