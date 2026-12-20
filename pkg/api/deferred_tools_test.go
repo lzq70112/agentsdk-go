@@ -521,6 +521,97 @@ func convertModelMessages(msgs []model.Message) []message.Message {
 	return out
 }
 
+// TestDeferredActivationReinjectedAfterHistoryRewrite 锁定：历史被改写移除
+// 激活消息后（CancelSession 回滚 / compaction 裁剪共用 history.Replace），
+// 同进程新一轮 Run 中重复 ToolSearch 必须重新注入激活消息——内存激活集合
+// 每轮 Run 以权威历史投影重建，而非只增不减（否则定义在会话内不可再生，
+// 只能靠重启自愈）。Replace 以本测试直接裁剪模拟，与两处生产路径语义一致。
+func TestDeferredActivationReinjectedAfterHistoryRewrite(t *testing.T) {
+	t.Parallel()
+
+	root := newClaudeProject(t)
+	foo := &deferredFooTool{}
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID:        "tool_1",
+			Name:      toolbuiltin.ToolSearchName,
+			Arguments: map[string]any{"query": "foo"},
+		}}}},
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID:        "tool_1b",
+			Name:      "foo",
+			Arguments: map[string]any{},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "done"}},
+		// Run#2：重复搜索同一工具（验证重新注入）。
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID:        "tool_2",
+			Name:      toolbuiltin.ToolSearchName,
+			Arguments: map[string]any{"query": "foo"},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "done again"}},
+	}}
+
+	rt, err := New(context.Background(), Options{
+		ProjectRoot: root,
+		Model:       mdl,
+		Tools:       []tool.Tool{foo},
+	})
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	// Run#1：激活 foo，激活消息已注入历史。
+	if _, err := rt.Run(context.Background(), Request{Prompt: "find foo", SessionID: "rewrite-1"}); err != nil {
+		t.Fatalf("run1: %v", err)
+	}
+	if len(mdl.requests) == 0 {
+		t.Fatal("run1: no model request recorded")
+	}
+	if foo.calls != 1 {
+		t.Fatalf("expected one foo execution in run1, got %d", foo.calls)
+	}
+
+	// 模拟历史改写（compaction 裁剪 / 取消回滚）：Replace 为不含激活消息的
+	// 快照——与 agent.go CancelSession、compact.go 的 hist.Replace 同语义。
+	hist, err := rt.histories.Get("rewrite-1")
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	var trimmed []message.Message
+	for _, msg := range hist.All() {
+		if contains(msg.Content, deferredActivationTag) {
+			continue
+		}
+		trimmed = append(trimmed, msg)
+	}
+	if len(trimmed) < 2 {
+		t.Fatalf("unexpected trimmed history: %+v", trimmed)
+	}
+	hist.Replace(trimmed)
+
+	// Run#2：重复搜索同名工具——投影重建后集合为空，必须重新注入。
+	if _, err := rt.Run(context.Background(), Request{Prompt: "find foo again", SessionID: "rewrite-1"}); err != nil {
+		t.Fatalf("run2: %v", err)
+	}
+	if len(mdl.requests) != 5 {
+		t.Fatalf("expected 5 model requests, got %d", len(mdl.requests))
+	}
+	count := 0
+	for _, msg := range mdl.requests[4].Messages {
+		if contains(msg.Content, deferredActivationTag) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected activation message to be reinjected after history rewrite, got %d", count)
+	}
+	if foo.calls != 1 {
+		t.Fatalf("expected single foo execution across runs, got %d", foo.calls)
+	}
+}
+
 func hasToolDef(req model.Request, name string) bool {
 	for _, def := range req.Tools {
 		if canonicalToolName(def.Name) == canonicalToolName(name) {

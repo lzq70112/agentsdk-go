@@ -131,14 +131,21 @@ func (s *deferredToolState) sortedNames() []string {
 	return names
 }
 
-// restoreFromHistory 从会话历史重建激活集合（幂等）：扫描激活消息提取工具名
-// 后并入集合。重启/续跑后历史经 HistoryLoader 加载，重放推导保证激活状态与
-// 历史持久化语义一致；重复推导安全（activate 幂等）。
-func (s *deferredToolState) restoreFromHistory(sessionID string, msgs []message.Message) {
-	if s == nil || sessionID == "" || len(msgs) == 0 {
+// rebuildFromHistory 以会话历史的投影重建激活集合：先清空该会话的内存集合
+// 再重放激活消息。每轮 Run 首轮模型调用前调用——历史被改写移除激活消息后
+// （CancelSession 回滚 / compaction 裁剪共用 history.Replace），内存集合必须
+// 随之收缩，否则同进程内重复 ToolSearch 不会再注入定义，会话内不可再生。
+// 投影重建幂等；重建后的增量激活仍为并集，直到下次改写后由下轮 Run 重放
+// 收敛。激活的权威状态始终在 history 消息流。
+func (s *deferredToolState) rebuildFromHistory(sessionID string, msgs []message.Message) {
+	if s == nil || sessionID == "" {
 		return
 	}
-	s.activate(sessionID, deferredNamesFromMessages(msgs))
+	names := deferredNamesFromMessages(msgs)
+	s.mu.Lock()
+	delete(s.sessions, sessionID)
+	s.mu.Unlock()
+	s.activate(sessionID, names)
 }
 
 // deferredActivationMessage 构建激活注入消息：合成 user 消息追加 history 末尾

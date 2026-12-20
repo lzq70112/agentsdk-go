@@ -142,12 +142,13 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deny:      rt.opts.permissionDeny,
 		fileState: rt.fileStates.forSession(prep.normalized.SessionID),
 	}
-	// 激活状态重放推导：权威状态在会话历史（激活消息），重启/续跑后经
-	// HistoryLoader 加载的历史在首轮模型调用前重建去重集合（幂等），
-	// 保证激活语义与历史持久化一致。机制未启用时短路，避免无谓的全量
-	// 历史快照克隆。
+	// 激活状态投影重建：权威状态在会话历史（激活消息），每轮 Run 首轮模型
+	// 调用前以历史投影重建内存集合（幂等）——重启/续跑经 HistoryLoader 重放
+	// 恢复；同进程内历史被改写（CancelSession 回滚 / compaction 裁剪）移除
+	// 激活消息后集合随之收缩，重复 ToolSearch 可重新注入。机制未启用时
+	// 短路，避免无谓的全量历史快照克隆。
 	if rt.deferred != nil {
-		rt.deferred.restoreFromHistory(prep.normalized.SessionID, prep.history.All())
+		rt.deferred.rebuildFromHistory(prep.normalized.SessionID, prep.history.All())
 	}
 	if rt.memory != nil {
 		// 主 runtime 才记账防双写标志；抽取子代理的 Memory 为 nil 不记账。
