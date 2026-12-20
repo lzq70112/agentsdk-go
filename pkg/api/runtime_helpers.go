@@ -20,17 +20,17 @@ import (
 )
 
 func availableTools(registry *tool.Registry, whitelist map[string]struct{}) []model.ToolDefinition {
-	return availableToolsForSession(registry, whitelist, nil, "")
+	return availableToolsForSession(registry, whitelist, nil)
 }
 
-func availableToolsForSession(registry *tool.Registry, whitelist map[string]struct{}, deferred *deferredToolState, sessionID string) []model.ToolDefinition {
+func availableToolsForSession(registry *tool.Registry, whitelist map[string]struct{}, deferred *deferredToolState) []model.ToolDefinition {
 	if registry == nil {
 		return nil
 	}
-	return availableToolsFromList(registry.List(), whitelist, deferred, sessionID)
+	return availableToolsFromList(registry.List(), whitelist, deferred)
 }
 
-func availableToolsFromList(tools []tool.Tool, whitelist map[string]struct{}, deferred *deferredToolState, sessionID string) []model.ToolDefinition {
+func availableToolsFromList(tools []tool.Tool, whitelist map[string]struct{}, deferred *deferredToolState) []model.ToolDefinition {
 	defs := make([]model.ToolDefinition, 0, len(tools))
 	for _, impl := range tools {
 		if impl == nil {
@@ -51,7 +51,10 @@ func availableToolsFromList(tools []tool.Tool, whitelist map[string]struct{}, de
 		if tool.HiddenFromDispatch(impl) {
 			continue
 		}
-		if !deferred.shouldExpose(name, sessionID) {
+		// deferred 工具恒不进 tools 数组（KV cache 契约：tools 一旦确定逐回合
+		// 字节稳定）：激活与否不改变下发面，激活的工具定义经会话消息流注入。
+		// 执行不受影响——注册表保留，误调用仍可达 Execute。
+		if deferred.isDeferred(name) {
 			continue
 		}
 		defs = append(defs, model.ToolDefinition{

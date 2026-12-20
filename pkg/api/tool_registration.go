@@ -83,7 +83,7 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			tools = append(tools, opts.CustomTools...)
 		}
 	}
-	tools = withToolSearch(tools)
+	tools = withToolSearch(tools, opts.DisableDeferredTools)
 
 	disallowed := toLowerSet(opts.DisallowedTools)
 	if settings != nil && len(settings.DisallowedTools) > 0 {
@@ -134,7 +134,10 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 	return subagent, bash, nil
 }
 
-func withToolSearch(tools []tool.Tool) []tool.Tool {
+// withToolSearch 在存在 deferred 工具且机制未整体关闭时附加 tool_search
+// 发现工具；宿主已自带同名工具时不重复附加。DisableDeferredTools=true 时
+// deferred 机制整体关闭，deferred 标记视为普通工具全量下发。
+func withToolSearch(tools []tool.Tool, disableDeferred bool) []tool.Tool {
 	hasDeferred := false
 	for _, impl := range tools {
 		if impl != nil && canonicalToolName(impl.Name()) == canonicalToolName(toolbuiltin.ToolSearchName) {
@@ -144,7 +147,7 @@ func withToolSearch(tools []tool.Tool) []tool.Tool {
 			hasDeferred = true
 		}
 	}
-	if !hasDeferred {
+	if !hasDeferred || disableDeferred {
 		return tools
 	}
 	return append(tools, toolbuiltin.NewToolSearchTool(tools))

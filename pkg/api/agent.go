@@ -256,6 +256,13 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// 会话被历史容量淘汰时同步释放其文件状态表，防泄漏。
 	histories.onEvict = fileStates.release
 
+	// deferred 机制开关：宿主关闭时不构建激活状态，deferred 标记的工具按
+	// 普通路径全量下发（与机制引入前行为一致）。
+	var deferred *deferredToolState
+	if !opts.DisableDeferredTools {
+		deferred = newDeferredToolState(registry)
+	}
+
 	rt := &Runtime{
 		opts:       opts,
 		sbRoot:     sbRoot,
@@ -264,7 +271,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		hooks:      hooks,
 		histories:  histories,
 		compactor:  compactor,
-		deferred:   newDeferredToolState(registry),
+		deferred:   deferred,
 		subagent:   subagent,
 		bash:       bash,
 		reminders:  newReminderEngine(),
@@ -903,7 +910,7 @@ func (rt *Runtime) SessionContextBreakdown(sessionID string) (ContextBreakdown, 
 	}
 	messages := hist.TokenCount()
 	systemPrompt := estimateStringTokens(rt.systemPromptForSession(sessionID, nil))
-	tools := estimateToolTokens(availableToolsForSession(rt.registry, nil, rt.deferred, sessionID))
+	tools := estimateToolTokens(availableToolsForSession(rt.registry, nil, rt.deferred))
 	return ContextBreakdown{
 		Used:         messages + systemPrompt + tools,
 		Limit:        limit,

@@ -363,6 +363,13 @@ type Options struct {
 	// 并随 buildSubOptions 继承给子 runtime。宿主的 agent.vision 配置取反映射。
 	DisableVision bool
 
+	// DisableDeferredTools 整体关闭 deferred 工具机制（ToolSearch 模式）：
+	// 即使工具实现了 ShouldDefer() 也全量下发，不附加 tool_search 工具、不
+	// 构建激活状态、无激活注入——行为与机制引入前完全一致。缺省 false（启用
+	// 机制；未标记 deferred 的工具不受影响）。随 buildSubOptions 继承给子
+	// runtime，宿主用它一键回退到全量注入模式。
+	DisableDeferredTools bool
+
 	// PluginsDir 指向插件注册表根目录（installed_plugins.json 所在）：非空则
 	// New() 时经 plugin.Discover 自动发现已安装且启用的插件，四类资源
 	// （skills/agents/commands/MCP）并入运行时；空串=不自动发现。宿主典型值

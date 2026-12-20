@@ -142,6 +142,13 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deny:      rt.opts.permissionDeny,
 		fileState: rt.fileStates.forSession(prep.normalized.SessionID),
 	}
+	// 激活状态重放推导：权威状态在会话历史（激活消息），重启/续跑后经
+	// HistoryLoader 加载的历史在首轮模型调用前重建去重集合（幂等），
+	// 保证激活语义与历史持久化一致。机制未启用时短路，避免无谓的全量
+	// 历史快照克隆。
+	if rt.deferred != nil {
+		rt.deferred.restoreFromHistory(prep.normalized.SessionID, prep.history.All())
+	}
 	if rt.memory != nil {
 		// 主 runtime 才记账防双写标志；抽取子代理的 Memory 为 nil 不记账。
 		toolExec.memoryWrites = rt.memory
@@ -276,7 +283,7 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		// 插话并入 history，下一轮模型调用即可见。必须先于 maybeCompact 与
 		// snapshot，保证消息永远在 tool results 之后（协议序列合法）。
 		rt.drainSteerQueue(strings.TrimSpace(prep.normalized.SessionID))
-		toolDefs := availableToolsForSession(rt.registry, prep.toolWhitelist, rt.deferred, prep.normalized.SessionID)
+		toolDefs := availableToolsForSession(rt.registry, prep.toolWhitelist, rt.deferred)
 		if rt.opts.ToolFilter != nil {
 			toolDefs = rt.opts.ToolFilter(ctx, toolDefs)
 		}

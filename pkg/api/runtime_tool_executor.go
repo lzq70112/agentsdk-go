@@ -331,6 +331,9 @@ func (t *runtimeToolExecutor) appendCallResult(call model.ToolCall, result *tool
 		}},
 	})
 	t.appendImageInjection(call, result)
+	// 并发工具批次的结果统一经此落盘（withoutHistory 克隆使 execute 内不落），
+	// tool_search 的激活注入也在此补接，与串行路径行为一致。
+	t.activateDeferredTools(call, result)
 }
 
 // appendImageInjection 在工具结果落盘后，把工具返回的图片以合成 user 消息
@@ -430,8 +433,13 @@ func coreToolResultPayload(call model.ToolCall, res *tool.CallResult, err error)
 	return payload
 }
 
+// activateDeferredTools 在 tool_search 执行落盘后消费其 activated 名单：
+// 激活集合单调只增（幂等去重），仅对本次新激活的工具以合成 user 消息把完整
+// 定义追加 history 末尾（deferredActivationMessage）——tools 数组不变，模型
+// 经消息流获得定义后当回合即可调用（执行入口走注册表，与下发解耦）。
+// 串行落盘点（execute）与并发落盘点（appendCallResult）都会到达这里。
 func (t *runtimeToolExecutor) activateDeferredTools(call model.ToolCall, result *tool.CallResult) {
-	if t == nil || t.deferred == nil || canonicalToolName(call.Name) != canonicalToolName(toolbuiltin.ToolSearchName) {
+	if t == nil || t.deferred == nil || t.history == nil || canonicalToolName(call.Name) != canonicalToolName(toolbuiltin.ToolSearchName) {
 		return
 	}
 	if result == nil || result.Result == nil || result.Result.Data == nil {
@@ -445,20 +453,22 @@ func (t *runtimeToolExecutor) activateDeferredTools(call model.ToolCall, result 
 	if !ok {
 		return
 	}
-	names, ok := raw.([]string)
-	if ok {
-		t.deferred.activate(t.sessionID, names)
-		return
-	}
-	values, ok := raw.([]any)
-	if !ok {
-		return
-	}
-	names = make([]string, 0, len(values))
-	for _, value := range values {
-		if name, ok := value.(string); ok && name != "" {
-			names = append(names, name)
+	var names []string
+	if list, ok := raw.([]string); ok {
+		names = list
+	} else if values, ok := raw.([]any); ok {
+		for _, value := range values {
+			if name, ok := value.(string); ok && name != "" {
+				names = append(names, name)
+			}
 		}
 	}
-	t.deferred.activate(t.sessionID, names)
+	if len(names) == 0 {
+		return
+	}
+	activated := t.deferred.activate(t.sessionID, names)
+	if len(activated) == 0 {
+		return
+	}
+	t.history.Append(deferredActivationMessage(activated))
 }

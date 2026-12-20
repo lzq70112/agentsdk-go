@@ -19,6 +19,11 @@ var toolSearchSchema = &tool.JSONSchema{
 			"type":        "string",
 			"description": "Tool name or capability to search for among deferred tools.",
 		},
+		"names": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": "string"},
+			"description": "Exact tool names to activate directly, in addition to query matches. Unknown names are ignored.",
+		},
 	},
 	Required: []string{"query"},
 }
@@ -56,6 +61,22 @@ func (t *ToolSearchTool) Execute(_ context.Context, params map[string]any) (*too
 		return nil, err
 	}
 	matches := t.matches(query)
+	// names 精确激活并入结果（query 模糊匹配之外按名点名，未知名忽略），
+	// 经 canonical 名去重避免同一工具重复出现。
+	if exact := t.byNames(params["names"]); len(exact) > 0 {
+		seen := make(map[string]struct{}, len(matches))
+		for _, impl := range matches {
+			seen[strings.ToLower(strings.TrimSpace(impl.Name()))] = struct{}{}
+		}
+		for _, impl := range exact {
+			key := strings.ToLower(strings.TrimSpace(impl.Name()))
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			matches = append(matches, impl)
+		}
+	}
 	payload := make([]map[string]any, 0, len(matches))
 	activated := make([]string, 0, len(matches))
 	for _, impl := range matches {
@@ -115,6 +136,40 @@ func (t *ToolSearchTool) matches(query string) []tool.Tool {
 		return strings.TrimSpace(matches[i].Name()) < strings.TrimSpace(matches[j].Name())
 	})
 	return matches
+}
+
+// byNames 按精确名（canonical 比较）挑出 deferred 工具，未知名忽略；
+// names 非字符串数组时返回 nil。
+func (t *ToolSearchTool) byNames(raw any) []tool.Tool {
+	if t == nil || raw == nil {
+		return nil
+	}
+	values, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var exact []tool.Tool
+	for _, value := range values {
+		name, ok := value.(string)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		for _, impl := range t.deferred {
+			if canonicalNameKey(impl.Name()) == key {
+				exact = append(exact, impl)
+				break
+			}
+		}
+	}
+	return exact
+}
+
+func canonicalNameKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 func toolSearchSchemaMap(schema *tool.JSONSchema) map[string]any {

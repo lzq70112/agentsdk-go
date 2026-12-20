@@ -19,7 +19,7 @@ func (rt *Runtime) AvailableTools() []model.ToolDefinition {
 	if rt == nil {
 		return nil
 	}
-	return availableToolsForSession(rt.registry, nil, rt.deferred, "")
+	return availableToolsForSession(rt.registry, nil, rt.deferred)
 }
 
 // AvailableToolsForWhitelist returns model-facing tool definitions constrained by whitelist.
@@ -27,7 +27,7 @@ func (rt *Runtime) AvailableToolsForWhitelist(toolWhitelist []string) []model.To
 	if rt == nil {
 		return nil
 	}
-	return availableToolsForSession(rt.registry, toLowerSet(toolWhitelist), rt.deferred, "")
+	return availableToolsForSession(rt.registry, toLowerSet(toolWhitelist), rt.deferred)
 }
 
 func (rt *Runtime) systemPromptForSession(sessionID string, whitelist map[string]struct{}) string {
@@ -53,10 +53,15 @@ func (rt *Runtime) systemPromptForSession(sessionID string, whitelist map[string
 	if rt.deferred == nil {
 		return base
 	}
-	section := deferredToolSection(rt.deferred.inactiveNames(sessionID, whitelist))
-	if section == "" {
+	// deferred 清单段是静态全量（name: description，注册表决定、排序稳定）：
+	// 与激活状态/白名单解耦——激活前后该段字节不变，会话内 system prompt
+	// 逐回合稳定（KV cache 契约）。激活工具的完整定义走 history 末尾注入，
+	// 不经 system prompt。
+	names := rt.deferred.sortedNames()
+	if len(names) == 0 {
 		return base
 	}
+	section := "<available-deferred-tools>\n" + strings.Join(names, "\n") + "\n</available-deferred-tools>"
 	if base == "" {
 		return section
 	}
