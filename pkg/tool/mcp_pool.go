@@ -88,7 +88,25 @@ func acquireMCPSession(ctx context.Context, spec string, opts MCPServerOptions, 
 	}
 	globalMCPSessionPool.entries[key] = &pooledMCPEntry{session: session, refcnt: 1}
 	globalMCPSessionPool.mu.Unlock()
+	watchPooledSession(key, session)
 	return session, key, nil
+}
+
+// watchPooledSession 监视池化会话的意外终结（对端进程被外部杀死/连接断开时
+// Wait 返回）：死会话驱逐出池，让下一次 acquire 重建新连接——「失败不入池
+// 自然重试」由此覆盖到「池内会话死亡」这一分支，否则主 Runtime 锚定 refcnt≥1
+// 会让死会话永留池，后续 acquire 无限重试、永不重连。正常归还路径先删 entry
+// 再 Close，驱逐时 key 已不在池（或 entry 已换新），自动退化为无操作；被驱逐
+// 的死会话资源由持有方 release 的兜底直关路径回收（Close 幂等）。
+func watchPooledSession(key string, session *mcp.ClientSession) {
+	go func() {
+		_ = session.Wait()
+		globalMCPSessionPool.mu.Lock()
+		if e, ok := globalMCPSessionPool.entries[key]; ok && e.session == session {
+			delete(globalMCPSessionPool.entries, key)
+		}
+		globalMCPSessionPool.mu.Unlock()
+	}()
 }
 
 // releaseMCPSession 归还一次引用：计数归零才真正断连并移出池。key 不在池或
