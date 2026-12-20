@@ -412,7 +412,12 @@ type Options struct {
 	settingsSnapshot *config.Settings
 	skReg            *skills.Registry
 	subMgr           *subagents.Manager
-	tracer           Tracer
+	// agentsMD 是 New() 时 AGENTS.md 的解析结果缓存（nil=尚未解析）：首次
+	// 解析成功（含空串）后写回，子 Runtime spawn 经 buildSubOptions 继承后
+	// 直接复用，不再逐次读盘 + @include 解析。*string 不可变、只读共享安全；
+	// ReloadAgentsMD 成功后同步更新，保证后续 spawn 与父 Memory 段字节一致。
+	agentsMD *string
+	tracer   Tracer
 	// permissionDeny 是 New() 时从 settings.Permissions.Deny 编译出的 deny
 	// 规则（见 permission_deny.go），由 runtimeToolExecutor 在工具执行前拦截。
 	permissionDeny []denyRule

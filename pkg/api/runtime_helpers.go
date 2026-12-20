@@ -238,6 +238,52 @@ func buildSkillsRegistry(opts Options) (*skills.Registry, []error) {
 	return reg, errs
 }
 
+// copySkillsRegistry 从源注册表构建一份快照拷贝（子 Runtime spawn 复用路径，
+// 替代逐个重读 SKILL.md 的全量重建）：Definition 逐条克隆、Handler 按引用
+// 共享——FS 加载的 handler 是 lazySkillHandler，自带互斥锁与 mtime 热重载，
+// 且 ReloadSkill 走「构造新实例再替换注册」而非 mutate 旧实例，跨 Runtime
+// 共享安全。拷贝读源经注册表自带 RWMutex，与源上的动态写点
+// （ReloadSkill/UnregisterSkill/SetDisabledSkills）并发安全；拷贝完成后源
+// 的后续变更不影响快照（快照语义）。禁用过滤不在此重复：源注册表已应用
+// 父的禁用历史（New 时过滤 + SetDisabledSkills 即时移除），子继承清单与父
+// 存活集合一致。error 列表理论上恒空（Definition 已在源注册表通过校验），
+// 保留与 buildSkillsRegistry 一致的错误汇聚形态以防不变量被破坏。
+func copySkillsRegistry(src *skills.Registry) (*skills.Registry, []error) {
+	dst := skills.NewRegistry()
+	if src == nil {
+		return dst, nil
+	}
+	var errs []error
+	for _, def := range src.List() {
+		skill, ok := src.Get(def.Name)
+		if !ok || skill.Handler() == nil {
+			// List 与 Get 之间源被并发移除：快照尽力而为，跳过该条。
+			continue
+		}
+		if err := dst.Register(def, skill.Handler()); err != nil {
+			errs = append(errs, fmt.Errorf("api: copy skill %s: %w", def.Name, err))
+		}
+	}
+	return dst, errs
+}
+
+// loadAgentsMDCached 返回 AGENTS.md 解析结果：已有缓存（子 Runtime 复用父
+// Runtime 的解析，*string 不可变、只读共享安全）直接返回；否则读盘解析并
+// 写回 opts.agentsMD 供后续 spawn 链复用。解析失败不缓存——后续 spawn 会
+// 重读重试并各自 warn，与逐次加载的失败行为一致。
+func loadAgentsMDCached(opts *Options, fsLayer *config.FS) (string, error) {
+	if opts.agentsMD != nil {
+		return *opts.agentsMD, nil
+	}
+	memory, err := config.LoadAgentsMD(opts.ProjectRoot, fsLayer)
+	if err != nil {
+		return "", err
+	}
+	cached := memory
+	opts.agentsMD = &cached
+	return memory, nil
+}
+
 // disabledNameSet 归一化禁用名单为小写键集合，供构建期过滤使用；空名单返回 nil。
 func disabledNameSet(names []string) map[string]struct{} {
 	if len(names) == 0 {

@@ -135,7 +135,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		builder.AddSection(SystemPromptSectionIdentity, text, SystemPromptPriorityIdentity)
 	}
 
-	if memory, err := config.LoadAgentsMD(opts.ProjectRoot, fsLayer); err != nil {
+	if memory, err := loadAgentsMDCached(&opts, fsLayer); err != nil {
 		runtimeLogger.warnf("agents.md loader warning: %v", err)
 	} else if strings.TrimSpace(memory) != "" {
 		builder.AddSection(SystemPromptSectionMemory, fmt.Sprintf("## Memory\n\n%s", strings.TrimSpace(memory)), SystemPromptPriorityMemory)
@@ -180,7 +180,17 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	builder.AddSection(SystemPromptSectionEnvironment, buildEnvironmentSection(opts.ProjectRoot, sbRoot, denyRules), SystemPromptPriorityEnvironment)
 
-	skReg, skErrs := buildSkillsRegistry(opts)
+	// 子 Runtime spawn（subagent 派发 / 记忆抽取 / 记忆整理）经 buildSubOptions
+	// 继承父 opts.skReg：走快照拷贝复用父已构建的注册表，不再逐个重读解析
+	// SKILL.md（74 个 YAML 解析/spawn 的纯浪费）；快照语义保证父后续动态变更
+	// 不影响已 spawn 的子。仅进程首个 Runtime（skReg 为 nil）走全量加载。
+	var skReg *skills.Registry
+	var skErrs []error
+	if opts.skReg != nil {
+		skReg, skErrs = copySkillsRegistry(opts.skReg)
+	} else {
+		skReg, skErrs = buildSkillsRegistry(opts)
+	}
 	for _, err := range skErrs {
 		runtimeLogger.warnf("skill loader warning: %v", err)
 	}
@@ -595,6 +605,10 @@ func (rt *Runtime) ReloadAgentsMD() error {
 			SystemPromptPriorityMemory,
 		)
 	}
+	// 同步更新解析缓存：后续 spawn 的子 Runtime 复用此结果，保证子的 Memory
+	// 段与父重建后的段落字节一致（否则子会拿到旧缓存、父子 prompt 分叉）。
+	cached := memory
+	rt.opts.agentsMD = &cached
 	rt.opts.SystemPrompt = rt.opts.SystemPromptBuilder.Build()
 	return nil
 }
