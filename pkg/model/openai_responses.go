@@ -42,8 +42,11 @@ func NewOpenAIResponses(cfg OpenAIConfig) (Model, error) {
 		// （默认 2 次），否则两层叠加会把 MaxRetries=3 放大成最多 12 次请求。
 		option.WithMaxRetries(0),
 	}
-	if cfg.BaseURL != "" {
-		opts = append(opts, option.WithBaseURL(cfg.BaseURL))
+	// BaseURL 归一化与 completions 构造器共享同一实现（normalizeOpenAIBaseURL，
+	// 票16）：无版本段 BaseURL（https://host、https://host/）补 /v1/，两类
+	// 路径解析结果一致；带版本段形态保持原样，防口径漂移。
+	if baseURL := normalizeOpenAIBaseURL(cfg.BaseURL); baseURL != "" {
+		opts = append(opts, option.WithBaseURL(baseURL))
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
