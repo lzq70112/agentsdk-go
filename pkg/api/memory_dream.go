@@ -282,6 +282,10 @@ func (d *memoryDreamer) saveState(bucket string, s memoryDreamState) {
 // 原主，无键文件宁缺勿错；已有键由 dream 提示词指引模型保留。
 func (d *memoryDreamer) buildSubOptions(bucket, dreamPrompt string) Options {
 	sub := d.rt.opts
+	// AGENTS.md 解析缓存取父 runtime 活值（经 rt.mu 读，对齐抽取子代理）：
+	// 整体值拷贝不持锁，ReloadAgentsMD 可并发更新 rt.opts.agentsMD，活值覆盖
+	// 消除该字段的读写竞争；语义不变（子仍拿派发时刻的快照）。
+	sub.agentsMD = d.rt.agentsMDCached()
 	sub.Memory = &MemoryOptions{Enabled: boolValuePtr(false)}
 	sub.EnabledBuiltinTools = strings.Split(memoryDreamTools, ",")
 	// 工具彻底收敛：EnabledBuiltinTools 白名单只作用 SDK 内置工具，宿主注入的

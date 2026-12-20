@@ -302,6 +302,10 @@ func renderMemoryExtractPrompt(p extractPromptParams) string {
 // System 换成渲染后的 extract 提示词，历史只含调用方切好的游标后新消息。
 func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Message, extractPrompt string) Options {
 	sub := e.rt.opts
+	// AGENTS.md 解析缓存取父 runtime 活值（经 rt.mu 读）：上面的整体值拷贝
+	// 不持锁，ReloadAgentsMD 可并发更新 rt.opts.agentsMD，活值覆盖消除该字
+	// 段的读写竞争；语义不变（子仍拿派发时刻的快照）。
+	sub.agentsMD = e.rt.agentsMDCached()
 	// 防递归：Memory 整链路关闭（无常驻提示/无召回/无守卫/无沙箱放行），
 	// 子回合也就不会再触发抽取。
 	sub.Memory = &MemoryOptions{Enabled: boolValuePtr(false)}

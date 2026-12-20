@@ -766,6 +766,20 @@ func (rt *Runtime) DisabledSkills() []string {
 	return append([]string(nil), rt.opts.DisabledSkills...)
 }
 
+// agentsMDCached 返回当前 AGENTS.md 解析缓存快照（nil=尚未成功解析）。
+// ReloadAgentsMD 持 rt.mu 写 rt.opts.agentsMD，而 subagentTool 持有的是注册
+// 时的 opts 值拷贝（reload 不回写）——派发装配点必须经此活值读取，否则
+// reload 后新派发的子 Runtime 拿旧解析结果，父子 prompt 的 Memory 段分叉。
+// 读经 rt.mu 与写互斥；返回的 *string 不可变，调用方持有后共享安全。
+func (rt *Runtime) agentsMDCached() *string {
+	if rt == nil {
+		return nil
+	}
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.opts.agentsMD
+}
+
 // DisabledMCP 返回当前禁用 MCP server 清单的快照。
 func (rt *Runtime) DisabledMCP() []string {
 	if rt == nil {

@@ -253,12 +253,15 @@ func newSubSessionID(sessionID string) string {
 
 // parentContext 装配父 runtime 传给子 agent 派发链的全部继承状态（唯一装配点，
 // 字段约定见 subagentParentContext）。实时禁用清单取自主 runtime 的当前值，
-// 快照克隆防共享；runtime 为 nil 时保留 t.opts 快照原值。
+// 快照克隆防共享；runtime 为 nil 时保留 t.opts 快照原值。AGENTS.md 解析缓存
+// 同取主 runtime 活值：ReloadAgentsMD 只更新 rt.opts（不回写 t.opts 注册时
+// 拷贝），不读活值的话 reload 后派发的子会拿到旧解析、父子 prompt 分叉。
 func (t *subagentTool) parentContext() subagentParentContext {
 	pc := subagentParentContext{BaseOptions: t.opts}
 	if t.runtime != nil {
 		pc.BaseOptions.DisabledSkills = t.runtime.DisabledSkills()
 		pc.BaseOptions.DisabledMCP = t.runtime.DisabledMCP()
+		pc.BaseOptions.agentsMD = t.runtime.agentsMDCached()
 	}
 	return pc
 }

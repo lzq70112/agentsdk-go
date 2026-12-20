@@ -221,6 +221,46 @@ func TestSubRuntimeDisabledSkillsSnapshot(t *testing.T) {
 	}
 }
 
+// TestSubRuntimeAgentsMDReloadPropagation 锁 ReloadAgentsMD→spawn 传播契约：
+// 宿主（im/admin/config_manager.go 真实调用 Admin UI 热更）reload 后新派发的
+// 子 Runtime 必须拿到父当前解析结果（parentContext 从 rt.opts 活值装配，而非
+// subagentTool 注册时的 opts 拷贝），子的 Memory 段与父当前 prompt 字节一致；
+// 同时锁快照语义不回溯——reload 前已 spawn 的子保持其 spawn 时刻快照。
+func TestSubRuntimeAgentsMDReloadPropagation(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "alpha", "alpha desc")
+	writeAgentsMD(t, root, "AGENTS-V1-CONTENT")
+	parent := newReuseTestRuntime(t, root)
+	childBefore := spawnReuseChild(t, parent)
+
+	writeAgentsMD(t, root, "AGENTS-V2-RELOADED")
+	if err := parent.ReloadAgentsMD(); err != nil {
+		t.Fatalf("ReloadAgentsMD: %v", err)
+	}
+	if !strings.Contains(parent.GetSystemPrompt(), "AGENTS-V2-RELOADED") {
+		t.Fatal("parent prompt should reflect reloaded AGENTS.md")
+	}
+
+	// reload 后 spawn：子 Memory 段与父当前段字节一致（不分叉）。
+	childAfter := spawnReuseChild(t, parent)
+	pSec, pok := parent.opts.SystemPromptBuilder.sections[SystemPromptSectionMemory]
+	cSec, cok := childAfter.opts.SystemPromptBuilder.sections[SystemPromptSectionMemory]
+	if !pok || !cok {
+		t.Fatalf("memory section missing: parent=%v child=%v", pok, cok)
+	}
+	if pSec.Content != cSec.Content {
+		t.Fatalf("reloaded child memory section diverged from parent:\n--- parent ---\n%q\n--- child ---\n%q", pSec.Content, cSec.Content)
+	}
+	if !strings.Contains(childAfter.GetSystemPrompt(), "AGENTS-V2-RELOADED") {
+		t.Fatal("child spawned after reload must carry the reloaded AGENTS.md parse")
+	}
+
+	// 快照语义不回溯：reload 前已 spawn 的子保持 V1 快照。
+	if strings.Contains(childBefore.GetSystemPrompt(), "AGENTS-V2-RELOADED") {
+		t.Fatal("child spawned before reload must keep its spawn-time snapshot")
+	}
+}
+
 // TestConcurrentSubRuntimeSpawnRegistryRace 并发执行本票引入的 spawn 共享读
 // 路径（copySkillsRegistry 注册表快照拷贝 + buildSubOptions 子选项装配），
 // 同时对父注册表做动态写（SetDisabledSkills/ReloadSkill/UnregisterSkill），
