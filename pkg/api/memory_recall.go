@@ -146,6 +146,12 @@ type memoryRuntime struct {
 	recallMu  sync.Mutex
 	recallJob *memoryRecallJob
 
+	// recallReuse 是 llmSelector 召回降频的会话级沿用缓存（recallMu 保护）：
+	// 一次 LLM 选择结果在会话内沿用 memoryRecallReuseTurns 条合格消息，避免
+	// 连续对话每条消息都打一次选择小模型。条目只含文件名列表，不逐出（IM
+	// 会话量级下内存可忽略，进程退出即释放）。
+	recallReuse map[string]*memoryRecallReuse
+
 	// ctx/cancel/wg 管理本子系统全部后台 goroutine（异步召回 + 抽取），
 	// shutdown 等待退出。
 	ctx    context.Context
@@ -153,13 +159,27 @@ type memoryRuntime struct {
 	wg     sync.WaitGroup
 }
 
-// memoryRecallJob 是一次异步召回的完整上下文：以 sessionID+requestID 标记
-// 归属回合，消费侧据此校验（多会话并发时互不串扰）。
+// memoryRecallReuseTurns 是一次 LLM 召回选择结果在同会话内的沿用回合数（含
+// 产生它的那条合格消息）：每会话首次合格消息发起选择，其后沿用同一结果直到
+// 计数耗尽再重新选择——连续对话的选择小模型调用数从「每条消息一次」降为约
+// 「每 memoryRecallReuseTurns 条一次」（10 条消息 ≤ 2 次，验收 ≤ 3 次）。
+// 失效条件刻意取最简的固定条数，不做时间窗与主题切换检测（票
+// 2026-12-20-runtime-efficiency-04「取实现最简者」）。选择结果包括「无相关
+// 记忆」（空选择），同样沿用——选择模型故障/无记忆时不会每条消息重试空转。
+const memoryRecallReuseTurns = 5
+
+// memoryRecallReuse 是一个会话的召回沿用状态。
+type memoryRecallReuse struct {
+	selected []memoryHeader // 最近一次 LLM 选择的记忆（沿用期内固定）
+	turns    int            // 已服务（含产生它的那条）的合格消息数
+}
+
+// memoryRecallJob 是一次异步召回的完整上下文：sessionID 标记归属会话（消费
+// 侧校验防跨会话串扰）；未就绪时保留槽中由同会话下一条消息续用，不作废。
 type memoryRecallJob struct {
 	sessionID   string
 	requestID   string
 	candidates  []memoryHeader
-	consumed    int
 	recentTools string
 	done        chan struct{}
 	selected    []memoryHeader
@@ -206,9 +226,10 @@ func newMemoryRuntime(opts Options, sandboxRoot string) *memoryRuntime {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &memoryRuntime{
-		cfg:      cfg,
-		store:    &memoryStore{autoDir: dir, extraDirs: extraDirs, perSession: cfg.PerSession, bucketKey: cfg.BucketKey},
-		selector: selector,
+		cfg:         cfg,
+		store:       &memoryStore{autoDir: dir, extraDirs: extraDirs, perSession: cfg.PerSession, bucketKey: cfg.BucketKey},
+		selector:    selector,
+		recallReuse: map[string]*memoryRecallReuse{},
 		guard: &memoryWriteGuard{
 			autoDir:     dir,
 			extraDirs:   extraDirs,
@@ -359,7 +380,8 @@ func asMetadataInt(v any) int {
 //
 // keywordSelector 保持一期同步语义（Select 后立即注入）；llmSelector 走异步
 // 预取：goroutine 里做模型选择，consumeMemoryRecall 在首次模型调用前
-// try-consume——未就绪则本回合放弃注入（comate consume_ready 语义）。
+// try-consume——未就绪保留槽中由同会话下一条消息续用（comate consume_ready
+// 语义 + 预取续用），选择结果并按 memoryRecallReuseTurns 在会话内沿用降频。
 func (rt *Runtime) beginMemoryRecall(prep *preparedRun) {
 	if rt == nil || rt.memory == nil {
 		return
@@ -385,7 +407,7 @@ func (rt *Runtime) beginMemoryRecall(prep *preparedRun) {
 	}
 
 	if llm, ok := rt.memory.selector.(memoryLLMSelector); ok {
-		rt.beginAsyncRecall(prep, llm, query, candidates, consumed)
+		rt.beginLLMRecall(prep, llm, query, surfaced, candidates, consumed)
 		return
 	}
 	selected := rt.memory.selector.Select(query, candidates)
@@ -395,14 +417,47 @@ func (rt *Runtime) beginMemoryRecall(prep *preparedRun) {
 	rt.appendRecallInjection(prep, selected, consumed, time.Now())
 }
 
+// beginLLMRecall 是 llmSelector 召回的入口，按序尝试三条路径：
+//  1. 会话沿用缓存未耗尽 → 用缓存的选择结果按当下去重/预算注入，不发选择
+//     调用（降频：一次选择服务 memoryRecallReuseTurns 条合格消息）；
+//  2. 槽中有本会话未消费的预取 → 不发新调用（会覆盖作废它），等其就绪由
+//     consumeMemoryRecall 续用；
+//  3. 否则发起新的异步预取。
+func (rt *Runtime) beginLLMRecall(prep *preparedRun, llm memoryLLMSelector, query string, surfaced map[string]struct{}, candidates []memoryHeader, consumed int) {
+	sessionID := strings.TrimSpace(prep.normalized.SessionID)
+	rt.memory.recallMu.Lock()
+	reuse := rt.memory.recallReuse[sessionID]
+	if reuse != nil {
+		reuse.turns++
+		if reuse.turns >= memoryRecallReuseTurns {
+			// 沿用耗尽：本条消息仍由该结果服务，删除条目让下一条重新选择。
+			delete(rt.memory.recallReuse, sessionID)
+		}
+	}
+	ownPending := rt.memory.recallJob != nil && rt.memory.recallJob.sessionID == sessionID
+	rt.memory.recallMu.Unlock()
+
+	if reuse != nil {
+		selected := filterSurfacedMemories(reuse.selected, surfaced)
+		if len(selected) > 0 {
+			rt.appendRecallInjection(prep, selected, consumed, time.Now())
+		}
+		return
+	}
+	if ownPending {
+		return
+	}
+	rt.beginAsyncRecall(prep, llm, query, candidates)
+}
+
 // beginAsyncRecall 为 llmSelector 发起预取 goroutine：单槽存放任务，goroutine
-// 完成后关闭 done。结果由本回合的 consumeMemoryRecall 消费；无人消费则作废。
-func (rt *Runtime) beginAsyncRecall(prep *preparedRun, llm memoryLLMSelector, query string, candidates []memoryHeader, consumed int) {
+// 完成后关闭 done。结果由本回合的 consumeMemoryRecall 消费；未就绪保留槽中
+// 由同会话下一条消息续用，跨会话被新预取覆盖时作废。
+func (rt *Runtime) beginAsyncRecall(prep *preparedRun, llm memoryLLMSelector, query string, candidates []memoryHeader) {
 	job := &memoryRecallJob{
 		sessionID:   strings.TrimSpace(prep.normalized.SessionID),
 		requestID:   strings.TrimSpace(prep.normalized.RequestID),
 		candidates:  candidates,
-		consumed:    consumed,
 		recentTools: memoryRecentToolsSection(collectRecentToolNames(prep.history.All(), memoryRecentToolsLimit)),
 		done:        make(chan struct{}),
 	}
@@ -417,18 +472,19 @@ func (rt *Runtime) beginAsyncRecall(prep *preparedRun, llm memoryLLMSelector, qu
 	}()
 }
 
-// consumeMemoryRecall 在本回合首次模型调用前尝试消费异步召回：任务就绪则
-// 注入，未就绪则放弃（绝不阻塞、绝不晚到）。只消费归属本回合的任务，
-// 其他会话/回合的迟到结果留在槽内由归属方处理或被覆盖作废。
+// consumeMemoryRecall 在本回合首次模型调用前尝试消费异步召回：就绪则注入并
+// 写入会话沿用缓存；未就绪则保留在槽中（不作废），由同会话下一条消息续用
+// （绝不阻塞、绝不晚到本回合）。只消费本会话的任务，其他会话的留在槽内由
+// 归属方消费或被新预取覆盖作废。
 func (rt *Runtime) consumeMemoryRecall(prep *preparedRun) {
 	if rt == nil || rt.memory == nil {
 		return
 	}
+	sessionID := strings.TrimSpace(prep.normalized.SessionID)
 	rt.memory.recallMu.Lock()
 	job := rt.memory.recallJob
-	if job != nil && (job.sessionID != strings.TrimSpace(prep.normalized.SessionID) ||
-		job.requestID != strings.TrimSpace(prep.normalized.RequestID)) {
-		job = nil // 归属其他回合：不动槽，由归属方消费或被覆盖作废
+	if job != nil && job.sessionID != sessionID {
+		job = nil // 归属其他会话：不动槽，互不串扰
 	}
 	if job != nil {
 		rt.memory.recallJob = nil
@@ -440,13 +496,40 @@ func (rt *Runtime) consumeMemoryRecall(prep *preparedRun) {
 	select {
 	case <-job.done:
 	default:
-		runtimeLogger.printf("[api:memory] llm recall not ready, skip injection this turn session=%s", job.sessionID)
+		// 未就绪：放回槽中供同会话下一条消息续用（已花的调用不白烧），
+		// 本回合放弃注入。槽已被其他会话的预取覆盖时不放回。
+		rt.memory.recallMu.Lock()
+		if rt.memory.recallJob == nil {
+			rt.memory.recallJob = job
+		}
+		rt.memory.recallMu.Unlock()
+		runtimeLogger.printf("[api:memory] llm recall not ready, retained for next turn session=%s", job.sessionID)
 		return
 	}
+	rt.rememberRecallReuse(sessionID, job.selected)
 	if len(job.selected) == 0 {
 		return
 	}
-	rt.appendRecallInjection(prep, job.selected, job.consumed, time.Now())
+	// 注入按当下历史重算去重与预算：沿用/续用的选择结果不重复注入已 surface
+	// 过的记忆，也不突破会话预算。
+	surfaced, consumed := memorySessionUsage(prep.history.All())
+	selected := filterSurfacedMemories(job.selected, surfaced)
+	if len(selected) == 0 {
+		return
+	}
+	runtimeLogger.printf("[api:memory] llm recall consumed session=%s paths=%d", sessionID, len(selected))
+	rt.appendRecallInjection(prep, selected, consumed, time.Now())
+}
+
+// rememberRecallReuse 把一次 LLM 选择结果写入会话沿用缓存（turns=1 表示产生
+// 它的那条消息已由这次选择服务）。
+func (rt *Runtime) rememberRecallReuse(sessionID string, selected []memoryHeader) {
+	rt.memory.recallMu.Lock()
+	if rt.memory.recallReuse == nil {
+		rt.memory.recallReuse = map[string]*memoryRecallReuse{}
+	}
+	rt.memory.recallReuse[sessionID] = &memoryRecallReuse{selected: selected, turns: 1}
+	rt.memory.recallMu.Unlock()
 }
 
 // injectMemoryDirHint 在 PerSession 模式下向会话历史注入一条"本会话记忆目录"
