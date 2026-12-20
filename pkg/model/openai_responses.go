@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -38,12 +37,20 @@ func NewOpenAIResponses(cfg OpenAIConfig) (Model, error) {
 
 	opts := []option.RequestOption{
 		option.WithAPIKey(apiKey),
+		// 重试语义对齐 openai.go（票02/票13）：统一收敛到 doWithRetry 一层
+		// （可重试矩阵 + 退避封顶 + Retry-After）。禁用 openai-go 内部重试
+		// （默认 2 次），否则两层叠加会把 MaxRetries=3 放大成最多 12 次请求。
+		option.WithMaxRetries(0),
 	}
 	if cfg.BaseURL != "" {
 		opts = append(opts, option.WithBaseURL(cfg.BaseURL))
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
+	} else {
+		// 默认 HTTP client 与 completions 路径共享（newOpenAIHTTPClient）：
+		// 响应头 120s + 读空闲 120s，无整体 Deadline——长 SSE 流不被误杀。
+		opts = append(opts, option.WithHTTPClient(newOpenAIHTTPClient()))
 	}
 
 	client := openai.NewClient(opts...)
@@ -98,6 +105,11 @@ func (m *openaiResponsesModel) CompleteStream(ctx context.Context, req Request, 
 
 	recordModelRequest(ctx, req)
 
+	// 截断防护语义对齐 openai.go（票02）：流正常结束但从未收到
+	// response.completed（Responses API 的终止事件）视为链路中断——首次
+	// 返回哨兵触发重试（链路恢复即自愈）；重试仍截断则 fail-open 放行，
+	// 避免从不发 completed 事件的兼容网关被重试打满误杀。
+	truncationSeen := false
 	return m.doWithRetry(ctx, func(ctx context.Context) error {
 		params := m.buildResponsesParams(req)
 
@@ -175,6 +187,14 @@ func (m *openaiResponsesModel) CompleteStream(ctx context.Context, req Request, 
 
 		if err := stream.Err(); err != nil {
 			return err
+		}
+
+		if finalResponse == nil {
+			if !truncationSeen {
+				truncationSeen = true
+				return errOpenAIStreamTruncated
+			}
+			// 第二次仍无 response.completed：放行（fail-open），不再重试。
 		}
 
 		// Emit completed tool calls
@@ -283,27 +303,11 @@ func (m *openaiResponsesModel) selectModel(override string) string {
 	return m.model
 }
 
+// doWithRetry 语义对齐 openai.go（票02/票13）：委托共享的单层重试循环
+// doOpenAIRetry——可重试矩阵（4xx 仅 408/429、未知错误不重试）+ Retry-After
+// 优先的封顶退避。
 func (m *openaiResponsesModel) doWithRetry(ctx context.Context, fn func(context.Context) error) error {
-	attempts := 0
-	for {
-		err := fn(ctx)
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !isOpenAIRetryable(err) || attempts >= m.maxRetries {
-			return err
-		}
-		attempts++
-		backoff := time.Duration(attempts*attempts) * 100 * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
-		}
-	}
+	return doOpenAIRetry(ctx, m.maxRetries, fn)
 }
 
 func buildResponsesInput(msgs []Message) responses.ResponseNewParamsInputUnion {

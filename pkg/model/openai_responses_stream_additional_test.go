@@ -150,6 +150,9 @@ func TestOpenAIResponsesModel_CompleteStream_CallbackErrors(t *testing.T) {
 			events: []ssestream.Event{
 				{Data: []byte(`{"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","name":"bash","call_id":"call_1"}}`)},
 				{Data: []byte(`{"type":"response.function_call_arguments.done","item_id":"item_1","arguments":"{\"a\":1}"}`)},
+				// 正常终止事件：截断防护（票13）以 response.completed 缺失判
+				// 异常，本用例锁定的是 toolcall 回调错误传播，需补齐终止事件。
+				{Data: []byte(`{"type":"response.completed","response":{"status":"completed"}}`)},
 			},
 		}
 		stream := ssestream.NewStream[responses.ResponseStreamEventUnion](decoder, nil)

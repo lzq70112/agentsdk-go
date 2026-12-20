@@ -471,6 +471,15 @@ func (m *openaiModel) buildParams(req Request) openai.ChatCompletionNewParams {
 }
 
 func (m *openaiModel) doWithRetry(ctx context.Context, fn func(context.Context) error) error {
+	return doOpenAIRetry(ctx, m.maxRetries, fn)
+}
+
+// doOpenAIRetry 是 OpenAI 两个 provider（chat completions / responses）共享的
+// 单层重试循环：可重试矩阵判定（isOpenAIRetryable）+ Retry-After 优先的封顶
+// 退避（openAIBackoff）。两路径共用同一实现，防止语义漂移（票02/票13）。
+// 打满预算时错误文本带上实际尝试次数（宿主/前端据此提示「已自动重试仍未
+// 恢复」）；%w 保持错误链，上层 errors.As 对 *openai.Error 的判定不受影响。
+func doOpenAIRetry(ctx context.Context, maxRetries int, fn func(context.Context) error) error {
 	attempts := 0
 	for {
 		err := fn(ctx)
@@ -483,10 +492,7 @@ func (m *openaiModel) doWithRetry(ctx context.Context, fn func(context.Context) 
 		if !isOpenAIRetryable(err) {
 			return err
 		}
-		if attempts >= m.maxRetries {
-			// 可重试错误打满预算：错误文本带上实际尝试次数（宿主/前端据此
-			// 提示「已自动重试仍未恢复」）；%w 保持错误链，上层 errors.As
-			// 对 *openai.Error 的判定不受影响。
+		if attempts >= maxRetries {
 			return fmt.Errorf("model request failed after %d attempts: %w", attempts+1, err)
 		}
 		attempts++
