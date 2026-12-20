@@ -213,14 +213,17 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// memory_review 的桶目录解析闭包：延迟到工具 Execute 时才解析（此时
 	// 会话 ID 已注入 ctx），Memory 禁用/无目录时为 nil，工具不注册。
 	opts.memoryBucketDir = newMemoryBucketDirResolver(opts)
+	// MCP server 配置先于 registerTools 收集：withToolSearch 的存在性判定
+	// 需要 server 级 Deferred 标志（票11）；工具的实际连接注册仍在其后的
+	// registerMCPServers 进行，此处只是纯配置合并，无 IO。
+	opts.mcpServers = collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins))
 	subagent, bash, err := registerTools(registry, opts, settings, opts.skReg)
 	if err != nil {
 		return nil, err
 	}
-	mcpServers := collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins))
 	// 先连接再构建说明清单：单个 MCP 连接失败只降级跳过（不炸 New），清单
 	// 按实际连通名单生成，避免模型看到配了却不可用的工具面。
-	connectedMCPServers := registerMCPServers(ctx, registry, sbox, mcpServers)
+	connectedMCPServers := registerMCPServers(ctx, registry, sbox, opts.mcpServers)
 	if listing := buildMCPInstructionsListing(connectedMCPServers); listing != "" {
 		builder.AddSection(SystemPromptSectionMCPInstructions, listing, SystemPromptPriorityMCPInstructions)
 	}
@@ -657,6 +660,7 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 		Env:           cfg.Env,
 		EnabledTools:  cfg.EnabledTools,
 		DisabledTools: cfg.DisabledTools,
+		Deferred:      cfg.Deferred,
 	}
 	if cfg.TimeoutSeconds > 0 {
 		opts.Timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
@@ -665,6 +669,11 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 		opts.ToolTimeout = time.Duration(cfg.ToolTimeoutSeconds) * time.Second
 	}
 
+	// 边界语义（票11）：动态注册发生在 deferredToolState 构建之后（New() 时按
+	// 注册表快照生成），此刻 rt.deferred.tools 不含本 server 的工具——wrapper
+	// 的 ShouldDefer 报告生效（ToolSearch 可搜到），但下发过滤不生效（工具仍
+	// 进下发列表，激活定义注入跳过）。deferred 配置的完整生效以重启后 New()
+	// 路径为准；此处的透传保证配置不静默丢失。
 	return rt.registry.RegisterMCPServerWithOptions(ctx, spec, name, opts)
 }
 

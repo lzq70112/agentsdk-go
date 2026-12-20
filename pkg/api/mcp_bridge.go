@@ -17,6 +17,9 @@ type mcpServer struct {
 	EnabledTools       []string
 	DisabledTools      []string
 	ToolTimeoutSeconds int
+	// Deferred 来自 MCPServerConfig.Deferred（票11）：server 级 deferred 标志，
+	// withToolSearch 据此决定是否附加 tool_search，wrapper 据此报告 ShouldDefer。
+	Deferred bool
 }
 
 // collectMCPServers merges explicit API inputs, settings.json entries, plugin
@@ -103,6 +106,7 @@ func mcpServerFromConfig(name string, cfg config.MCPServerConfig) mcpServer {
 		EnabledTools:       cfg.EnabledTools,
 		DisabledTools:      cfg.DisabledTools,
 		ToolTimeoutSeconds: cfg.ToolTimeoutSeconds,
+		Deferred:           cfg.Deferred,
 	}
 }
 

@@ -44,6 +44,11 @@ type MCPServerOptions struct {
 	EnabledTools  []string
 	DisabledTools []string
 	ToolTimeout   time.Duration
+	// Deferred 标记该 server 的全部工具经 ToolSearch 按需暴露（注册进注册表
+	// 但不进下发 tools 数组）；零值 false=现状全量下发。只影响 wrapper 的
+	// ShouldDefer 报告，不影响连接（不参与会话池签名——同 spec 不同标志共享
+	// 同一条连接是安全的）。
+	Deferred bool
 }
 
 // MCPServerInfo describes a registered MCP server for management/inspection.
@@ -515,6 +520,7 @@ func buildRemoteToolWrappers(session *mcp.ClientSession, serverName string, tool
 			schema:      schema,
 			session:     session,
 			timeout:     opts.ToolTimeout,
+			deferred:    opts.Deferred,
 		})
 		names = append(names, toolName)
 	}
@@ -950,11 +956,18 @@ type remoteTool struct {
 	schema      *JSONSchema
 	session     *mcp.ClientSession
 	timeout     time.Duration
+	// deferred 来自所属 server 的 MCPServerOptions.Deferred（票11）：true 时
+	// 工具经 ToolSearch 按需暴露，不进下发 tools 数组。
+	deferred bool
 }
 
 func (r *remoteTool) Name() string        { return r.name }
 func (r *remoteTool) Description() string { return r.description }
 func (r *remoteTool) Schema() *JSONSchema { return r.schema }
+
+// ShouldDefer 实现 DeferrableProvider：deferred 标记的 MCP 工具不进下发
+// tools 数组（执行仍走注册表，激活定义经会话消息流注入——KV cache 契约）。
+func (r *remoteTool) ShouldDefer() bool { return r.deferred }
 
 func (r *remoteTool) Execute(ctx context.Context, params map[string]interface{}) (*ToolResult, error) {
 	if r.session == nil {

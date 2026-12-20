@@ -442,6 +442,11 @@ type Options struct {
 	// 并返回其 auto 记忆桶绝对路径，供 memory_review 内置工具消费；Memory
 	// 禁用或无派生目录时为 nil（工具不注册）。仅 New() 内部设置，宿主不可见。
 	memoryBucketDir func(context.Context) (string, error)
+	// mcpServers 是 New() 时 collectMCPServers 的合并结果（settings + 显式 +
+	// 插件，已应用 disabled/managed 策略）：registerTools 需在 MCP 实际连接
+	// 注册前感知 server 级 Deferred 标志，以决定是否附加 tool_search（票11）。
+	// 仅 New() 内部设置，宿主不可见。
+	mcpServers []mcpServer
 }
 
 func DefaultSubagentDefinitions() []subagents.Definition {

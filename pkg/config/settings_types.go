@@ -127,6 +127,10 @@ type MCPServerConfig struct {
 	EnabledTools       []string          `json:"enabledTools,omitempty"`       // optional remote tool allowlist
 	DisabledTools      []string          `json:"disabledTools,omitempty"`      // optional remote tool denylist
 	ToolTimeoutSeconds int               `json:"toolTimeoutSeconds,omitempty"` // optional timeout for each MCP tool call
+	// Deferred=true 时该 server 的全部工具经 ToolSearch 按需暴露：注册进
+	// 注册表但常驻下发面只保留 tool_search，工具定义在模型搜索激活后经会话
+	// 消息流注入（KV cache 友好）。零值 false=现状全量下发（向后兼容）。
+	Deferred bool `json:"deferred,omitempty"`
 }
 
 // MCPServerRule constrains which MCP servers can be enabled.

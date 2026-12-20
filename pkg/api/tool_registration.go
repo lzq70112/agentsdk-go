@@ -83,7 +83,7 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			tools = append(tools, opts.CustomTools...)
 		}
 	}
-	tools = withToolSearch(tools, opts.DisableDeferredTools)
+	tools = withToolSearch(registry, tools, opts.DisableDeferredTools, opts.mcpServers)
 
 	disallowed := toLowerSet(opts.DisallowedTools)
 	if settings != nil && len(settings.DisallowedTools) > 0 {
@@ -137,7 +137,14 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 // withToolSearch 在存在 deferred 工具且机制未整体关闭时附加 tool_search
 // 发现工具；宿主已自带同名工具时不重复附加。DisableDeferredTools=true 时
 // deferred 机制整体关闭，deferred 标记视为普通工具全量下发。
-func withToolSearch(tools []tool.Tool, disableDeferred bool) []tool.Tool {
+//
+// 存在性判定覆盖两类来源：tools 切片里的 DeferrableProvider 实现，以及
+// mcpServers 配置的 server 级 Deferred 标志——MCP 工具此刻尚未注册（生产顺序
+// registerTools → registerMCPServers），构造期扫描不到。发现面由
+// NewToolSearchToolFromRegistry 在 Execute 时经注册表现读，后注册的 MCP
+// deferred 工具可被搜到——否则只有 MCP 工具 deferred 时出现「被 deferred 过滤
+// 但 ToolSearch 搜不到」的死工具（票10 审查前瞻风险，票11 修复）。
+func withToolSearch(registry *tool.Registry, tools []tool.Tool, disableDeferred bool, mcpServers []mcpServer) []tool.Tool {
 	hasDeferred := false
 	for _, impl := range tools {
 		if impl != nil && canonicalToolName(impl.Name()) == canonicalToolName(toolbuiltin.ToolSearchName) {
@@ -147,10 +154,16 @@ func withToolSearch(tools []tool.Tool, disableDeferred bool) []tool.Tool {
 			hasDeferred = true
 		}
 	}
+	for _, server := range mcpServers {
+		if server.Deferred {
+			hasDeferred = true
+			break
+		}
+	}
 	if !hasDeferred || disableDeferred {
 		return tools
 	}
-	return append(tools, toolbuiltin.NewToolSearchTool(tools))
+	return append(tools, toolbuiltin.NewToolSearchToolFromRegistry(registry))
 }
 
 func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, settings *config.Settings, skReg *skills.Registry, visionEnabled bool) map[string]func() tool.Tool {
@@ -280,6 +293,7 @@ func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *s
 			Env:           server.Env,
 			EnabledTools:  server.EnabledTools,
 			DisabledTools: server.DisabledTools,
+			Deferred:      server.Deferred,
 		}
 		if server.TimeoutSeconds > 0 {
 			opts.Timeout = time.Duration(server.TimeoutSeconds) * time.Second
@@ -311,7 +325,9 @@ func hasMCPServerOptions(opts tool.MCPServerOptions) bool {
 		opts.Timeout > 0 ||
 		len(opts.EnabledTools) > 0 ||
 		len(opts.DisabledTools) > 0 ||
-		opts.ToolTimeout > 0
+		opts.ToolTimeout > 0 ||
+		// Deferred 单独存在也必须走 WithOptions 路径，否则标志在注册时丢失。
+		opts.Deferred
 }
 
 func enforceSandboxHost(manager *sandbox.Manager, server string) error {

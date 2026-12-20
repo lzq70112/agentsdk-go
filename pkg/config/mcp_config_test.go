@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -70,4 +72,21 @@ func TestValidateSettingsMCPHeaderAndTimeoutErrors(t *testing.T) {
 	require.Contains(t, err.Error(), "headers")
 	require.Contains(t, err.Error(), "enabledTools")
 	require.Contains(t, err.Error(), "disabledTools")
+}
+
+// MCPServerConfig.Deferred（票11）是宿主按 server 粒度做工具瘦身的配置入口，
+// 落盘格式锁定为 "deferred"：true 显式序列化，false 走 omitempty 缺省——
+// 未标记的存量配置文件字节不变。
+func TestMCPServerConfigDeferredJSONRoundTrip(t *testing.T) {
+	data, err := json.Marshal(MCPServerConfig{Type: "stdio", Command: "stub", Deferred: true})
+	require.NoError(t, err)
+	require.True(t, strings.Contains(string(data), `"deferred":true`))
+
+	data, err = json.Marshal(MCPServerConfig{Type: "stdio", Command: "stub"})
+	require.NoError(t, err)
+	require.False(t, strings.Contains(string(data), "deferred"))
+
+	var cfg MCPServerConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"stdio","command":"stub","deferred":true}`), &cfg))
+	require.True(t, cfg.Deferred)
 }
