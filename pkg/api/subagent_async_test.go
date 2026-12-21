@@ -164,3 +164,22 @@ func TestRuntimeCanDisableSubagentSummaryInjection(t *testing.T) {
 		t.Fatalf("history len = %d, want 1 when summary injection disabled", history.Len())
 	}
 }
+
+// TestFormatSubagentResultMessage_ResumeGuidanceOnlyWithSubSessionID 验证注入主会话
+// 的失败结果消息：带子会话 ID 时附续跑指引（失败子会话历史已保留，模型凭 ID
+// 追问续跑），空 ID（subMgr 链 task id 语义不同时复用本函数）不附——指引凭空
+// 出现会让模型去追问一个不存在的子会话。
+func TestFormatSubagentResultMessage_ResumeGuidanceOnlyWithSubSessionID(t *testing.T) {
+	withID := formatSubagentResultMessage("analyzer", "task", "error", "out", "boom", "test-session-sub-abc")
+	if !strings.Contains(withID, "\nError: boom") {
+		t.Fatalf("error line missing: %s", withID)
+	}
+	if !strings.Contains(withID, "Resume:") || !strings.Contains(withID, "test-session-sub-abc") {
+		t.Fatalf("resume guidance missing with sub session id: %s", withID)
+	}
+
+	withoutID := formatSubagentResultMessage("analyzer", "task", "error", "out", "boom", "")
+	if strings.Contains(withoutID, "Resume:") {
+		t.Fatalf("resume guidance should be omitted without sub session id: %s", withoutID)
+	}
+}

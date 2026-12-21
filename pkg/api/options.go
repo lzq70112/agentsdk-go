@@ -237,6 +237,15 @@ type SubagentCompletion struct {
 	Err           error
 }
 
+// SubagentHistorySnapshot 是宿主持久化的子会话历史快照（SubagentHistoryLoader
+// 的返回载荷）。History 是子会话自身的隔离历史（不含主会话历史）；TypeName 是
+// 首次派发的类型名（空 = 默认通用型），续跑时据此还原子 agent 的身份提示词并
+// 做追问类型校验。
+type SubagentHistorySnapshot struct {
+	History  []message.Message
+	TypeName string
+}
+
 type ModelFactory interface {
 	Model(ctx context.Context) (model.Model, error)
 }
@@ -391,6 +400,13 @@ type Options struct {
 	// SubagentCompletionHandler 在每次子 agent 完成时被调用（同步派发与后台任务都会触发），
 	// 携带该子会话的隔离历史快照，供宿主在 SDK 之外落盘或观测。为 nil 时不回调。
 	SubagentCompletionHandler func(SubagentCompletion)
+
+	// SubagentHistoryLoader 在追问续跑的内存缓存未命中时被调用（典型：进程重启
+	// 后凭宿主落盘的快照续跑——落盘经 SubagentCompletionHandler 由宿主完成，SDK
+	// 不接触磁盘）。返回错误（含快照不存在）按"找不到子会话"拒绝追问；加载成功
+	// 的历史回填内存缓存供后续追问复用。为 nil 时不回落，行为与未持久化一致。
+	// 随 buildSubOptions 经 BaseOptions 继承给子 runtime。
+	SubagentHistoryLoader func(mainSessionID, subSessionID string) (SubagentHistorySnapshot, error)
 
 	// ScheduledFireHandler 在 cron 任务到期并成功注入会话后被调用，参数是推进后
 	// 的任务快照（recurring 含新 NextRun；one-shot 含终态 LastRun）。注入只落

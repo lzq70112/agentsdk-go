@@ -82,6 +82,12 @@ func formatSubagentResultMessage(name, instruction, status, output, errText, sub
 	if trimmed := strings.TrimSpace(errText); trimmed != "" {
 		builder.WriteString("\nError: ")
 		builder.WriteString(trimmed)
+		// 失败子会话的历史已缓存/落盘（取消的任务不走到这里——调用方提前
+		// 返回），给出续跑凭据：模型凭 ID 追问即可带完整工作记忆续跑，无需
+		// 从零重派。subSessionID 为空（subMgr 链 task id 语义不同）不提示。
+		if subSessionID != "" {
+			builder.WriteString(fmt.Sprintf("\nResume: 该子会话的工作记忆已保留，携带 [sub_session_id: %s] 以 sub_session_id 参数追问，可带完整上下文续跑。", subSessionID))
+		}
 	}
 	return builder.String()
 }

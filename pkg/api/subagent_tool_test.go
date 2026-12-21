@@ -3170,3 +3170,341 @@ func TestSubagentTool_TruncatedButNonEmptyOutputNotFailed(t *testing.T) {
 		t.Fatalf("SubagentCompletion.StopReason = %q, want %q", captured.StopReason, "length")
 	}
 }
+
+// ---- 对齐 Claude 的失败子 agent 续跑语义：失败缓存历史、partial 标记、
+// 取消例外、宿主落盘回落。----
+
+// failOnceMockModel 只在第 failOn 次调用返回错误，其余调用透传底层
+// recordingMockModel：主回合与续跑不受影响，只有首次子 agent 迭代失败。
+type failOnceMockModel struct {
+	*recordingMockModel
+	failOn int
+	count  int
+	mu     sync.Mutex
+}
+
+func (m *failOnceMockModel) Complete(ctx context.Context, req model.Request) (*model.Response, error) {
+	m.mu.Lock()
+	m.count++
+	n := m.count
+	m.mu.Unlock()
+	if n == m.failOn {
+		return nil, errors.New("模型调用失败")
+	}
+	return m.recordingMockModel.Complete(ctx, req)
+}
+
+func (m *failOnceMockModel) CompleteStream(ctx context.Context, req model.Request, cb model.StreamHandler) error {
+	resp, err := m.Complete(ctx, req)
+	if err != nil {
+		return err
+	}
+	if cb != nil {
+		if err := cb(model.StreamResult{Final: true, Response: resp}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestSubagentTool_FailedDispatchCachesHistoryForResume 验证对齐 Claude 的核心语义：
+// 执行失败的子 agent 不再丢光上下文——失败结果透出 sub_session_id 与续跑指引，
+// 凭 ID 追问可带着失败前的完整工作记忆在原子会话续跑。丢了它，出错/到限的子
+// agent 只能从零重派，长任务前功尽弃。
+func TestSubagentTool_FailedDispatchCachesHistoryForResume(t *testing.T) {
+	ctx := context.Background()
+	mm := &recordingMockModel{}
+	// 第 2 次模型调用 = 首次派发的子 agent 首轮迭代：失败；续跑时成功。
+	fm := &failOnceMockModel{recordingMockModel: mm, failOn: 2}
+
+	sessionID := "test-session"
+	mainOpts := Options{
+		ModelFactory:        recordingMockModelFactory{model: fm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	}
+
+	mainRT, err := New(ctx, mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+	if _, err := mainRT.Run(ctx, Request{SessionID: sessionID, Prompt: "ping"}); err != nil {
+		t.Fatalf("main run: %v", err)
+	}
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	var subID string
+	st.opts.SubagentCompletionHandler = func(c SubagentCompletion) { subID = c.SubSessionID }
+
+	res, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":        "analyzer",
+		"instruction": "第一轮分析",
+	})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if res.Success {
+		t.Fatalf("expected dispatch failure, got success: %s", res.Output)
+	}
+	if subID == "" {
+		t.Fatal("failure completion missing sub session id")
+	}
+	// 失败结果必须透出续跑凭据：模型只能看到 Output，ID 不在里面就无法续跑。
+	if !strings.Contains(res.Output, "sub_session_id") || !strings.Contains(res.Output, subID) {
+		t.Fatalf("failure output missing resume credential %q: %s", subID, res.Output)
+	}
+
+	res2, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":           "analyzer",
+		"instruction":    "第二轮追问",
+		"sub_session_id": subID,
+	})
+	if err != nil {
+		t.Fatalf("resume after failure returned error: %v", err)
+	}
+	if !res2.Success {
+		t.Fatalf("expected resume success, got: %s", res2.Output)
+	}
+
+	// 续跑请求必须带着失败前的任务上下文（历史回放）+ 本轮追问。
+	resumeReq := mm.calls[len(mm.calls)-1]
+	joined := requestContent(&resumeReq)
+	for _, want := range []string{"[Subtask] analyzer: 第一轮分析", "[Subtask] analyzer: 第二轮追问"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("resume request missing %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestSubagentTool_CanceledDispatchDoesNotCacheHistory 验证取消例外：用户亲手终止
+//（subagent_stop / Runtime 关闭 / 父回合取消）的子 agent 不保留续跑凭据，凭 ID
+// 追问必须被拒绝——对齐 Claude「用户手动取消不可续」语义，已终止的任务不留
+// 可恢复状态。
+func TestSubagentTool_CanceledDispatchDoesNotCacheHistory(t *testing.T) {
+	// 子 agent 首轮模型调用进入 gate，ctx 取消解除阻塞（主会话不先跑）。
+	gm := &gatedMockModel{gateAt: 1, entered: make(chan struct{}), release: make(chan struct{})}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sessionID := "test-session"
+	mainOpts := Options{
+		ModelFactory:        recordingMockModelFactory{model: gm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	}
+	mainRT, err := New(context.Background(), mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	var subID string
+	st.opts.SubagentCompletionHandler = func(c SubagentCompletion) { subID = c.SubSessionID }
+
+	type outcome struct{ res *tool.ToolResult }
+	done := make(chan outcome, 1)
+	go func() {
+		res, _ := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+			"name":        "analyzer",
+			"instruction": "长耗时任务",
+		})
+		done <- outcome{res: res}
+	}()
+
+	select {
+	case <-gm.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child never started")
+	}
+	cancel()
+
+	select {
+	case out := <-done:
+		if out.res == nil || out.res.Success {
+			t.Fatalf("expected failure result on cancel, got: %+v", out.res)
+		}
+		if strings.Contains(out.res.Output, "sub_session_id") {
+			t.Fatalf("canceled output should not carry resume credential: %s", out.res.Output)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute did not return after cancel")
+	}
+
+	if subID == "" {
+		t.Fatal("completion handler missing sub session id")
+	}
+	// 取消的子会话不缓存：凭 ID 追问必须被拒绝，而不是带着空上下文假续跑。
+	res, err := st.Execute(WithToolSessionID(context.Background(), sessionID), map[string]any{
+		"name":           "analyzer",
+		"instruction":    "试图续跑",
+		"sub_session_id": subID,
+	})
+	if err != nil {
+		t.Fatalf("resume Execute returned error: %v", err)
+	}
+	if res.Success {
+		t.Fatalf("resume of canceled sub session should be rejected, got: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "找不到子会话") {
+		t.Fatalf("expected not-found rejection, got: %s", res.Output)
+	}
+}
+
+// TestSubagentTool_ResumeFallsBackToHostLoader 验证进程重启后的续跑路径：内存缓存
+// 未命中时经宿主 SubagentHistoryLoader 加载落盘快照，历史照常回放续跑，loader 收到
+// 正确的主/子会话标识。这是 Claude 磁盘 transcript（agent-*.jsonl 重启后可续）的
+// 对齐实现，丢了它重启后所有失败子会话都变成不可续跑的孤儿。
+func TestSubagentTool_ResumeFallsBackToHostLoader(t *testing.T) {
+	ctx := context.Background()
+	mm := &recordingMockModel{}
+
+	sessionID := "test-session"
+	subID := sessionID + "-sub-abc123"
+	var gotMain, gotSub string
+	mainOpts := Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+		SubagentHistoryLoader: func(mainID, subSID string) (SubagentHistorySnapshot, error) {
+			gotMain, gotSub = mainID, subSID
+			return SubagentHistorySnapshot{
+				History: []message.Message{{Role: "user", Content: "[Subtask] analyzer: 重启前的任务"}},
+			}, nil
+		},
+	}
+
+	mainRT, err := New(ctx, mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	res, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":           "analyzer",
+		"instruction":    "重启后追问",
+		"sub_session_id": subID,
+	})
+	if err != nil {
+		t.Fatalf("resume via loader returned error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected resume success via loader, got: %s", res.Output)
+	}
+	if gotMain != sessionID || gotSub != subID {
+		t.Fatalf("loader args = (%q, %q), want (%q, %q)", gotMain, gotSub, sessionID, subID)
+	}
+
+	// 续跑请求必须同时带落盘快照里的任务上下文与本轮追问。
+	joined := requestContent(&mm.calls[0])
+	for _, want := range []string{"[Subtask] analyzer: 重启前的任务", "重启后追问"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("resume request missing %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestSubagentTool_ResumeRejectsWhenHostLoaderFails 验证回落加载的失败语义：
+// loader 报错或快照为空一律按"找不到子会话"拒绝，绝不静默派发全新子 agent——
+// 否则重启后凭错误 ID 的追问会悄悄丢光上下文，模型却以为在续跑。
+func TestSubagentTool_ResumeRejectsWhenHostLoaderFails(t *testing.T) {
+	ctx := context.Background()
+	sessionID := "test-session"
+
+	cases := []struct {
+		name   string
+		loader func(string, string) (SubagentHistorySnapshot, error)
+	}{
+		{"加载报错", func(string, string) (SubagentHistorySnapshot, error) {
+			return SubagentHistorySnapshot{}, errors.New("disk io error")
+		}},
+		{"快照为空", func(string, string) (SubagentHistorySnapshot, error) {
+			return SubagentHistorySnapshot{}, nil
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mainOpts := Options{
+				ModelFactory:          recordingMockModelFactory{model: &recordingMockModel{}},
+				ProjectRoot:           t.TempDir(),
+				SystemPrompt:          "you are helpful",
+				AutoCompact:           CompactConfig{Enabled: false},
+				SubagentHistoryLoader: tc.loader,
+			}
+			mainRT, err := New(ctx, mainOpts)
+			if err != nil {
+				t.Fatalf("create main runtime: %v", err)
+			}
+			defer mainRT.Close()
+
+			st := newSubagentTool(mainOpts)
+			st.bindRuntime(mainRT)
+			res, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+				"name":           "analyzer",
+				"instruction":    "续跑",
+				"sub_session_id": sessionID + "-sub-xyz",
+			})
+			if err != nil {
+				t.Fatalf("Execute returned error: %v", err)
+			}
+			if res.Success {
+				t.Fatalf("resume should be rejected, got: %s", res.Output)
+			}
+			if !strings.Contains(res.Output, "找不到子会话") {
+				t.Fatalf("expected not-found rejection, got: %s", res.Output)
+			}
+		})
+	}
+}
+
+// TestSubagentFailureOutput_TextByErrorKind 验证失败输出的文案分支：取消不给续跑
+// 凭据（不可续语义），到限给 partial 标记，其余错误给 ID + 续跑指引——模型据此
+// 决定续跑还是拆任务重派。
+func TestSubagentFailureOutput_TextByErrorKind(t *testing.T) {
+	const id = "test-session-sub-abc"
+
+	canceled := subagentFailureOutput(context.Canceled, id)
+	if strings.Contains(canceled, "sub_session_id") || strings.Contains(canceled, id) {
+		t.Fatalf("canceled output should not carry resume credential: %s", canceled)
+	}
+
+	maxIter := subagentFailureOutput(ErrMaxIterations, id)
+	if !strings.Contains(maxIter, "partial") || !strings.Contains(maxIter, "sub_session_id") || !strings.Contains(maxIter, id) {
+		t.Fatalf("max-iterations output should carry partial marker and id: %s", maxIter)
+	}
+
+	generic := subagentFailureOutput(errors.New("boom"), id)
+	if !strings.Contains(generic, "boom") || !strings.Contains(generic, "sub_session_id") || !strings.Contains(generic, id) {
+		t.Fatalf("generic failure output should carry reason and id: %s", generic)
+	}
+}

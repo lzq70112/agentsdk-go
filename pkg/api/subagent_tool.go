@@ -130,7 +130,7 @@ func (t *subagentTool) Description() string {
 - 需要对大量上下文做整体分析、审查、总结，且更适合作为一个独立任务完整执行
 - 你希望某个任务被完整执行并返回可直接使用的结果，而不是自己一步步做完
 - 任务耗时较长、当前对话不必等待其结果时，用 background=true 后台执行
-- 对已派发的子 agent 追问时，把派发结果中的 sub_session_id 通过同名参数传回，子 agent 将带着此前完整工作记忆续跑，无需重述背景
+- 对已派发的子 agent 追问时，把派发结果中的 sub_session_id 通过同名参数传回，子 agent 将带着此前完整工作记忆续跑，无需重述背景；执行失败或到达迭代上限被截断的子 agent 同样可凭 sub_session_id 续跑（被取消的除外）
 
 何时不要使用：
 - 简单可直接回答的问题，或只需一两次工具调用就能完成的事，亲自执行更快
@@ -332,12 +332,19 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 		ReasoningEffort: TurnReasoningEffortFromContext(subCtx),
 		ModelName:       TurnModelNameFromContext(subCtx),
 	})
-	// 无论成功失败都取一次子会话历史快照：成功用于追问续跑与落盘，失败用于排查。
-	// SessionHistory 返回克隆，可安全交给回调与缓存。
+	// 无论成功失败都取一次子会话历史快照：成功用于追问续跑与落盘，失败用于续跑
+	// 与排查。SessionHistory 返回克隆，可安全交给回调与缓存。
 	history, hasHistory := subRuntime.SessionHistory(subSessionID)
 	if err != nil {
 		runtimeLogger.warnf("[subagent] 子 agent 执行失败 main_session=%s sub_session=%s name=%s duration=%s: %v",
 			sessionID, subSessionID, name, time.Since(start), err)
+		// 失败也缓存子会话历史（对齐 Claude：到限/出错的子 agent 可凭
+		// sub_session_id 续跑，而不是丢光上下文从零重派）。取消除外：取消等
+		// 于用户亲手终止（subagent_stop / Runtime 关闭 / 父回合取消），语义上
+		// 不可续；且父回合取消伴随历史回滚，续跑凭据也无从留存。
+		if hasHistory && !errors.Is(err, context.Canceled) {
+			t.storeSubSession(subSessionID, agentType, history)
+		}
 		t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, "", err)
 		return "", fmt.Errorf("子 agent 执行失败: %w", err)
 	}
@@ -365,6 +372,21 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	}
 	t.notifySubagentCompletion(sessionID, subSessionID, name, agentType, history, stopReason, nil)
 	return output, nil
+}
+
+// subagentFailureOutput 构造派发失败时返回给模型的工具结果文本。除错误原因外
+// 一并透出 sub_session_id 与续跑指引：失败（含到达迭代上限被截断）的子会话历史
+// 已进缓存与宿主落盘，模型凭 ID 追问即可带完整工作记忆续跑，无需从零重派
+//（对齐 Claude Code 的 maxTurns→partial 语义：到限子 agent 标记未完成且可续）。
+// 取消的子会话不缓存历史、续跑指引对其无意义，单列明确文案且不给 ID 指引。
+func subagentFailureOutput(err error, subSessionID string) string {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("子 agent 已被取消: %v", err)
+	}
+	if errors.Is(err, ErrMaxIterations) {
+		return fmt.Sprintf("子 agent 到达迭代上限被截断，任务未完成（partial）。其完整工作记忆已保留：携带 [sub_session_id: %s] 并以 sub_session_id 参数追问，即可带完整上下文继续该任务（无需重述背景）；也可把任务拆成更小的子任务重派。", subSessionID)
+	}
+	return fmt.Sprintf("%v\n\n[sub_session_id: %s]（子会话工作记忆已保留：携带该标识以 sub_session_id 参数追问，可带完整上下文续跑）", err, subSessionID)
 }
 
 // notifySubagentCompletion 调用宿主的子会话完成回调（若已配置）。回调在子会话历史
@@ -495,7 +517,7 @@ func (t *subagentTool) Execute(ctx context.Context, params map[string]any) (*too
 	if err != nil {
 		return &tool.ToolResult{
 			Success: false,
-			Output:  err.Error(),
+			Output:  subagentFailureOutput(err, subSessionID),
 		}, nil
 	}
 	// 把 sub_session_id 一并写进 Output：模型只能看到 Output，看不到 Data，id 必须
@@ -620,15 +642,44 @@ func (t *subagentTool) lookupSubSession(mainSessionID, subSessionID, typeName st
 		return nil, fmt.Errorf("子会话标识 %q 不属于当前会话 %q，拒绝追问", subSessionID, mainSessionID)
 	}
 	t.subMu.Lock()
-	defer t.subMu.Unlock()
 	entry, ok := t.subSessions[subSessionID]
+	t.subMu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("找不到子会话 %q 的记录（标识无效或已被清理）", subSessionID)
+		// 内存未命中：经宿主注入的 SubagentHistoryLoader 回落加载落盘快照
+		// （进程重启后凭宿主持久化的历史续跑），失败按找不到拒绝。
+		entry = t.loadSubSessionFromDisk(mainSessionID, subSessionID)
+		if entry == nil {
+			return nil, fmt.Errorf("找不到子会话 %q 的记录（标识无效或已被清理）", subSessionID)
+		}
 	}
 	if typeName != "" && !strings.EqualFold(typeName, entry.TypeName) {
 		return nil, fmt.Errorf("子会话 %q 的类型为 %q，与本次请求的 %q 不一致，追问须沿用首次派发的类型", subSessionID, entry.TypeName, typeName)
 	}
 	return entry, nil
+}
+
+// loadSubSessionFromDisk 经 SubagentHistoryLoader 加载宿主持久化的子会话快照，
+// 加载成功即回填内存缓存。loader 未配置、加载失败或快照为空时返回 nil（由调用方
+// 按"找不到子会话"拒绝）；归属前缀校验由调用方先行完成，这里不再重复。
+func (t *subagentTool) loadSubSessionFromDisk(mainSessionID, subSessionID string) *subSessionEntry {
+	if t.opts.SubagentHistoryLoader == nil {
+		return nil
+	}
+	snap, err := t.opts.SubagentHistoryLoader(mainSessionID, subSessionID)
+	if err != nil || len(snap.History) == 0 {
+		if err != nil {
+			runtimeLogger.warnf("[subagent] 子会话落盘快照加载失败 main_session=%s sub_session=%s: %v",
+				mainSessionID, subSessionID, err)
+		}
+		return nil
+	}
+	agentType := t.lookupAgentType(snap.TypeName)
+	t.storeSubSession(subSessionID, agentType, snap.History)
+	return &subSessionEntry{
+		History:   snap.History,
+		AgentType: agentType,
+		TypeName:  agentType.Name,
+	}
 }
 
 // storeSubSession 缓存子会话的历史快照与类型配置。条目发布后不再修改，
