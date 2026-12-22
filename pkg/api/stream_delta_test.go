@@ -398,3 +398,92 @@ func (m *escalationModel) CompleteStream(_ context.Context, _ model.Request, cb 
 	m.callCnt++
 	return cb(model.StreamResult{Final: true, Response: resp})
 }
+
+// thinkingDeltaModel 在 text delta 之外发射思考增量（思考型模型）。
+type thinkingDeltaModel struct {
+	reasoning []string
+	deltas    []string
+	final     *model.Response
+}
+
+func (m *thinkingDeltaModel) Complete(_ context.Context, _ model.Request) (*model.Response, error) {
+	if m.final == nil {
+		return &model.Response{Message: model.Message{Role: "assistant"}}, nil
+	}
+	return m.final, nil
+}
+
+func (m *thinkingDeltaModel) CompleteStream(_ context.Context, _ model.Request, cb model.StreamHandler) error {
+	for _, r := range m.reasoning {
+		if err := cb(model.StreamResult{Reasoning: r}); err != nil {
+			return err
+		}
+	}
+	for _, d := range m.deltas {
+		if err := cb(model.StreamResult{Delta: d}); err != nil {
+			return err
+		}
+	}
+	return cb(model.StreamResult{Final: true, Response: m.final})
+}
+
+// TestRunStreamForwardsThinkingDelta 验证意图：思考型模型的 reasoning 增量以独立
+// thinking_delta 事件到达 RunStream channel，且不占 content block 索引、不打乱
+// text 块的 start/delta/stop 生命周期。业务意义：长思考期间宿主能收到"流还活着"
+// 的进展信号并可展示思考进度，而不是整个思考期零事件（SSE 空窗被中间层误杀）。
+func TestRunStreamForwardsThinkingDelta(t *testing.T) {
+	root := newClaudeProject(t)
+	mdl := &thinkingDeltaModel{
+		reasoning: []string{"想", "一下"},
+		deltas:    []string{"答案"},
+		final:     &model.Response{Message: model.Message{Role: "assistant", Content: "答案"}},
+	}
+	rt, err := New(context.Background(), Options{ProjectRoot: root, Model: mdl})
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	stream, err := rt.RunStream(context.Background(), Request{Prompt: "go"})
+	if err != nil {
+		t.Fatalf("RunStream: %v", err)
+	}
+
+	var (
+		thinking    []string
+		textDeltas  []string
+		blockStarts []int
+		blockStops  []int
+	)
+	for evt := range stream {
+		switch evt.Type {
+		case EventThinkingDelta:
+			if evt.Delta != nil && evt.Delta.Type == "thinking_delta" {
+				thinking = append(thinking, evt.Delta.Thinking)
+			}
+		case EventContentBlockStart:
+			if evt.Index != nil {
+				blockStarts = append(blockStarts, *evt.Index)
+			}
+		case EventContentBlockStop:
+			if evt.Index != nil {
+				blockStops = append(blockStops, *evt.Index)
+			}
+		case EventContentBlockDelta:
+			if evt.Delta != nil && evt.Delta.Type == "text_delta" {
+				textDeltas = append(textDeltas, evt.Delta.Text)
+			}
+		}
+	}
+
+	if len(thinking) != 2 || thinking[0] != "想" || thinking[1] != "一下" {
+		t.Fatalf("thinking deltas=%v, want [想 一下]", thinking)
+	}
+	if len(textDeltas) != 1 || textDeltas[0] != "答案" {
+		t.Fatalf("text deltas=%v, want [答案]", textDeltas)
+	}
+	// thinking 不占 block 索引：start/stop 仍恰好各 1 次（idx=0，text 块）。
+	if len(blockStarts) != 1 || blockStarts[0] != 0 || len(blockStops) != 1 || blockStops[0] != 0 {
+		t.Fatalf("block lifecycle start=%v stop=%v, want [0] [0]", blockStarts, blockStops)
+	}
+}

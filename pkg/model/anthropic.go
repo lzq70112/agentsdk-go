@@ -231,6 +231,15 @@ func (m *anthropicModel) CompleteStream(ctx context.Context, req Request, cb Str
 
 			switch ev := event.AsAny().(type) {
 			case anthropicsdk.ContentBlockDeltaEvent:
+				// 扩展思考增量必须回调：stall 计时器只由回调重置，Claude
+				// thinking_delta 只累积不回调会让深度思考期间被误判停滞
+				// cancel（与 openai.go reasoning_content 同款缺口）。增量走
+				// Reasoning 字段，不与可见 text delta 混流。
+				if td := ev.Delta.AsThinkingDelta(); td.Thinking != "" {
+					if err := cb(StreamResult{Reasoning: td.Thinking}); err != nil {
+						return err
+					}
+				}
 				if text := ev.Delta.AsTextDelta().Text; text != "" {
 					if err := cb(StreamResult{Delta: text}); err != nil {
 						return err

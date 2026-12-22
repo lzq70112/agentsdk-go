@@ -103,10 +103,14 @@ type Response struct {
 
 // StreamResult delivers incremental updates during streaming calls.
 type StreamResult struct {
-	Delta    string
-	ToolCall *ToolCall
-	Final    bool
-	Response *Response
+	Delta string
+	// Reasoning 携带思考型模型的增量思考文本（DeepSeek reasoning_content、
+	// Claude thinking_delta）。每次非空增量都触发一次回调，上游据此重置
+	// 流式停滞计时器并可把思考进度透传给宿主；原文不进对话历史。
+	Reasoning string
+	ToolCall  *ToolCall
+	Final     bool
+	Response  *Response
 }
 
 // StreamHandler consumes streaming updates in order.

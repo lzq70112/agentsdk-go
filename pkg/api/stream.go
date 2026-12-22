@@ -31,6 +31,11 @@ const (
 	// EventCanceled 表示当前回合被用户主动取消（经 Runtime.CancelSession）。
 	// 与 EventError 区分，便于调用方干净收尾而非按失败处理。
 	EventCanceled = "canceled"
+	// EventThinkingDelta 携带思考型模型的增量思考文本（agent 扩展事件）。
+	// 思考流不占 content block 索引、不参与 text 块 start/stop 生命周期；
+	// 长思考期间该事件同时是"流还活着"的进展信号，宿主可据此展示思考
+	// 进度（计数或原文由宿主决定），原文不落对话历史。
+	EventThinkingDelta = "thinking_delta"
 )
 
 // StreamEvent represents a single SSE dispatch compatible with Anthropic's schema
@@ -76,8 +81,9 @@ type ContentBlock struct {
 
 // Delta models incremental updates for content blocks or message-level stop data.
 type Delta struct {
-	Type        string          `json:"type,omitempty"`         // Type is "text_delta" or "input_json_delta".
+	Type        string          `json:"type,omitempty"`         // Type is "text_delta", "thinking_delta" or "input_json_delta".
 	Text        string          `json:"text,omitempty"`         // Text contains the appended text fragment when Type == "text_delta".
+	Thinking    string          `json:"thinking,omitempty"`     // Thinking contains the appended reasoning fragment when Type == "thinking_delta".
 	PartialJSON json.RawMessage `json:"partial_json,omitempty"` // PartialJSON carries incremental JSON payload slices for tools.
 	StopReason  string          `json:"stop_reason,omitempty"`  // StopReason explains why a message terminated.
 }

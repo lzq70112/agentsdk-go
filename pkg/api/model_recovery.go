@@ -173,6 +173,18 @@ func runStreamCollection(ctx context.Context, mdl model.Model, req model.Request
 			default:
 			}
 		}
+		// 思考增量透传：思考型模型的 reasoning 以独立 thinking_delta 事件推送，
+		// 不占 content block 索引、不影响 text 块的 forwarded 生命周期；宿主
+		// 据此展示思考进度（原文或计数由宿主决定）。无 emit 通道时静默跳过，
+		// stall 计时器重置已在函数头的 progress 通知处完成。
+		if sr.Reasoning != "" {
+			if emit := streamEmitFromContext(ctx); emit != nil {
+				emit(ctx, StreamEvent{
+					Type:  EventThinkingDelta,
+					Delta: &Delta{Type: "thinking_delta", Thinking: sr.Reasoning},
+				})
+			}
+		}
 		// 透传底层真 SSE delta：有 streamEmit 通道时，把 delta 作为 text_delta 事件直推，
 		// 并置位 forwarded 标记，供 AfterAgent 跳过假重放。
 		if sr.Delta != "" {

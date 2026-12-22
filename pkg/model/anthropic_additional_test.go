@@ -177,6 +177,68 @@ func TestAnthropicCompleteStreamWithStubMessages(t *testing.T) {
 	}
 }
 
+// 思考增量必须驱动 cb：stall 计时器只由回调重置，Claude 扩展思考（thinking_delta）
+// 只累积不回调会让深度思考期间被判流式停滞 cancel（与 openai.go reasoning_content
+// 同款缺口）。断言：thinking_delta 触发带 Reasoning 的回调且不混入可见 text delta，
+// 最终 Response.ReasoningContent 仍由 Accumulate 路径完整组装。
+func TestAnthropicCompleteStreamThinkingDeltaTriggersCallback(t *testing.T) {
+	events := []string{
+		`{"type":"message_start","message":{}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think-a"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think-b"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}`,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"message_delta","usage":{"input_tokens":3,"output_tokens":2}}`,
+		`{"type":"message_stop"}`,
+	}
+	msgs := &fakeMessages{stream: buildStream(t, events)}
+	m := &anthropicModel{
+		msgs:             msgs,
+		model:            mapModelName(""),
+		maxTokens:        16,
+		configuredAPIKey: "key",
+	}
+	req := Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+
+	var calls []StreamResult
+	var visibleText []string
+	var final *Response
+	err := m.CompleteStream(context.Background(), req, func(sr StreamResult) error {
+		calls = append(calls, sr)
+		if sr.Delta != "" {
+			visibleText = append(visibleText, sr.Delta)
+		}
+		if sr.Final {
+			final = sr.Response
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	// 2 个 thinking 回调 + 1 个 text 回调 + final；thinking 增量各带原文。
+	if len(calls) != 4 {
+		t.Fatalf("callback count=%d, want 4 (2 thinking + 1 text + 1 final)", len(calls))
+	}
+	for i, want := range []string{"think-a", "think-b"} {
+		if calls[i].Reasoning != want {
+			t.Fatalf("thinking callback %d Reasoning=%q, want %q", i, calls[i].Reasoning, want)
+		}
+		if calls[i].Delta != "" || calls[i].Final || calls[i].ToolCall != nil {
+			t.Fatalf("thinking callback %d must not carry visible payload, got %+v", i, calls[i])
+		}
+	}
+	if len(visibleText) != 1 || visibleText[0] != "answer" {
+		t.Fatalf("visible deltas=%v, thinking must not leak as text delta", visibleText)
+	}
+	if final == nil || final.Message.ReasoningContent != "think-athink-b" || final.Message.Content != "answer" {
+		t.Fatalf("final=%+v", final)
+	}
+}
+
 func TestAnthropicHelpers(t *testing.T) {
 	if !toolResultIsError(`{"error":true}`) {
 		t.Fatalf("expected error=true")
