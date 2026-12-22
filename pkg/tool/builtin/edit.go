@@ -215,12 +215,17 @@ func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool,
 	}
 	if state != nil {
 		// 提交新状态（票 03）：多命中从最后一个命中往前逐个应用，避免平移
-		// 互踩；指纹为写后值（freshness：连续编辑无需重读）。
+		// 互踩；指纹为写后值（freshness：连续编辑无需重读）。任一命中的接缝
+		// 结构变化（尾随 \n 不对称）时区间无法安全平移，整体失效。
 		if newInfo, statErr := os.Stat(path); statErr == nil {
 			newFp := tool.FingerprintFromFileInfo(newInfo)
-			for i := len(hits) - 1; i >= 0; i-- {
-				h := hits[i]
-				state.CommitEdit(path, newFp, h.startLine, h.endLine, h.newLines)
+			if seamInvalid(hits) {
+				state.InvalidateRanges(path, newFp, lineCountLF(updated))
+			} else {
+				for i := len(hits) - 1; i >= 0; i-- {
+					h := hits[i]
+					state.CommitEdit(path, newFp, h.startLine, h.endLine, h.newLines)
+				}
 			}
 		}
 	}
@@ -244,6 +249,10 @@ type editHit struct {
 	startLine int // 命中起始行（1 基）
 	endLine   int // 命中结束行（1 基，含）
 	newLines  int // 替换后该处占据的行数
+	// seamChanged 表示命中片段与替换内容的尾随换行状态不同（一方以 \n 结尾
+	// 另一方不以）：接缝行合并/裂开，行区间平移的映射失真，无法安全平移
+	//（票 03「无法安全平移直接失效」条款）。
+	seamChanged bool
 }
 
 // newEditHit 把 working 上的字节偏移命中区间换算为 1 基行号范围，并推算替换
@@ -251,7 +260,11 @@ type editHit struct {
 //   - 起止行号按命中字节边界之前的 \n 计数；命中以 \n 结尾时该 \n 属于命中的
 //     最后一行，不额外多算一行；
 //   - newLines = 旧跨度 + 行数差，行数差 = newNorm 行数 − 被替换片段行数
-//     （lineCountLF 口径，与替换前后文件总行数变化严格一致）。
+//     （lineCountLF 口径；尾随 \n 状态相同时与替换前后总行数变化严格一致）；
+//   - new 为空且命中不以 \n 结尾：命中处的行保留为空行（接缝 \n 属上下文），
+//     行数差 = −frag 内换行数；
+//   - 尾随 \n 状态不同（frag 尾 \n XOR new 尾 \n，空串视为不尾 \n）：接缝
+//     结构变化，标记 seamChanged 由调用方整体失效区间。
 func newEditHit(working string, r [2]int, newNorm string) editHit {
 	startLine := strings.Count(working[:r[0]], "\n") + 1
 	endLine := strings.Count(working[:r[1]], "\n") + 1
@@ -259,8 +272,28 @@ func newEditHit(working string, r [2]int, newNorm string) editHit {
 		endLine--
 	}
 	frag := working[r[0]:r[1]]
+	fragTail := frag != "" && frag[len(frag)-1] == '\n'
+	newTail := newNorm != "" && newNorm[len(newNorm)-1] == '\n'
 	newLines := endLine - startLine + 1 + lineCountLF(newNorm) - lineCountLF(frag)
-	return editHit{startLine: startLine, endLine: endLine, newLines: newLines}
+	if newNorm == "" && !fragTail {
+		newLines = endLine - startLine + 1 - strings.Count(frag, "\n")
+	}
+	return editHit{
+		startLine:   startLine,
+		endLine:     endLine,
+		newLines:    newLines,
+		seamChanged: fragTail != newTail,
+	}
+}
+
+// seamInvalid 报告任一命中存在接缝结构变化（replace_all 多命中任一命中即整体失效）。
+func seamInvalid(hits []editHit) bool {
+	for _, h := range hits {
+		if h.seamChanged {
+			return true
+		}
+	}
+	return false
 }
 
 // lineCountLF 按行计数字符串行数：\n 计数 + 末尾无换行时补 1；空串为 0 行。

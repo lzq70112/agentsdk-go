@@ -274,6 +274,30 @@ func (s *FileState) CommitEdit(path string, fingerprint FileFingerprint, hitStar
 	s.entries[path] = entry
 }
 
+// InvalidateRanges 在一次 edit 的接缝结构无法安全平移时整体作废已读区间
+// （票 03「无法安全平移直接失效」条款）：命中片段与替换内容的尾随换行状态
+// 不对称时，接缝行发生合并/裂开，区间平移的行号映射失真——置空区间、清
+// fullRead，保留写后新鲜指纹与总行数（freshness 不回退）；模型重读后区间
+// 重建恢复（与 stale 作废恢复同型）。写后内容不构成可复用的 read 视图。
+func (s *FileState) InvalidateRanges(path string, fingerprint FileFingerprint, totalLines int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[path]
+	if !ok {
+		entry = fileStateEntry{}
+	}
+	entry.fingerprint = fingerprint
+	entry.readRanges = nil
+	entry.fullRead = false
+	entry.totalLines = totalLines
+	entry.sourceTool = "edit"
+	entry.viewOffset, entry.viewLimit = 0, 0
+	s.entries[path] = entry
+}
+
 // StaleFiles 返回状态表中已观察、但当前指纹与磁盘不一致的文件（被外部改
 // 动或已删除——模型缓存的视图过期）。供 runtime 在 bash 执行前后 diff 出
 // "本次命令改了哪些已读文件"。未观察文件不列入；stat 出错（非不存在）时

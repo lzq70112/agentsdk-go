@@ -403,6 +403,142 @@ func TestReadOutOfRangeDoesNotClearRanges(t *testing.T) {
 	}
 }
 
+// ---------- 票 03 补丁：接缝结构变化（尾随 \n 不对称）→ 区间整体失效 ----------
+
+// seamFixture 写 10 行 "l1".."l10" 的 fixture。
+func seamFixture(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	var sb strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&sb, "l%d\n", i)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return path
+}
+
+// seamCtx 构造读 [1,5]+[7,4]（缺口行 6）的会话状态。
+func seamCtx(t *testing.T, rd *ReadTool, path string) context.Context {
+	t.Helper()
+	ctx := tool.WithFileState(context.Background(), tool.NewFileState())
+	for _, seg := range []struct{ offset, limit int }{{1, 5}, {7, 4}} {
+		if _, err := rd.Execute(ctx, map[string]any{"file_path": path, "offset": seg.offset, "limit": seg.limit}); err != nil {
+			t.Fatalf("segment read %v failed: %v", seg, err)
+		}
+	}
+	return ctx
+}
+
+// 探针①（审查员实测）：old="l5" → new="l5\n"——frag 无尾 \n、new 有尾 \n，
+// 接缝裂开，实际 delta=+1 而平移公式算 0。edit 本身成功（行 5 已读），但区间
+// 无法安全平移 → 整体失效：紧接着编辑原已读内容被拒（文案引导重读，未读行
+// 绝不被放行），重读后恢复。
+func TestEditSeamChangeInvalidatesRanges(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := seamFixture(t, dir, "seam1.txt")
+	rd := NewReadToolWithRoot(dir)
+	ed := NewEditToolWithRoot(dir)
+	ctx := seamCtx(t, rd, path)
+
+	// 探针①：行 5（已读）替换为带尾 \n 的内容 → edit 成功但区间失效。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l5", "new_string": "l5\n"}); err != nil {
+		t.Fatalf("seam-change edit itself must succeed (hit was read): %v", err)
+	}
+
+	// 紧接着编辑原已读内容（l7 现在漂移到行 8）：区间已失效 → 拒绝并引导重读，
+	// 绝不出现用失真区间放行未读内容的守卫失守。
+	_, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l7", "new_string": "L7"})
+	if err == nil || !strings.Contains(err.Error(), "read ranges are (none)") ||
+		!strings.Contains(err.Error(), "read the target range before editing") {
+		t.Fatalf("expected range-invalidated rejection guiding re-read, got %v", err)
+	}
+	// 未读的缺口行内容同样不被放行（l6 已并入空行接缝后的行 7）。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l6", "new_string": "L6"}); err == nil {
+		t.Fatal("unread line must stay rejected after invalidation")
+	}
+
+	// 重读后区间重建，编辑恢复。
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("re-read failed: %v", err)
+	}
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l7", "new_string": "L7"}); err != nil {
+		t.Fatalf("edit must recover after re-read: %v", err)
+	}
+}
+
+// 探针②（审查员实测）：old="l5\n" → new="X"——frag 有尾 \n、new 无尾 \n，
+// 接缝合并（"X" 与原行 6 内容粘成一行），实际 delta=−1 而公式算 0。edit 成功
+// 但区间失效：未读内容并入已读行后编辑该行被拒（不凭旧区间放行），重读后恢复。
+func TestEditSeamMergeInvalidatesRanges(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := seamFixture(t, dir, "seam2.txt")
+	rd := NewReadToolWithRoot(dir)
+	ed := NewEditToolWithRoot(dir)
+	ctx := seamCtx(t, rd, path)
+
+	// 探针②：行 5（含尾 \n，已读）替换为无尾 \n 内容 → edit 成功但区间失效。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l5\n", "new_string": "X"}); err != nil {
+		t.Fatalf("seam-merge edit itself must succeed (hit was read): %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !strings.Contains(string(data), "Xl6") {
+		t.Fatalf("expected seam merge (X + l6 in one line), got %q", string(data))
+	}
+
+	// 被合并的未读内容 "l6"（现居于行 5 "Xl6" 内）：不凭旧已读区间放行。
+	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l6", "new_string": "L6"})
+	if err == nil || !strings.Contains(err.Error(), "read ranges are (none)") {
+		t.Fatalf("merged unread content must be rejected after invalidation, got %v", err)
+	}
+
+	// 重读后恢复：编辑 "Xl6" 行内的 l6 成功。
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("re-read failed: %v", err)
+	}
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l6", "new_string": "L6"}); err != nil {
+		t.Fatalf("edit must recover after re-read: %v", err)
+	}
+}
+
+// 正向对照：尾随 \n 状态相同的替换平移语义保持，失效逻辑不误伤——
+// 行数不变（双方无尾 \n）后后续已读区间仍有效；行数变化（双方无尾 \n，
+// delta=+1）后编辑点之后的已读内容按平移后行号判定成功。
+func TestEditSameSeamStateKeepsShiftSemantics(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := seamFixture(t, dir, "seam3.txt")
+	rd := NewReadToolWithRoot(dir)
+	ed := NewEditToolWithRoot(dir)
+
+	// 行数不变的原地替换（双方无尾 \n）：后续已读区间（行 7-10）仍有效。
+	ctx := seamCtx(t, rd, path)
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l5", "new_string": "L5"}); err != nil {
+		t.Fatalf("same-seam in-place edit failed: %v", err)
+	}
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "l7", "new_string": "L7"}); err != nil {
+		t.Fatalf("edit in later read range must keep working (no invalidation): %v", err)
+	}
+
+	// 行数变化（双方无尾 \n，1 行换 2 行，delta=+1）：平移语义生效，
+	// 原行 7 内容平移到新行 8 后仍可编辑（失效逻辑不得误伤正常平移）。
+	path2 := seamFixture(t, dir, "seam4.txt")
+	ctx2 := seamCtx(t, rd, path2)
+	if _, err := ed.Execute(ctx2, map[string]any{"file_path": path2, "old_string": "l5", "new_string": "M5a\nM5b"}); err != nil {
+		t.Fatalf("same-seam line-count-changing edit failed: %v", err)
+	}
+	if _, err := ed.Execute(ctx2, map[string]any{"file_path": path2, "old_string": "l7", "new_string": "L7"}); err != nil {
+		t.Fatalf("edit at shifted position of read range must pass: %v", err)
+	}
+	// 缺口行（l6，未读）平移到新行 7：仍被拒（平移不失真，守卫不放过未读）。
+	if _, err := ed.Execute(ctx2, map[string]any{"file_path": path2, "old_string": "l6", "new_string": "L6"}); err == nil {
+		t.Fatal("unread gap line must stay rejected under correct shift")
+	}
+}
+
 // 读后删除文件再读：报错且不返回复用桩（桩只在文件存在且指纹一致时命中）。
 func TestReadAfterDeleteErrorsWithoutStub(t *testing.T) {
 	dir := cleanTempDir(t)

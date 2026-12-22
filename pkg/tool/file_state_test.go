@@ -443,6 +443,57 @@ func TestFileStateCommitEditMultiHitBackToFront(t *testing.T) {
 	}
 }
 
+// InvalidateRanges（票 03「无法安全平移直接失效」）：区间整体作废、fullRead
+// 清除，但写后指纹保持新鲜（不误报 stale）、不构成可复用 read 视图；失效后
+// edit/write 均被拒并引导重读，重读后区间重建恢复。
+func TestFileStateInvalidateRanges(t *testing.T) {
+	state := NewFileState()
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("l1\nl2\nl3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fingerprintOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.ObserveRead(path, fp, false, 1, 2, 1, 2, 4)
+
+	// 接缝失效：保留写后（新）指纹与总行数，区间清空。
+	state.InvalidateRanges(path, fp, 4)
+
+	entry := state.entries[path]
+	if len(entry.readRanges) != 0 || entry.fullRead {
+		t.Fatalf("expected empty ranges and fullRead=false, got %v/%v", entry.readRanges, entry.fullRead)
+	}
+	if entry.sourceTool == "read" || entry.viewOffset != 0 || entry.viewLimit != 0 {
+		t.Fatalf("invalidated view must not stay read-eligible: %#v", entry)
+	}
+
+	// edit 被拒：区间未覆盖文案（提示 (none)，引导重读），而非 stale 误报。
+	err = state.GuardEdit(path, 1, 1)
+	if err == nil || !strings.Contains(err.Error(), "read ranges are (none)") ||
+		!strings.Contains(err.Error(), "read the target range before editing") {
+		t.Fatalf("expected range-empty rejection after invalidation, got %v", err)
+	}
+	// write 同样被拒（无任何已读记录）。
+	if err := state.GuardWrite(path); err == nil || !strings.Contains(err.Error(), "has not been read yet") {
+		t.Fatalf("expected unread rejection from GuardWrite after invalidation, got %v", err)
+	}
+	// 写后指纹新鲜：不进 stale 列表；不构成可复用 read 视图。
+	if got := state.StaleFiles(); len(got) != 0 {
+		t.Fatalf("invalidated file must stay fresh (no stale), got %v", got)
+	}
+	if state.ReadReuseHit(path, fp, 1, 2) {
+		t.Fatal("invalidated view must not hit reuse stub")
+	}
+
+	// 重读后区间重建，守卫恢复。
+	state.ObserveRead(path, fp, false, 1, 2, 1, 2, 4)
+	if err := state.GuardEdit(path, 1, 2); err != nil {
+		t.Fatalf("guard must recover after re-read: %v", err)
+	}
+}
+
 // ---------- 区间工具函数 ----------
 
 func TestNormalizeLineRanges(t *testing.T) {
