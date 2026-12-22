@@ -111,6 +111,20 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
+	// 票 02 复用桩：同参数重复读未变文件返回一行桩，不重发全文。stat 一次
+	// 同时供去重判定与读后 Observe 使用（避免同一请求重复 stat）；未注入
+	// FileState 时跳过（向后兼容），stat 失败走正常读路径（readFile 自会报错）。
+	state := tool.FileStateFromContext(ctx)
+	var info os.FileInfo
+	if state != nil {
+		if statInfo, statErr := os.Stat(path); statErr == nil {
+			info = statInfo
+			if state.ReadReuseHit(path, tool.FingerprintFromFileInfo(statInfo), offset, limit) {
+				return r.reuseStubResult(path, offset, limit), nil
+			}
+		}
+	}
+
 	content, err := r.base.readFile(path)
 	if err != nil {
 		return nil, err
@@ -132,11 +146,11 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	formatted, returned, truncatedLineCount, truncated := r.formatLines(lines, offset, maxLines)
 	// 会话状态表记录本次观察：完整读到文末才算"读全"（满足 edit/write 前置），
 	// truncated / 空范围都标记为部分读；空文件无更多内容可读，视为读全。
-	// 未注入状态表时跳过（向后兼容）。
-	if state := tool.FileStateFromContext(ctx); state != nil {
-		if info, statErr := os.Stat(path); statErr == nil {
-			state.Observe(path, tool.FingerprintFromFileInfo(info), !truncated && (returned > 0 || totalLines == 0))
-		}
+	// 视图参数（offset/limit 归一值）一并记录，供复用桩判定"同视图"；
+	// 指纹复用读前 stat 的结果，避免同一请求重复 stat。未注入状态表时跳过
+	// （向后兼容）。
+	if state != nil && info != nil {
+		state.ObserveRead(path, tool.FingerprintFromFileInfo(info), !truncated && (returned > 0 || totalLines == 0), offset, limit)
 	}
 	if returned == 0 {
 		message := fmt.Sprintf("no content in requested range (file has %d lines)", totalLines)
@@ -180,6 +194,27 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 			"output_tokens_estimate": tokens,
 		},
 	}, nil
+}
+
+// readReuseStubMessage 复用桩文案：一行指向早前 tool_result 的提示（对齐
+// zcode READ_FILE_UNCHANGED_STUB），不重发全文。
+const readReuseStubMessage = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead."
+
+// reuseStubResult 构造复用桩 ToolResult（票 02）：Data 带
+// reused_previous_result 供 UI/测试识别，offset/limit 为本次请求的归一值
+// （与去重键同口径）。桩不是一次新的内容观察，调用方不得在桩路径上写状态表
+// （不 Observe，避免刷新 live 状态）。
+func (r *ReadTool) reuseStubResult(path string, offset, limit int) *tool.ToolResult {
+	return &tool.ToolResult{
+		Success: true,
+		Output:  readReuseStubMessage,
+		Data: map[string]interface{}{
+			"reused_previous_result": true,
+			"path":                   displayPath(path, r.base.root),
+			"offset":                 offset,
+			"limit":                  limit,
+		},
+	}
 }
 
 func (r *ReadTool) resolveFilePath(params map[string]interface{}) (string, error) {

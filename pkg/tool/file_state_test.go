@@ -169,3 +169,78 @@ func TestFileStateStaleFiles(t *testing.T) {
 		t.Fatalf("nil state must return nil, got %v", got)
 	}
 }
+
+// ---------- 票 02：Read 复用桩的视图记录与命中判定 ----------
+
+// ObserveRead 记录的视图：同参数 + 指纹一致才命中；换 offset/limit、指纹
+// 变化（外部改动）、部分视图（fullRead=false）都不命中。
+func TestFileStateReadReuseHit(t *testing.T) {
+	state := NewFileState()
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fingerprintOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.ObserveRead(path, fp, true, 1, 0)
+
+	if !state.ReadReuseHit(path, fp, 1, 0) {
+		t.Fatal("expected reuse hit for identical view params and fingerprint")
+	}
+	if state.ReadReuseHit(path, fp, 2, 0) {
+		t.Fatal("different offset must not hit")
+	}
+	if state.ReadReuseHit(path, fp, 1, 5) {
+		t.Fatal("different limit must not hit")
+	}
+
+	// 外部改动（size 变化必触发）：指纹不一致不命中。
+	if err := os.WriteFile(path, []byte("v2-changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := fingerprintOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.ReadReuseHit(path, fp2, 1, 0) {
+		t.Fatal("changed fingerprint must not hit")
+	}
+
+	// 部分视图不参与去重：模型没看全，桩会骗它"已看过"。
+	state.ObserveRead(path, fp2, false, 1, 0)
+	if state.ReadReuseHit(path, fp2, 1, 0) {
+		t.Fatal("partial view must never hit")
+	}
+}
+
+// edit/write 走 Observe 记录守卫指纹，来源不是 read：无论参数如何都不命中
+// 复用桩（写后内容模型未必看过，视图必须只信 Read 来源）。
+func TestFileStateObserveNotEligibleForReuse(t *testing.T) {
+	state := NewFileState()
+	path := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := fingerprintOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Observe(path, fp, true)
+	if state.ReadReuseHit(path, fp, 1, 0) {
+		t.Fatal("edit/write recorded view must not hit reuse stub")
+	}
+	if state.ReadReuseHit(path, fp, 0, 0) {
+		t.Fatal("edit/write recorded view must not hit even with zero view params")
+	}
+}
+
+// nil 安全：nil 状态表永不命中、ObserveRead 不 panic。
+func TestFileStateReadReuseNilSafe(t *testing.T) {
+	var state *FileState
+	if state.ReadReuseHit("any", FileFingerprint{}, 1, 0) {
+		t.Fatal("nil state must never hit")
+	}
+	state.ObserveRead("any", FileFingerprint{}, true, 1, 0)
+}

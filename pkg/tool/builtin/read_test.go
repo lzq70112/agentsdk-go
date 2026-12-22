@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 func TestReadToolCatFormatting(t *testing.T) {
@@ -477,6 +479,254 @@ func TestReadToolSmallEnglishFileUnchanged(t *testing.T) {
 	}
 	if data["output_tokens_estimate"].(int) <= 0 {
 		t.Fatalf("expected positive output token estimate")
+	}
+}
+
+// ---------- 票 02：Read 复用桩（重复读未变文件返回一行桩，不重发全文）----------
+
+// 同参数重复读未变文件：第一次返回全文，第二次命中复用桩——Output 是一行
+// 指向早前 tool_result 的提示、不含文件内容（重复内容正是本票要省的重复
+// 计费），Data.reused_previous_result=true 供 UI/测试识别。
+func TestReadReuseStubHitSameParams(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+
+	first, err := rd.Execute(ctx, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	if strings.Contains(first.Output, "Wasted call") {
+		t.Fatalf("first read must return real content, got stub: %q", first.Output)
+	}
+
+	second, err := rd.Execute(ctx, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("second read failed: %v", err)
+	}
+	if !strings.Contains(second.Output, "Wasted call") {
+		t.Fatalf("expected reuse stub on unchanged repeat read, got: %q", second.Output)
+	}
+	if strings.Contains(second.Output, "alpha") || strings.Contains(second.Output, "beta") {
+		t.Fatalf("stub must not repeat file content: %q", second.Output)
+	}
+	data := second.Data.(map[string]any)
+	if data["reused_previous_result"] != true {
+		t.Fatalf("expected reused_previous_result=true, got %#v", data["reused_previous_result"])
+	}
+}
+
+// Edit 改动后同参数再读：文件已变，必须返回改动后的真实全文，不命中桩。
+func TestReadReuseStubMissAfterEdit(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "beta", "new_string": "BETA"}); err != nil {
+		t.Fatalf("edit failed: %v", err)
+	}
+	res, err := rd.Execute(ctx, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("post-edit read failed: %v", err)
+	}
+	if strings.Contains(res.Output, "Wasted call") {
+		t.Fatalf("post-edit read must return fresh content, got stub: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "BETA") {
+		t.Fatalf("expected edited content in output: %q", res.Output)
+	}
+}
+
+// 换 offset 再读：视图与上次不同，返回真实内容（从请求行起的内容）。
+func TestReadReuseStubMissOnDifferentOffset(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\ndelta\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+	ctx := tool.WithFileState(context.Background(), tool.NewFileState())
+
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	res, err := rd.Execute(ctx, map[string]any{"file_path": path, "offset": 2})
+	if err != nil {
+		t.Fatalf("offset read failed: %v", err)
+	}
+	if strings.Contains(res.Output, "Wasted call") {
+		t.Fatalf("different offset must bypass stub, got: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "beta") || strings.Contains(res.Output, "alpha") {
+		t.Fatalf("expected real content starting at line 2: %q", res.Output)
+	}
+}
+
+// 换 limit 再读：默认页（未传 limit）与显式 limit 是不同视图，互相不命中，
+// 均返回真实内容。
+func TestReadReuseStubMissOnDifferentLimit(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+
+	// 默认页读全后换显式 limit=2（部分视图）：真实内容。
+	ctx := tool.WithFileState(context.Background(), tool.NewFileState())
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("default read failed: %v", err)
+	}
+	res, err := rd.Execute(ctx, map[string]any{"file_path": path, "limit": 2})
+	if err != nil {
+		t.Fatalf("limited read failed: %v", err)
+	}
+	if strings.Contains(res.Output, "Wasted call") {
+		t.Fatalf("explicit limit after default page must bypass stub, got: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "beta") || strings.Contains(res.Output, "gamma") {
+		t.Fatalf("expected real content limited to 2 lines: %q", res.Output)
+	}
+
+	// 反向：显式 limit 读全（limit >= 总行数）后换默认页：真实内容。
+	ctx2 := tool.WithFileState(context.Background(), tool.NewFileState())
+	if _, err := rd.Execute(ctx2, map[string]any{"file_path": path, "limit": 10}); err != nil {
+		t.Fatalf("explicit full read failed: %v", err)
+	}
+	res2, err := rd.Execute(ctx2, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("default read after explicit failed: %v", err)
+	}
+	if strings.Contains(res2.Output, "Wasted call") {
+		t.Fatalf("default page after explicit full read must bypass stub, got: %q", res2.Output)
+	}
+	if !strings.Contains(res2.Output, "gamma") {
+		t.Fatalf("expected full content from default page: %q", res2.Output)
+	}
+}
+
+// 部分读（显式 limit 截断视图）重复读不命中桩：模型没看全，桩会骗它
+// "已看过"（fullRead=false 不参与去重），必须返回真实内容。
+func TestReadReuseStubMissOnPartialRead(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\ndelta\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+	ctx := tool.WithFileState(context.Background(), tool.NewFileState())
+
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path, "limit": 2}); err != nil {
+		t.Fatalf("first partial read failed: %v", err)
+	}
+	res, err := rd.Execute(ctx, map[string]any{"file_path": path, "limit": 2})
+	if err != nil {
+		t.Fatalf("repeat partial read failed: %v", err)
+	}
+	if strings.Contains(res.Output, "Wasted call") {
+		t.Fatalf("partial view must never hit stub, got: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "alpha") || !strings.Contains(res.Output, "beta") {
+		t.Fatalf("expected real content on repeat partial read: %q", res.Output)
+	}
+}
+
+// 跨会话（新 FileState 注入新 ctx）首次读：新会话没有任何视图记录，
+// 必须返回全文，不命中上一会话的桩。
+func TestReadReuseStubMissOnNewSession(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+
+	sessionA := tool.WithFileState(context.Background(), tool.NewFileState())
+	if _, err := rd.Execute(sessionA, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("session A read failed: %v", err)
+	}
+
+	sessionB := tool.WithFileState(context.Background(), tool.NewFileState())
+	res, err := rd.Execute(sessionB, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("session B read failed: %v", err)
+	}
+	if strings.Contains(res.Output, "Wasted call") {
+		t.Fatalf("new session must not hit stub, got: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "alpha") {
+		t.Fatalf("expected full content in new session: %q", res.Output)
+	}
+}
+
+// 桩不写 live 状态：命中桩后状态表仍是首次读留下的指纹，外部改文件后
+// Edit 必须被 stale 守卫拒绝（验证桩路径没有把状态表写坏）。
+func TestReadReuseStubKeepsGuardIntact(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("original content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+	ed := NewEditToolWithRoot(dir)
+	state := tool.NewFileState()
+	ctx := tool.WithFileState(context.Background(), state)
+
+	if _, err := rd.Execute(ctx, map[string]any{"file_path": path}); err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	stub, err := rd.Execute(ctx, map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("repeat read failed: %v", err)
+	}
+	if !strings.Contains(stub.Output, "Wasted call") {
+		t.Fatalf("expected stub on repeat read, got: %q", stub.Output)
+	}
+	// 桩之后外部改动（linter/用户）：Edit 必须被 stale 拒绝。
+	if err := os.WriteFile(path, []byte("externally modified content"), 0o600); err != nil {
+		t.Fatalf("external write: %v", err)
+	}
+	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "content", "new_string": "CONTENT"})
+	if err == nil || !strings.Contains(err.Error(), "modified since read") {
+		t.Fatalf("expected stale rejection after stub + external write, got %v", err)
+	}
+}
+
+// 未注入 FileState 的调用方：行为与历史版本一致，重复读两次都返回全文
+// （向后兼容）。
+func TestReadReuseStubBackwardCompatWithoutState(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rd := NewReadToolWithRoot(dir)
+
+	for i := 1; i <= 2; i++ {
+		res, err := rd.Execute(context.Background(), map[string]any{"file_path": path})
+		if err != nil {
+			t.Fatalf("read #%d failed: %v", i, err)
+		}
+		if strings.Contains(res.Output, "Wasted call") {
+			t.Fatalf("read #%d must return full content without FileState, got stub", i)
+		}
+		if !strings.Contains(res.Output, "alpha") {
+			t.Fatalf("read #%d expected full content: %q", i, res.Output)
+		}
 	}
 }
 

@@ -27,6 +27,14 @@ type FileState struct {
 type fileStateEntry struct {
 	fingerprint FileFingerprint
 	fullRead    bool
+	// 票 02 复用桩：记录最近一次观察的来源与视图参数。sourceTool 取
+	// "read"/"edit"/"write"，空值表示历史行为（edit/write 经 Observe 记录的
+	// 守卫指纹，不参与 read 复用去重）。viewOffset 为 1 基行号（parseOffset
+	// 归一值）；viewLimit 为 parseLimit 归一值（0=未传 limit 走默认页，
+	// N>0=显式 limit）。
+	sourceTool string
+	viewOffset int
+	viewLimit  int
 }
 
 // WithFileState 在 ctx 上挂载会话文件状态表。
@@ -56,8 +64,9 @@ func NewFileState() *FileState {
 	}
 }
 
-// Observe 记录一次文件观察（read 成功或 edit/write 写入成功后调用）。
-// fullRead=false 表示部分读（truncated/offset 视图），不满足写前置。
+// Observe 记录一次文件观察（edit/write 写入成功后调用；read 走 ObserveRead）。
+// fullRead=false 表示部分读（truncated/offset 视图），不满足写前置。记录的
+// 来源不是 read：写后的内容模型未必看过，因此不参与 read 复用桩去重。
 func (s *FileState) Observe(path string, fingerprint FileFingerprint, fullRead bool) {
 	if s == nil {
 		return
@@ -65,6 +74,43 @@ func (s *FileState) Observe(path string, fingerprint FileFingerprint, fullRead b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entries[path] = fileStateEntry{fingerprint: fingerprint, fullRead: fullRead}
+}
+
+// ObserveRead 记录一次 read 成功后的文件视图（票 02），供 read 复用桩去重
+// 与 edit/write 写前置共用。fullRead=false 表示部分视图（truncated/空范围）：
+// 既不满足写前置，也不参与复用去重——模型没看全，桩会骗它"已看过"。
+// viewOffset/viewLimit 为请求参数归一值（1 基行号；0=未传 limit 走默认页），
+// 复用命中要求与最近一次 Read 视图完全一致。
+func (s *FileState) ObserveRead(path string, fingerprint FileFingerprint, fullRead bool, viewOffset, viewLimit int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[path] = fileStateEntry{
+		fingerprint: fingerprint,
+		fullRead:    fullRead,
+		sourceTool:  "read",
+		viewOffset:  viewOffset,
+		viewLimit:   viewLimit,
+	}
+}
+
+// ReadReuseHit 判定 read 复用桩是否命中（票 02，对齐 zcode 去重闸门）：
+// 最近视图来自 read（edit/write 经 Observe 记录的守卫指纹不算已读视图）、
+// 是完整视图（fullRead，部分读返桩会骗模型"已看全"）、视图参数与本次请求
+// 完全一致（换 offset/limit 读别的范围不算重复）、且指纹与磁盘当前状态一致
+// （文件已被 Edit/Write/外部改动则不命中）。全部满足才命中；nil 状态表永不命中。
+func (s *FileState) ReadReuseHit(path string, current FileFingerprint, viewOffset, viewLimit int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	entry, ok := s.entries[path]
+	s.mu.Unlock()
+	return ok && entry.sourceTool == "read" && entry.fullRead &&
+		entry.viewOffset == viewOffset && entry.viewLimit == viewLimit &&
+		entry.fingerprint.equal(current)
 }
 
 // Guard 校验 path 满足写前置：已读、读全、且自上次观察后未被外部修改。
