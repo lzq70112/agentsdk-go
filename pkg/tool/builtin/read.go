@@ -303,6 +303,8 @@ func formatNumberedLine(lineNumber int, content string) string {
 // estimateTokens 用确定性启发估算文本的 token 数（不引入 tokenizer 依赖）：
 // CJK/全角等宽区（rune >= 0x1100）按 1 rune ≈ 1 token，其余字符按
 // 4 rune ≈ 1 token 向上取整。仅用于 Read 输出预算的粗估，非精确计数。
+// 注意与 pkg/message.NaiveCounter（字节/4）口径不同属有意选择：这里要对
+// CJK 重文件的输出页行数精确计页，勿合并两处口径。
 func estimateTokens(text string) int {
 	wide, narrow := 0, 0
 	for _, r := range text {

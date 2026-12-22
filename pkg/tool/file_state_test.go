@@ -12,6 +12,8 @@ import (
 // TestFileStateGuardEditRequiresRead GuardEdit 的未读拒绝与读后放行：无 entry
 // 时拒绝（原文案）；CommitWrite 提交写后状态（fullRead 视图）后放行。
 func TestFileStateGuardEditRequiresRead(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
@@ -37,6 +39,8 @@ func TestFileStateGuardEditRequiresRead(t *testing.T) {
 // 已读区间内的命中放行（编辑资格可累加），未读区间内的命中拒绝且错误文案
 // 携带命中行号与已读区间列表；fullRead 视图对任意命中放行。
 func TestFileStateGuardEditRangeCoverage(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "big.txt")
 	content := strings.Repeat("line\n", 10)
@@ -85,6 +89,8 @@ func TestFileStateGuardEditRangeCoverage(t *testing.T) {
 // TestFileStateGuardEditStale 指纹 stale（外部修改）时拒绝编辑——stale 检查
 // 先于区间覆盖，错误为 stale 原文案（区间集合此时已整体作废）。
 func TestFileStateGuardEditStale(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
@@ -110,6 +116,8 @@ func TestFileStateGuardEditStale(t *testing.T) {
 // 从未读拒绝；读过任意区间且新鲜则成功（部分读也能覆盖写）；外部改动（stale）
 // 拒绝；无任何已读记录（fullRead=false 且区间为空）拒绝。
 func TestFileStateGuardWriteStates(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	state := NewFileState()
 
@@ -267,6 +275,8 @@ func TestFileStateStaleFiles(t *testing.T) {
 // 变化（外部改过）时旧区间整体作废、按本次区间重建；空范围（endLine<startLine）
 // 不并入也不冲掉既有区间。
 func TestFileStateObserveReadMergesRanges(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte(strings.Repeat("line\n", 10)), 0o644); err != nil {
@@ -312,6 +322,8 @@ func TestFileStateObserveReadMergesRanges(t *testing.T) {
 // CommitEdit 的区间平移（票 03）：编辑点之前不动、命中处替换为新内容区间、
 // 之后按行数差平移；行数差与相交区间拆分均正确。
 func TestFileStateCommitEditShiftsRanges(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("l1\nl2\nl3\nl4\nl5\n"), 0o644); err != nil {
@@ -341,6 +353,8 @@ func TestFileStateCommitEditShiftsRanges(t *testing.T) {
 
 // CommitEdit 对部分读（有缺口）的平移：编辑点前保留、后段平移、缺口保持。
 func TestFileStateCommitEditShiftsWithGap(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte(strings.Repeat("l\n", 10)), 0o644); err != nil {
@@ -376,6 +390,8 @@ func TestFileStateCommitEditShiftsWithGap(t *testing.T) {
 // CommitWrite 重置区间为全文件（模型写了全文件 = 知道全文件）；写空文件时
 // 区间为空但 fullRead 置位，守卫放行。
 func TestFileStateCommitWriteResetsRanges(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("x\ny\nz\n"), 0o644); err != nil {
@@ -416,6 +432,8 @@ func TestFileStateCommitWriteResetsRanges(t *testing.T) {
 // replace_all 多命中从最后一个命中往前逐个应用：前面的 delta 平移后面已应用
 // 的命中区间（最终坐标 = 新文件坐标）。
 func TestFileStateCommitEditMultiHitBackToFront(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("a\nb\nc\nd\ne\n"), 0o644); err != nil {
@@ -447,6 +465,8 @@ func TestFileStateCommitEditMultiHitBackToFront(t *testing.T) {
 // 清除，但写后指纹保持新鲜（不误报 stale）、不构成可复用 read 视图；失效后
 // edit/write 均被拒并引导重读，重读后区间重建恢复。
 func TestFileStateInvalidateRanges(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("l1\nl2\nl3\n"), 0o644); err != nil {
@@ -497,6 +517,8 @@ func TestFileStateInvalidateRanges(t *testing.T) {
 // ---------- 区间工具函数 ----------
 
 func TestNormalizeLineRanges(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		in   []lineRange
@@ -519,6 +541,8 @@ func TestNormalizeLineRanges(t *testing.T) {
 }
 
 func TestCoverLineRange(t *testing.T) {
+	t.Parallel()
+
 	ranges := []lineRange{{1, 1800}, {3601, 4000}}
 	cases := []struct {
 		start, end int
@@ -546,6 +570,8 @@ func TestCoverLineRange(t *testing.T) {
 }
 
 func TestShiftRangesForEditCases(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name             string
 		in               []lineRange
@@ -571,6 +597,8 @@ func TestShiftRangesForEditCases(t *testing.T) {
 }
 
 func TestFormatLineRangesEmpty(t *testing.T) {
+	t.Parallel()
+
 	if got := formatLineRanges(nil); got != "(none)" {
 		t.Fatalf("expected (none), got %s", got)
 	}
@@ -581,6 +609,8 @@ func TestFormatLineRangesEmpty(t *testing.T) {
 // ObserveRead 记录的视图：同参数 + 指纹一致才命中；换 offset/limit、指纹
 // 变化（外部改动）、部分视图（fullRead=false）都不命中。
 func TestFileStateReadReuseHit(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
@@ -624,6 +654,8 @@ func TestFileStateReadReuseHit(t *testing.T) {
 // edit/write 走 Commit* 记录守卫指纹，来源不是 read：无论参数如何都不命中
 // 复用桩（写后内容模型未必经 read 看过，视图必须只信 Read 来源）。
 func TestFileStateObserveNotEligibleForReuse(t *testing.T) {
+	t.Parallel()
+
 	state := NewFileState()
 	path := filepath.Join(t.TempDir(), "a.txt")
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
@@ -655,6 +687,8 @@ func TestFileStateObserveNotEligibleForReuse(t *testing.T) {
 
 // nil 安全：nil 状态表永不命中。
 func TestFileStateReadReuseNilSafe(t *testing.T) {
+	t.Parallel()
+
 	var state *FileState
 	if state.ReadReuseHit("any", FileFingerprint{}, 1, 0) {
 		t.Fatal("nil state must never hit")

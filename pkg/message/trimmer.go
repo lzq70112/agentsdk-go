@@ -9,7 +9,8 @@ type TokenCounter interface {
 
 // NaiveCounter approximates tokens using byte length. It intentionally
 // errs on the side of overestimation to avoid exceeding upstream context
-// limits.
+// limits. 注意与 pkg/tool/builtin read 工具的 estimateTokens（CJK rune ≈
+// 1 token）口径不同属有意选择：这里做整条消息的保守高估，勿合并两处口径。
 type NaiveCounter struct{}
 
 // Count implements TokenCounter.

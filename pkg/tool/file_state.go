@@ -139,6 +139,37 @@ func (s *FileState) ReadReuseHit(path string, current FileFingerprint, viewOffse
 		entry.fingerprint.equal(current)
 }
 
+// errFileNotRead 构造「文件未读」拒绝文案（GuardEdit/GuardWrite 共享单实现，
+// 文案被测试逐字锁定，改动前先跑 pkg/tool 测试）。
+func errFileNotRead(path string) error {
+	return fmt.Errorf("file has not been read yet. Read it first before writing to it: %s", path)
+}
+
+// guardLookup 取 path 的状态 entry，无 entry 时拒绝（未读文案）——GuardEdit
+// 与 GuardWrite 共享的查询单实现。
+func (s *FileState) guardLookup(path string) (fileStateEntry, error) {
+	s.mu.Lock()
+	entry, ok := s.entries[path]
+	s.mu.Unlock()
+	if !ok {
+		return fileStateEntry{}, errFileNotRead(path)
+	}
+	return entry, nil
+}
+
+// guardFresh 校验 entry 指纹与磁盘当前状态一致，不一致（外部修改/删除）拒绝
+// （外部修改文案）——GuardEdit 与 GuardWrite 共享的 stale 检查单实现。
+func (s *FileState) guardFresh(path string, entry fileStateEntry) error {
+	current, err := fingerprintOf(path)
+	if err != nil {
+		return fmt.Errorf("stat file: %w", err)
+	}
+	if !entry.fingerprint.equal(current) {
+		return fmt.Errorf("file has been modified since read, either by the user or by a linter. Read it again before attempting to write it: %s", path)
+	}
+	return nil
+}
+
 // GuardEdit 校验一次 edit 的写前置（票 03 区间语义）。检查顺序：
 //  1. 无 entry → 未读（原文案）；
 //  2. 指纹 stale → 外部修改（原文案，区间集合此时已整体作废）；
@@ -146,6 +177,7 @@ func (s *FileState) ReadReuseHit(path string, current FileFingerprint, viewOffse
 //     行号与当前已读区间列表）。
 //
 // fullRead 视图（单次读全/写后）直接放行；hitStart>hitEnd（空命中）直接通过。
+// 未读与 stale 检查与 GuardWrite 共享单实现（guardLookup/guardFresh）。
 func (s *FileState) GuardEdit(path string, hitStart, hitEnd int) error {
 	if s == nil {
 		return nil
@@ -153,18 +185,12 @@ func (s *FileState) GuardEdit(path string, hitStart, hitEnd int) error {
 	if hitStart > hitEnd {
 		return nil
 	}
-	s.mu.Lock()
-	entry, ok := s.entries[path]
-	s.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("file has not been read yet. Read it first before writing to it: %s", path)
-	}
-	current, err := fingerprintOf(path)
+	entry, err := s.guardLookup(path)
 	if err != nil {
-		return fmt.Errorf("stat file: %w", err)
+		return err
 	}
-	if !entry.fingerprint.equal(current) {
-		return fmt.Errorf("file has been modified since read, either by the user or by a linter. Read it again before attempting to write it: %s", path)
+	if err := s.guardFresh(path, entry); err != nil {
+		return err
 	}
 	if !entry.fullRead && !coverLineRange(entry.readRanges, hitStart, hitEnd) {
 		return fmt.Errorf("%s but read ranges are %s; read the target range before editing: %s",
@@ -176,28 +202,20 @@ func (s *FileState) GuardEdit(path string, hitStart, hitEnd int) error {
 // GuardWrite 校验一次整文件覆盖写的写前置（票 03）：覆盖写不依赖旧内容全量，
 // 不再要求读全——文件至少读过一次（任意区间或完整视图）且指纹新鲜即可；
 // 从未读过的文件拒绝盲写。检查顺序：无 entry → 未读；无任何已读记录 → 未读；
-// 指纹 stale → 外部修改。
+// 指纹 stale → 外部修改。未读与 stale 检查与 GuardEdit 共享单实现
+// （guardLookup/guardFresh）。
 func (s *FileState) GuardWrite(path string) error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	entry, ok := s.entries[path]
-	s.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("file has not been read yet. Read it first before writing to it: %s", path)
+	entry, err := s.guardLookup(path)
+	if err != nil {
+		return err
 	}
 	if !entry.fullRead && len(entry.readRanges) == 0 {
-		return fmt.Errorf("file has not been read yet. Read it first before writing to it: %s", path)
+		return errFileNotRead(path)
 	}
-	current, err := fingerprintOf(path)
-	if err != nil {
-		return fmt.Errorf("stat file: %w", err)
-	}
-	if !entry.fingerprint.equal(current) {
-		return fmt.Errorf("file has been modified since read, either by the user or by a linter. Read it again before attempting to write it: %s", path)
-	}
-	return nil
+	return s.guardFresh(path, entry)
 }
 
 // editRangeHint 构造命中范围的文案片段（单行 / 多行两种形态）。

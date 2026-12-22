@@ -11,13 +11,16 @@ import (
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
-// writeNumberedLines 写一个 lines 行、每行 "line-NNNN content" 的 fixture。
-func writeNumberedLines(t *testing.T, dir, name string, lines int) string {
+// writeFixtureLines 写 lines 行 fixture：第 i 行（1 基）内容由 lineText(i)
+// 生成，行间以 \n 相接。同包三个同形「循环拼行＋WriteFile」助手
+// （writeNumberedLines/seamFixture/writeCJKFile）收敛到此单实现。
+func writeFixtureLines(t *testing.T, dir, name string, lines int, lineText func(i int) string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	var sb strings.Builder
 	for i := 1; i <= lines; i++ {
-		fmt.Fprintf(&sb, "line-%04d content\n", i)
+		sb.WriteString(lineText(i))
+		sb.WriteByte('\n')
 	}
 	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -25,11 +28,21 @@ func writeNumberedLines(t *testing.T, dir, name string, lines int) string {
 	return path
 }
 
+// writeNumberedLines 写一个 lines 行、每行 "line-NNNN content" 的 fixture。
+func writeNumberedLines(t *testing.T, dir, name string, lines int) string {
+	t.Helper()
+	return writeFixtureLines(t, dir, name, lines, func(i int) string {
+		return fmt.Sprintf("line-%04d content", i)
+	})
+}
+
 // ---------- 票 03 验收 1：分段读资格累加，未读区间编辑被拒且提示区间 ----------
 
 // 5000 行文件分三段读（1-1800 / 1801-3600 / 3601-4000）后：各已读段内的编辑
 // 成功；未读区间（4500 行附近）被拒，错误含命中行号与已读区间列表。
 func TestEditRangesAccumulateAcrossSegments(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := writeNumberedLines(t, dir, "big.txt", 5000)
 	rd := NewReadToolWithRoot(dir)
@@ -76,6 +89,8 @@ func TestEditRangesAccumulateAcrossSegments(t *testing.T) {
 // 分段拼满整个文件（三段无缝覆盖 1-末尾）后，编辑任意位置成功——分段累加
 // 读全的资格与单次读全等价（尽管 fullRead 仍为 false）。
 func TestEditRangesFullCoverageBySegments(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := writeNumberedLines(t, dir, "big.txt", 5000)
 	rd := NewReadToolWithRoot(dir)
@@ -103,6 +118,8 @@ func TestEditRangesFullCoverageBySegments(t *testing.T) {
 // 原行 2 的内容（新行 4）仍可编辑（平移后行号判定）；从未读过的行 5/7 的
 // 内容在新行号位置被拒（不出现用旧行号误判已读）。
 func TestEditShiftsRangesOnLineCountChange(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "shift.txt")
 	if err := os.WriteFile(path, []byte("l1\nl2\nl3\nl4\nl5\n"), 0o600); err != nil {
@@ -141,6 +158,8 @@ func TestEditShiftsRangesOnLineCountChange(t *testing.T) {
 
 // 行数不变的原地替换：编辑点之后的已读区间保持有效（后续编辑不被误拒）。
 func TestEditSameLineCountKeepsLaterRanges(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "inplace.txt")
 	if err := os.WriteFile(path, []byte("l1\nl2\nl3\nl4\nl5\n"), 0o600); err != nil {
@@ -170,6 +189,8 @@ func TestEditSameLineCountKeepsLaterRanges(t *testing.T) {
 // replace_all 多命中逐一过区间守卫：前两处已读、第三处未读时整体被拒（文案
 // 指向未读的命中行）；补读后 replace_all 成功且行数不变时后续编辑不受影响。
 func TestEditReplaceAllMultiHitRangeGuard(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "multi.txt")
 	if err := os.WriteFile(path, []byte("dup\nmid\ndup\ntail\ndup\n"), 0o600); err != nil {
@@ -217,6 +238,8 @@ func TestEditReplaceAllMultiHitRangeGuard(t *testing.T) {
 // 依赖旧内容全量）；读过但外部改（stale）拒；写后 edit 任意行成功（写后区间
 // 重置为全文件）。
 func TestWriteGuardEvolution(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "w.txt")
 	if err := os.WriteFile(path, []byte("old-1\nold-2\nold-3\n"), 0o600); err != nil {
@@ -265,6 +288,8 @@ func TestWriteGuardEvolution(t *testing.T) {
 // 外部修改后 edit 被 stale 拒（即使命中落在原已读区间内——区间不用于放行
 // stale 状态）；重新读后区间按新文件重建，守卫恢复。
 func TestRangeStateInvalidatedByExternalEdit(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "stale.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -304,6 +329,8 @@ func TestRangeStateInvalidatedByExternalEdit(t *testing.T) {
 // 单次读全（fullRead 视图）后 edit 与 write 全部照常工作——区间集合 = 全文
 // 件时语义与读全布尔完全一致，既有用例语义零变化。
 func TestFullReadEditWriteUnchanged(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "full.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -334,6 +361,8 @@ func TestFullReadEditWriteUnchanged(t *testing.T) {
 // 部分读的 note 演进为区间语义：说明已读区间的编辑资格；整读可行分支保留
 // 整读参数，续读参数与超长行 bash 提示保留。
 func TestReadPartialNoteRangeSemantics(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := writeNumberedLines(t, dir, "note.txt", 10)
 	rd := NewReadToolWithRoot(dir)
@@ -375,6 +404,8 @@ func TestReadPartialNoteRangeSemantics(t *testing.T) {
 // 越界 offset 重复读：返回 no content（不判桩），且不清掉既有已读区间——
 // 之后已读区间内的编辑照常放行（票 02 审查遗留补测）。
 func TestReadOutOfRangeDoesNotClearRanges(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "short.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -408,15 +439,9 @@ func TestReadOutOfRangeDoesNotClearRanges(t *testing.T) {
 // seamFixture 写 10 行 "l1".."l10" 的 fixture。
 func seamFixture(t *testing.T, dir, name string) string {
 	t.Helper()
-	path := filepath.Join(dir, name)
-	var sb strings.Builder
-	for i := 1; i <= 10; i++ {
-		fmt.Fprintf(&sb, "l%d\n", i)
-	}
-	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	return path
+	return writeFixtureLines(t, dir, name, 10, func(i int) string {
+		return fmt.Sprintf("l%d", i)
+	})
 }
 
 // seamCtx 构造读 [1,5]+[7,4]（缺口行 6）的会话状态。
@@ -436,6 +461,8 @@ func seamCtx(t *testing.T, rd *ReadTool, path string) context.Context {
 // 无法安全平移 → 整体失效：紧接着编辑原已读内容被拒（文案引导重读，未读行
 // 绝不被放行），重读后恢复。
 func TestEditSeamChangeInvalidatesRanges(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := seamFixture(t, dir, "seam1.txt")
 	rd := NewReadToolWithRoot(dir)
@@ -472,6 +499,8 @@ func TestEditSeamChangeInvalidatesRanges(t *testing.T) {
 // 接缝合并（"X" 与原行 6 内容粘成一行），实际 delta=−1 而公式算 0。edit 成功
 // 但区间失效：未读内容并入已读行后编辑该行被拒（不凭旧区间放行），重读后恢复。
 func TestEditSeamMergeInvalidatesRanges(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := seamFixture(t, dir, "seam2.txt")
 	rd := NewReadToolWithRoot(dir)
@@ -509,6 +538,8 @@ func TestEditSeamMergeInvalidatesRanges(t *testing.T) {
 // 行数不变（双方无尾 \n）后后续已读区间仍有效；行数变化（双方无尾 \n，
 // delta=+1）后编辑点之后的已读内容按平移后行号判定成功。
 func TestEditSameSeamStateKeepsShiftSemantics(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := seamFixture(t, dir, "seam3.txt")
 	rd := NewReadToolWithRoot(dir)
@@ -541,6 +572,8 @@ func TestEditSameSeamStateKeepsShiftSemantics(t *testing.T) {
 
 // 读后删除文件再读：报错且不返回复用桩（桩只在文件存在且指纹一致时命中）。
 func TestReadAfterDeleteErrorsWithoutStub(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "gone.txt")
 	if err := os.WriteFile(path, []byte("alpha\n"), 0o600); err != nil {

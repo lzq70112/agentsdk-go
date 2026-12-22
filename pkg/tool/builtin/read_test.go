@@ -296,17 +296,10 @@ func TestReadToolMetadataAndHelpers(t *testing.T) {
 // 路径。注意 sandbox 有 1MiB 文件上限，fixture 总字节数必须留有余量。
 func writeCJKFile(t *testing.T, dir, name string, lines, cjkPerLine int) string {
 	t.Helper()
-	path := filepath.Join(dir, name)
 	line := strings.Repeat("汉", cjkPerLine)
-	var sb strings.Builder
-	for i := 0; i < lines; i++ {
-		sb.WriteString(line)
-		sb.WriteByte('\n')
-	}
-	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	return path
+	return writeFixtureLines(t, dir, name, lines, func(int) string {
+		return line
+	})
 }
 
 // tailOf 取字符串尾部用于错误信息展示（可能切在多字节中间，仅用于人读）。
@@ -318,6 +311,8 @@ func tailOf(s string) string {
 }
 
 func TestReadToolTokenEstimator(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		text string
@@ -344,6 +339,8 @@ func TestReadToolTokenEstimator(t *testing.T) {
 // 重文件不再整读 2000 行，而是返回页预算内的行数；note 必须说明整文件无法
 // 一次读全（token 超限）并给出可直接照抄的续读参数，照抄调用能成功推进。
 func TestReadToolDefaultPageTokenBudget(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	// 每行 150 个汉字（UTF-8 450B × 2000 行 = 900KB，低于 sandbox 1MiB 上限）：
 	// 每行估算 150 + ceil(8/4) = 152 token，12000 页预算 → 78 行。
@@ -410,6 +407,8 @@ func TestReadToolDefaultPageTokenBudget(t *testing.T) {
 // 错误携带按 12K 页预算倒推的建议行数，照抄（offset=1, limit=建议值）
 // 重试必须成功。
 func TestReadToolOutputTooLargeExplicitLimit(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := writeCJKFile(t, dir, "chinese.txt", 2000, 150)
 	tool := NewReadToolWithRoot(dir)
@@ -445,6 +444,8 @@ func TestReadToolOutputTooLargeExplicitLimit(t *testing.T) {
 // 英文小文件（页预算内）常规读取行为与现状一致：整文件返回、无 note、
 // 行号格式不变形，仅新增 token 估算字段。
 func TestReadToolSmallEnglishFileUnchanged(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "small.txt")
 	var sb strings.Builder
@@ -488,6 +489,8 @@ func TestReadToolSmallEnglishFileUnchanged(t *testing.T) {
 // 指向早前 tool_result 的提示、不含文件内容（重复内容正是本票要省的重复
 // 计费），Data.reused_previous_result=true 供 UI/测试识别。
 func TestReadReuseStubHitSameParams(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -523,6 +526,8 @@ func TestReadReuseStubHitSameParams(t *testing.T) {
 
 // Edit 改动后同参数再读：文件已变，必须返回改动后的真实全文，不命中桩。
 func TestReadReuseStubMissAfterEdit(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -553,6 +558,8 @@ func TestReadReuseStubMissAfterEdit(t *testing.T) {
 
 // 换 offset 再读：视图与上次不同，返回真实内容（从请求行起的内容）。
 func TestReadReuseStubMissOnDifferentOffset(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\ndelta\n"), 0o600); err != nil {
@@ -579,6 +586,8 @@ func TestReadReuseStubMissOnDifferentOffset(t *testing.T) {
 // 换 limit 再读：默认页（未传 limit）与显式 limit 是不同视图，互相不命中，
 // 均返回真实内容。
 func TestReadReuseStubMissOnDifferentLimit(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -622,6 +631,8 @@ func TestReadReuseStubMissOnDifferentLimit(t *testing.T) {
 // 部分读（显式 limit 截断视图）重复读不命中桩：模型没看全，桩会骗它
 // "已看过"（fullRead=false 不参与去重），必须返回真实内容。
 func TestReadReuseStubMissOnPartialRead(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\ndelta\n"), 0o600); err != nil {
@@ -648,6 +659,8 @@ func TestReadReuseStubMissOnPartialRead(t *testing.T) {
 // 跨会话（新 FileState 注入新 ctx）首次读：新会话没有任何视图记录，
 // 必须返回全文，不命中上一会话的桩。
 func TestReadReuseStubMissOnNewSession(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -676,6 +689,8 @@ func TestReadReuseStubMissOnNewSession(t *testing.T) {
 // 桩不写 live 状态：命中桩后状态表仍是首次读留下的指纹，外部改文件后
 // Edit 必须被 stale 守卫拒绝（验证桩路径没有把状态表写坏）。
 func TestReadReuseStubKeepsGuardIntact(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("original content"), 0o600); err != nil {
@@ -709,6 +724,8 @@ func TestReadReuseStubKeepsGuardIntact(t *testing.T) {
 // 未注入 FileState 的调用方：行为与历史版本一致，重复读两次都返回全文
 // （向后兼容）。
 func TestReadReuseStubBackwardCompatWithoutState(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
@@ -736,6 +753,8 @@ func TestReadReuseStubBackwardCompatWithoutState(t *testing.T) {
 // 若顺序颠倒（先 token 后截断）每行 2500/4 = 625 token，只会返回 19 行）。
 // CJK 宽字符的估算路径由 TestReadToolDefaultPageTokenBudget 覆盖。
 func TestReadToolInlineTruncationWithTokenBudget(t *testing.T) {
+	t.Parallel()
+
 	dir := cleanTempDir(t)
 	path := filepath.Join(dir, "wide.txt")
 	var sb strings.Builder
