@@ -227,6 +227,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	if listing := buildMCPInstructionsListing(connectedMCPServers); listing != "" {
 		builder.AddSection(SystemPromptSectionMCPInstructions, listing, SystemPromptPriorityMCPInstructions)
 	}
+	if listing := buildToolUseListing(registry); listing != "" {
+		builder.AddSection(SystemPromptSectionToolUse, listing, SystemPromptPriorityToolUse)
+	}
 	executor := tool.NewExecutor(registry, sbox).
 		WithOutputPersister(tool.NewOutputPersister()).
 		WithMaxOutputSize(opts.MaxToolOutputSize)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/lzq70112/agentsdk-go/pkg/runtime/skills"
 	"github.com/lzq70112/agentsdk-go/pkg/runtime/subagents"
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 // buildSkillsListing 将已注册技能渲染为 "# Available skills" 清单段。
@@ -72,4 +73,40 @@ func buildMCPInstructionsListing(servers []mcpServer) string {
 		b.WriteString(fmt.Sprintf("- %s\n", name))
 	}
 	return b.String()
+}
+
+// toolUseSectionContent 与 comate CLI（comate_agent_sdk/agent/system_prompt.py）
+// 的 BASH_PREFERENCE 段同源：引导模型在存在专用工具时优先用专用工具而非 bash。
+// 大写工具名是刻意的——该措辞对着模型族调过，且各实例提示词本就以展示名引用工具。
+const toolUseSectionContent = `# Using your tools
+
+- Do NOT use the Bash to run commands when a relevant dedicated tool is provided. Using dedicated tools allows the user to better understand and review your work. This is CRITICAL to assisting the user:
+  - To read files use Read instead of cat, head, tail, or sed
+  - To edit files use Edit instead of sed or awk
+  - To create files use Write instead of cat with heredoc or echo redirection
+  - To search for files use Glob instead of find or ls
+  - To search the content of files, use Grep instead of grep or rg
+  - Reserve using the Bash exclusively for system commands and terminal operations that require shell execution. If you are unsure and there is a relevant dedicated tool, default to using the dedicated tool and only fallback on using the Bash tool for these if it is absolutely necessary.`
+
+// buildToolUseListing 在 bash 工具与任一专用文件工具（read/edit/write/glob/grep）
+// 同时注册时渲染 "Using your tools" 段，否则返回空串不注入——与 comate CLI 的
+// 动态注入条件一致：没有 Bash 时引导无的放矢，没有专用工具时 Bash 是唯一选择。
+func buildToolUseListing(reg *tool.Registry) string {
+	if reg == nil {
+		return ""
+	}
+	hasBash := false
+	hasDedicated := false
+	for _, t := range reg.List() {
+		switch t.Name() {
+		case "bash":
+			hasBash = true
+		case "read", "edit", "write", "glob", "grep":
+			hasDedicated = true
+		}
+	}
+	if !hasBash || !hasDedicated {
+		return ""
+	}
+	return toolUseSectionContent
 }

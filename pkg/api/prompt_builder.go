@@ -12,6 +12,7 @@ const (
 	SystemPromptSectionSkills          = "skills"
 	SystemPromptSectionSubagents       = "subagents"
 	SystemPromptSectionTools           = "tools"
+	SystemPromptSectionToolUse         = "tool-use"
 	SystemPromptSectionMemory          = "memory"
 	SystemPromptSectionMemoryUsage     = "memory-usage"
 	SystemPromptSectionMCPInstructions = "mcp-instructions"
@@ -22,6 +23,7 @@ const (
 	SystemPromptPrioritySkills          = 20
 	SystemPromptPrioritySubagents       = 25
 	SystemPromptPriorityTools           = 30
+	SystemPromptPriorityToolUse         = 31
 	SystemPromptPriorityMemory          = 40
 	SystemPromptPriorityMemoryUsage     = 45
 	SystemPromptPriorityMCPInstructions = 50
