@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -283,5 +285,239 @@ func TestReadToolMetadataAndHelpers(t *testing.T) {
 	}
 	if formatted, returned, _, _ := tool.formatLines([]string{"x", "y"}, 0, 1); formatted == "" || returned != 1 {
 		t.Fatalf("expected offset clamped result, got %q returned=%d", formatted, returned)
+	}
+}
+
+// ---------- 票 01：Read 输出 token 预算（25K 单次上限 + 12K 默认页）----------
+
+// writeCJKFile 写一个 lines 行、每行 cjkPerLine 个汉字的 UTF-8 fixture 并返回
+// 路径。注意 sandbox 有 1MiB 文件上限，fixture 总字节数必须留有余量。
+func writeCJKFile(t *testing.T, dir, name string, lines, cjkPerLine int) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	line := strings.Repeat("汉", cjkPerLine)
+	var sb strings.Builder
+	for i := 0; i < lines; i++ {
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return path
+}
+
+// tailOf 取字符串尾部用于错误信息展示（可能切在多字节中间，仅用于人读）。
+func tailOf(s string) string {
+	if len(s) > 300 {
+		return s[len(s)-300:]
+	}
+	return s
+}
+
+func TestReadToolTokenEstimator(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want int
+	}{
+		{"empty", "", 0},
+		{"ascii four", "abcd", 1},
+		{"ascii five", "abcde", 2},
+		{"cjk one", "中", 1},
+		{"cjk four", "中文字符", 4},
+		{"mixed", "ab中cd", 2},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if got := estimateTokens(tc.text); got != tc.want {
+				t.Fatalf("estimateTokens(%q) = %d, want %d", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+// 默认调用（未传 limit）必须按 12K token 页收缩：2000 行 × 150 汉字的中文
+// 重文件不再整读 2000 行，而是返回页预算内的行数；note 必须说明整文件无法
+// 一次读全（token 超限）并给出可直接照抄的续读参数，照抄调用能成功推进。
+func TestReadToolDefaultPageTokenBudget(t *testing.T) {
+	dir := cleanTempDir(t)
+	// 每行 150 个汉字（UTF-8 450B × 2000 行 = 900KB，低于 sandbox 1MiB 上限）：
+	// 每行估算 150 + ceil(8/4) = 152 token，12000 页预算 → 78 行。
+	path := writeCJKFile(t, dir, "chinese.txt", 2000, 150)
+	tool := NewReadToolWithRoot(dir)
+
+	res, err := tool.Execute(context.Background(), map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("read execute failed: %v", err)
+	}
+	data := res.Data.(map[string]any)
+	returned := data["returned_lines"].(int)
+	if returned != 78 {
+		t.Fatalf("expected 78 lines in 12000-token page, got %d", returned)
+	}
+	est := data["output_tokens_estimate"].(int)
+	if est <= 0 || est > readDefaultPageTokens {
+		t.Fatalf("expected output token estimate within %d-token page, got %d", readDefaultPageTokens, est)
+	}
+	if !data["truncated"].(bool) {
+		t.Fatalf("expected truncated flag for token-bounded page")
+	}
+	if !strings.Contains(res.Output, "[note] partial read: showing lines 1-78 of 2001") {
+		t.Fatalf("expected partial-read note: %q", tailOf(res.Output))
+	}
+	// 整文件估算远超 25K 上限，note 必须明说无法一次读全，而不是引导整读撞限。
+	if !strings.Contains(res.Output, "cannot be read in one call") {
+		t.Fatalf("expected whole-file-too-large hint in note: %q", tailOf(res.Output))
+	}
+
+	// 续读参数照抄可用：从 note 提取 offset/limit 再调一次，必须成功且能推进。
+	m := regexp.MustCompile(`offset=(\d+), limit=(\d+)`).FindStringSubmatch(res.Output)
+	if m == nil {
+		t.Fatalf("expected copy-paste continuation params in note: %q", tailOf(res.Output))
+	}
+	nextOffset, convErr := strconv.Atoi(m[1])
+	if convErr != nil {
+		t.Fatalf("bad offset param: %v", convErr)
+	}
+	nextLimit, convErr := strconv.Atoi(m[2])
+	if convErr != nil {
+		t.Fatalf("bad limit param: %v", convErr)
+	}
+	if nextOffset != returned+1 || nextLimit != returned {
+		t.Fatalf("expected continuation params offset=%d limit=%d, got offset=%d limit=%d", returned+1, returned, nextOffset, nextLimit)
+	}
+	resume, err := tool.Execute(context.Background(), map[string]any{"file_path": path, "offset": nextOffset, "limit": nextLimit})
+	if err != nil {
+		t.Fatalf("continuation call failed: %v", err)
+	}
+	resumeData := resume.Data.(map[string]any)
+	if resumeData["returned_lines"].(int) != nextLimit {
+		t.Fatalf("expected continuation to return %d lines, got %v", nextLimit, resumeData["returned_lines"])
+	}
+	if !strings.Contains(resume.Output, fmt.Sprintf("%6d\t", nextOffset)) {
+		t.Fatalf("expected continuation to resume at line %d", nextOffset)
+	}
+	if est2 := resumeData["output_tokens_estimate"].(int); est2 <= 0 || est2 > readDefaultPageTokens {
+		t.Fatalf("expected continuation within page budget, got %d", est2)
+	}
+}
+
+// 显式 limit 且估算输出超 25K：不发任何内容，返回 error（nil result），
+// 错误携带按 12K 页预算倒推的建议行数，照抄（offset=1, limit=建议值）
+// 重试必须成功。
+func TestReadToolOutputTooLargeExplicitLimit(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := writeCJKFile(t, dir, "chinese.txt", 2000, 150)
+	tool := NewReadToolWithRoot(dir)
+
+	res, err := tool.Execute(context.Background(), map[string]any{"file_path": path, "limit": 2000})
+	if res != nil || err == nil {
+		t.Fatalf("expected output-too-large error with nil result, got res=%v err=%v", res, err)
+	}
+	if !strings.Contains(err.Error(), "output too large") || !strings.Contains(err.Error(), "25000") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	m := regexp.MustCompile(`limit=(\d+)`).FindStringSubmatch(err.Error())
+	if m == nil {
+		t.Fatalf("expected suggested limit in error: %v", err)
+	}
+	suggested, convErr := strconv.Atoi(m[1])
+	if convErr != nil {
+		t.Fatalf("suggested limit not a number: %v", err)
+	}
+	if suggested <= 0 || suggested >= 2000 {
+		t.Fatalf("expected a sane suggested limit, got %d", suggested)
+	}
+	retry, err := tool.Execute(context.Background(), map[string]any{"file_path": path, "offset": 1, "limit": suggested})
+	if err != nil {
+		t.Fatalf("suggested-limit retry failed: %v", err)
+	}
+	retryData := retry.Data.(map[string]any)
+	if retryData["returned_lines"].(int) != suggested {
+		t.Fatalf("expected retry to return %d lines, got %v", suggested, retryData["returned_lines"])
+	}
+}
+
+// 英文小文件（页预算内）常规读取行为与现状一致：整文件返回、无 note、
+// 行号格式不变形，仅新增 token 估算字段。
+func TestReadToolSmallEnglishFileUnchanged(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "small.txt")
+	var sb strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&sb, "line-%03d content\n", i)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	tool := NewReadToolWithRoot(dir)
+
+	res, err := tool.Execute(context.Background(), map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("read execute failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "     1\tline-001 content") {
+		t.Fatalf("missing numbered first line: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "   100\tline-100 content") {
+		t.Fatalf("missing numbered last line: %q", res.Output)
+	}
+	if strings.Contains(res.Output, "[note]") {
+		t.Fatalf("unexpected note for small file: %q", res.Output)
+	}
+	data := res.Data.(map[string]any)
+	if data["truncated"].(bool) {
+		t.Fatalf("unexpected truncation flag")
+	}
+	// 100 行内容 + 尾部换行按 \n 切分多出的空条目 = 101，与现状语义一致。
+	if data["returned_lines"].(int) != 101 {
+		t.Fatalf("expected all lines, got %v", data["returned_lines"])
+	}
+	if data["output_tokens_estimate"].(int) <= 0 {
+		t.Fatalf("expected positive output token estimate")
+	}
+}
+
+// 行内截断与 token 预算叠加：先按 2000 字节做行内截断，再按截断后的实际
+// 输出内容估算 token 决定页行数。用 ASCII 行保证截断算术确定（每行截到
+// 1985 字节 + 15 字节后缀，每行估算 2008/4 = 502 token，12000 预算 → 23 行；
+// 若顺序颠倒（先 token 后截断）每行 2500/4 = 625 token，只会返回 19 行）。
+// CJK 宽字符的估算路径由 TestReadToolDefaultPageTokenBudget 覆盖。
+func TestReadToolInlineTruncationWithTokenBudget(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := filepath.Join(dir, "wide.txt")
+	var sb strings.Builder
+	for i := 0; i < 100; i++ {
+		sb.WriteString(strings.Repeat("x", 2500))
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	tool := NewReadToolWithRoot(dir)
+
+	res, err := tool.Execute(context.Background(), map[string]any{"file_path": path})
+	if err != nil {
+		t.Fatalf("read execute failed: %v", err)
+	}
+	data := res.Data.(map[string]any)
+	returned := data["returned_lines"].(int)
+	if returned != 23 {
+		t.Fatalf("expected 23 inline-truncated lines in page, got %d", returned)
+	}
+	if data["line_truncations"].(int) != returned {
+		t.Fatalf("expected every returned line inline-truncated, got %v of %d", data["line_truncations"], returned)
+	}
+	est := data["output_tokens_estimate"].(int)
+	if est <= 0 || est > readDefaultPageTokens {
+		t.Fatalf("expected estimate within page budget, got %d", est)
+	}
+	if !strings.Contains(res.Output, "...(truncated)") {
+		t.Fatalf("expected inline truncation suffix: %q", tailOf(res.Output))
+	}
+	if strings.Contains(res.Output, strings.Repeat("x", 2500)) {
+		t.Fatalf("expected inline truncation to run before token budgeting")
 	}
 }

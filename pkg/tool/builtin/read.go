@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	readDefaultLineLimit = 2000
-	readMaxLineLength    = 2000
-	readDescription      = `Reads a text file from the local filesystem within the configured sandbox.
+	readMaxLineLength     = 2000
+	readMaxOutputTokens   = 25000
+	readDefaultPageTokens = 12000
+	readDescription       = `Reads a text file from the local filesystem within the configured sandbox.
 Usage:
 - file_path can be absolute or relative to the sandbox root.
-- By default, reads up to 2000 lines from the beginning of the file.
-- offset/limit can be used for large files.
+- By default, returns lines from the beginning of the file up to a ~12000-token page budget (line count adapts to line width and charset).
+- A single read emits at most ~25000 tokens; requests whose output would exceed that fail with an output-too-large error that includes a suggested limit to retry with.
+- For large files, read in segments with offset/limit; each partial read includes ready-to-use offset/limit parameters for the next segment.
 - Lines longer than 2000 characters are truncated.
 - Text files only (no images/PDFs/notebooks); binary files error.
 - To view an image file, use view_image instead.
@@ -43,7 +45,7 @@ var readSchema = &tool.JSONSchema{
 		},
 		"limit": map[string]interface{}{
 			"type":        "number",
-			"description": "The number of lines to read. Only provide if the file is too large to read at once.",
+			"description": "The number of lines to read. Only provide if the file is too large to read at once. Requests whose output would exceed ~25000 tokens are rejected with a suggested limit to retry with.",
 		},
 	},
 	Required: []string{"file_path"},
@@ -52,7 +54,6 @@ var readSchema = &tool.JSONSchema{
 // ReadTool streams files with strict sandbox boundaries.
 type ReadTool struct {
 	base          *fileSandbox
-	defaultLimit  int
 	maxLineLength int
 }
 
@@ -65,7 +66,6 @@ func NewReadTool() *ReadTool {
 func NewReadToolWithRoot(root string) *ReadTool {
 	return &ReadTool{
 		base:          newFileSandbox(root),
-		defaultLimit:  readDefaultLineLimit,
 		maxLineLength: readMaxLineLength,
 	}
 }
@@ -74,7 +74,6 @@ func NewReadToolWithRoot(root string) *ReadTool {
 func NewReadToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *ReadTool {
 	return &ReadTool{
 		base:          newFileSandboxWithSandbox(root, policy),
-		defaultLimit:  readDefaultLineLimit,
 		maxLineLength: readMaxLineLength,
 	}
 }
@@ -104,7 +103,7 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if err != nil {
 		return nil, err
 	}
-	limit, err := r.parseLimit(params)
+	limit, explicitLimit, err := r.parseLimit(params)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +118,18 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 
 	lines := splitFileLines(content)
 	totalLines := len(lines)
-	formatted, returned, truncatedLineCount, truncated := r.formatLines(lines, offset, limit)
+	// 行数上限二选一：显式传了 limit 用之（由 25K token 输出上限兜底校验）；
+	// 未传（或 <=0）按 12K token 页预算倒推本次返回的行数——中文重文件不再
+	// 固定整读 2000 行，行数随行宽/字符集浮动。
+	maxLines := limit
+	if explicitLimit {
+		if err := r.enforceOutputTokenCap(lines, offset, limit); err != nil {
+			return nil, err
+		}
+	} else {
+		maxLines = r.pageLineCount(lines, offset, readDefaultPageTokens)
+	}
+	formatted, returned, truncatedLineCount, truncated := r.formatLines(lines, offset, maxLines)
 	// 会话状态表记录本次观察：完整读到文末才算"读全"（满足 edit/write 前置），
 	// truncated / 空范围都标记为部分读；空文件无更多内容可读，视为读全。
 	// 未注入状态表时跳过（向后兼容）。
@@ -134,37 +144,40 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 			Success: true,
 			Output:  message,
 			Data: map[string]interface{}{
-				"path":              displayPath(path, r.base.root),
-				"offset":            offset,
-				"limit":             limit,
-				"total_lines":       totalLines,
-				"returned_lines":    returned,
-				"line_truncations":  truncatedLineCount,
-				"truncated":         true,
-				"range_out_of_file": true,
+				"path":                   displayPath(path, r.base.root),
+				"offset":                 offset,
+				"limit":                  maxLines,
+				"total_lines":            totalLines,
+				"returned_lines":         returned,
+				"line_truncations":       truncatedLineCount,
+				"truncated":              true,
+				"range_out_of_file":      true,
+				"output_tokens_estimate": 0,
 			},
 		}, nil
 	}
 
-	// 截断时在输出尾部提示"未读全"及其补救路径，让模型在 edit 被前置守卫
-	// 拒绝之前就知道：整读需一次调用带足 limit；含超长行的文件永远读不全，
-	// 应直接走 bash 修改。
+	// output_tokens_estimate 估算本次实际输出的文件内容 token（不含尾部提示行）。
+	tokens := estimateTokens(formatted)
+	// 截断时在输出尾部提示"未读全"及其补救路径：整读可行时保留原引导并附上
+	// 可照抄的续读参数；整读不可行（token 超限）时明说量级，引导分段续读，
+	// 让模型在 edit 被前置守卫拒绝之前就知道可行路径。
 	if truncated {
-		formatted += fmt.Sprintf("\n[note] partial read: showing lines %d-%d of %d. To enable edit/write, read the whole file in ONE call (pass limit >= %d, no offset). Files containing lines longer than %d characters can never be fully read - edit those via bash instead.",
-			offset, offset+returned-1, totalLines, totalLines, r.maxLineLength)
+		formatted += "\n" + r.partialReadNote(lines, offset, returned, totalLines)
 	}
 
 	return &tool.ToolResult{
 		Success: true,
 		Output:  formatted,
 		Data: map[string]interface{}{
-			"path":             displayPath(path, r.base.root),
-			"offset":           offset,
-			"limit":            limit,
-			"total_lines":      totalLines,
-			"returned_lines":   returned,
-			"line_truncations": truncatedLineCount,
-			"truncated":        truncated,
+			"path":                   displayPath(path, r.base.root),
+			"offset":                 offset,
+			"limit":                  maxLines,
+			"total_lines":            totalLines,
+			"returned_lines":         returned,
+			"line_truncations":       truncatedLineCount,
+			"truncated":              truncated,
+			"output_tokens_estimate": tokens,
 		},
 	}, nil
 }
@@ -194,17 +207,18 @@ func (r *ReadTool) parseOffset(params map[string]interface{}) (int, error) {
 	return value, nil
 }
 
-func (r *ReadTool) parseLimit(params map[string]interface{}) (int, error) {
+// parseLimit 解析显式传入的行数上限：未传 limit（或值为 nil / <=0）时返回
+// (0, false)，表示不设行数上限、走默认 token 页预算；显式传正数则返回
+// (value, true)，由 25K token 输出上限兜底校验。
+func (r *ReadTool) parseLimit(params map[string]interface{}) (int, bool, error) {
 	value, err := parseLineNumber(params, "limit")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	switch {
-	case value <= 0:
-		return r.defaultLimit, nil
-	default:
-		return value, nil
+	if value <= 0 {
+		return 0, false, nil
 	}
+	return value, true, nil
 }
 
 func (r *ReadTool) formatLines(lines []string, offset, limit int) (string, int, int, bool) {
@@ -234,13 +248,124 @@ func (r *ReadTool) formatLines(lines []string, offset, limit int) (string, int, 
 			truncatedLines++
 			truncated = true
 		}
-		fmt.Fprintf(&b, "%6d\t%s", lineNumber, formatted)
+		b.WriteString(formatNumberedLine(lineNumber, formatted))
 		returned++
 		if i < start+limit-1 {
 			b.WriteByte('\n')
 		}
 	}
 	return b.String(), returned, truncatedLines, truncated
+}
+
+// formatNumberedLine 统一 "行号\t内容" 输出格式，供输出装填与 token 估算
+// 共用，避免两处格式漂移。
+func formatNumberedLine(lineNumber int, content string) string {
+	return fmt.Sprintf("%6d\t%s", lineNumber, content)
+}
+
+// estimateTokens 用确定性启发估算文本的 token 数（不引入 tokenizer 依赖）：
+// CJK/全角等宽区（rune >= 0x1100）按 1 rune ≈ 1 token，其余字符按
+// 4 rune ≈ 1 token 向上取整。仅用于 Read 输出预算的粗估，非精确计数。
+func estimateTokens(text string) int {
+	wide, narrow := 0, 0
+	for _, r := range text {
+		if r >= 0x1100 {
+			wide++
+		} else {
+			narrow++
+		}
+	}
+	return wide + (narrow+3)/4
+}
+
+// lineTokenCost 估算单行格式化输出（行号前缀 + 行内截断后的内容 + 换行）
+// 的 token 数。行内截断先行，token 预算按截断后的实际输出计。
+func (r *ReadTool) lineTokenCost(lineNumber int, line string) int {
+	formatted, _ := r.applyLineTruncation(strings.TrimRight(line, "\r"))
+	return estimateTokens(formatNumberedLine(lineNumber, formatted) + "\n")
+}
+
+// pageLineCount 计算从 offset 开始、估算输出不超过 maxTokens 的最大行数。
+// 只要有剩余行就至少容纳 1 行（行内截断已把单行压到 2000 字符，正常不会
+// 触发），保证分段续读总能推进；无剩余行返回 0。
+func (r *ReadTool) pageLineCount(lines []string, offset, maxTokens int) int {
+	start := offset - 1
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(lines) {
+		return 0
+	}
+	used, count := 0, 0
+	for i := start; i < len(lines); i++ {
+		cost := r.lineTokenCost(i+1, lines[i])
+		if count > 0 && used+cost > maxTokens {
+			break
+		}
+		used += cost
+		count++
+	}
+	return count
+}
+
+// rangeTokenEstimate 估算从 offset 起最多 limit 行（limit<=0 表示读到文末）
+// 实际将输出的 token 数，含行号前缀与行内截断后的内容。调用方需保证 limit
+// 已按剩余行数收敛。
+func (r *ReadTool) rangeTokenEstimate(lines []string, offset, limit int) int {
+	start := offset - 1
+	if start < 0 {
+		start = 0
+	}
+	end := len(lines)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	used := 0
+	for i := start; i < end; i++ {
+		used += r.lineTokenCost(i+1, lines[i])
+	}
+	return used
+}
+
+// enforceOutputTokenCap 显式 limit 时校验该范围输出的 token 估算：超过 25K
+// 单次上限则不发任何内容，报错并携带按 12K 页预算倒推的建议行数（可直接
+// 照抄重试）。
+func (r *ReadTool) enforceOutputTokenCap(lines []string, offset, limit int) error {
+	remaining := len(lines) - (offset - 1)
+	if limit > remaining {
+		limit = remaining
+	}
+	if limit <= 0 {
+		return nil
+	}
+	est := r.rangeTokenEstimate(lines, offset, limit)
+	if est <= readMaxOutputTokens {
+		return nil
+	}
+	suggested := r.pageLineCount(lines, offset, readDefaultPageTokens)
+	retry := fmt.Sprintf("limit=%d", suggested)
+	if offset > 1 {
+		retry = fmt.Sprintf("offset=%d, limit=%d", offset, suggested)
+	}
+	return fmt.Errorf("output too large: reading %d lines would emit ~%d tokens (limit %d). Re-read with %s or use offset/limit to read in segments",
+		limit, est, readMaxOutputTokens, retry)
+}
+
+// partialReadNote 构造部分读提示：说明本次窗口、整读可行性与续读参数。
+func (r *ReadTool) partialReadNote(lines []string, offset, returned, totalLines int) string {
+	note := fmt.Sprintf("[note] partial read: showing lines %d-%d of %d.", offset, offset+returned-1, totalLines)
+	if whole := r.rangeTokenEstimate(lines, 1, totalLines); whole <= readMaxOutputTokens {
+		// 整文件一次读得全（估算 <= 25K）：保留既有补救文案。
+		note += fmt.Sprintf(" To enable edit/write, read the whole file in ONE call (pass limit >= %d, no offset).", totalLines)
+	} else {
+		// 整文件一次读不全：明说 token 量级，引导分段续读而非反复整读撞限。
+		note += fmt.Sprintf(" The whole file is ~%d tokens, above the %d-token single-call output limit, so it cannot be read in one call.", whole, readMaxOutputTokens)
+	}
+	if next := offset + returned; next <= totalLines {
+		note += fmt.Sprintf(" To continue reading, call again with offset=%d, limit=%d.", next, returned)
+	}
+	note += fmt.Sprintf(" Files containing lines longer than %d characters can never be fully read - edit those via bash instead.", r.maxLineLength)
+	return note
 }
 
 func (r *ReadTool) applyLineTruncation(line string) (string, bool) {
