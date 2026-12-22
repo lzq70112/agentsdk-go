@@ -144,13 +144,15 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 		maxLines = r.pageLineCount(lines, offset, readDefaultPageTokens)
 	}
 	formatted, returned, truncatedLineCount, truncated := r.formatLines(lines, offset, maxLines)
-	// 会话状态表记录本次观察：完整读到文末才算"读全"（满足 edit/write 前置），
-	// truncated / 空范围都标记为部分读；空文件无更多内容可读，视为读全。
-	// 视图参数（offset/limit 归一值）一并记录，供复用桩判定"同视图"；
-	// 指纹复用读前 stat 的结果，避免同一请求重复 stat。未注入状态表时跳过
-	// （向后兼容）。
+	// 会话状态表记录本次观察（票 02/票 03）：fullRead = 完整读到文末（truncated /
+	// 空范围都算部分视图），空文件无更多内容可读视为读全。本次返回的行区间
+	// （returned==0 为空区间：不并入也不冲掉既有区间）并入已读区间集合，分段
+	// 读的编辑资格可累加。视图参数（offset/limit 归一值）一并记录，供复用桩
+	// 判定"同视图"；指纹复用读前 stat 的结果，避免同一请求重复 stat。未注入
+	// 状态表时跳过（向后兼容）。
 	if state != nil && info != nil {
-		state.ObserveRead(path, tool.FingerprintFromFileInfo(info), !truncated && (returned > 0 || totalLines == 0), offset, limit)
+		fullRead := !truncated && (returned > 0 || totalLines == 0)
+		state.ObserveRead(path, tool.FingerprintFromFileInfo(info), fullRead, offset, limit, offset, offset+returned-1, totalLines)
 	}
 	if returned == 0 {
 		message := fmt.Sprintf("no content in requested range (file has %d lines)", totalLines)
@@ -386,12 +388,15 @@ func (r *ReadTool) enforceOutputTokenCap(lines []string, offset, limit int) erro
 		limit, est, readMaxOutputTokens, retry)
 }
 
-// partialReadNote 构造部分读提示：说明本次窗口、整读可行性与续读参数。
+// partialReadNote 构造部分读提示：说明本次窗口、已获编辑资格（区间语义，
+// 票 03）与续读参数。分段读大文件的编辑资格可累加——已读区间内的位置可以
+// 直接 edit，无需读全。
 func (r *ReadTool) partialReadNote(lines []string, offset, returned, totalLines int) string {
 	note := fmt.Sprintf("[note] partial read: showing lines %d-%d of %d.", offset, offset+returned-1, totalLines)
+	note += " edit/write is enabled for the line ranges you have read; read the target range before editing it."
 	if whole := r.rangeTokenEstimate(lines, 1, totalLines); whole <= readMaxOutputTokens {
-		// 整文件一次读得全（估算 <= 25K）：保留既有补救文案。
-		note += fmt.Sprintf(" To enable edit/write, read the whole file in ONE call (pass limit >= %d, no offset).", totalLines)
+		// 整文件一次读得全（估算 <= 25K）：附整读参数，想一次拿全时可用。
+		note += fmt.Sprintf(" To read the whole file in ONE call, pass limit >= %d with no offset.", totalLines)
 	} else {
 		// 整文件一次读不全：明说 token 量级，引导分段续读而非反复整读撞限。
 		note += fmt.Sprintf(" The whole file is ~%d tokens, above the %d-token single-call output limit, so it cannot be read in one call.", whole, readMaxOutputTokens)

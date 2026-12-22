@@ -96,13 +96,14 @@ func (w *WriteTool) Execute(ctx context.Context, params map[string]interface{}) 
 }
 
 // applyWrite 在 per-path 锁内完成一次写入：覆盖已存在文件要求先读过（zcode
-// 语义），新建文件不需要；写回保留原文件权限，成功后更新会话指纹。
+// 语义；票 03 起只要求读过任意区间且指纹新鲜，不再要求读全——覆盖语义不依赖
+// 旧内容全量），新建文件不需要；写回保留原文件权限，成功后提交写后状态。
 func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*tool.ToolResult, error) {
 	mode := os.FileMode(0)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode()
 		if state != nil {
-			if err := state.Guard(path); err != nil {
+			if err := state.GuardWrite(path); err != nil {
 				return nil, err
 			}
 		}
@@ -112,7 +113,8 @@ func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*to
 	}
 	if state != nil {
 		if info, err := os.Stat(path); err == nil {
-			state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+			// 模型写了全文件 = 知道全文件：已读区间重置为 [1, 写后总行数]。
+			state.CommitWrite(path, tool.FingerprintFromFileInfo(info), lineCountLF(content))
 		}
 	}
 	return &tool.ToolResult{

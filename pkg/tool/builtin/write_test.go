@@ -136,7 +136,7 @@ func TestWriteToolOverwriteRequiresRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+	state.CommitWrite(path, tool.FingerprintFromFileInfo(info), 1)
 	if _, err := w.Execute(ctx, map[string]any{"file_path": path, "content": "new"}); err != nil {
 		t.Fatalf("overwrite after read failed: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestWriteToolRejectsStaleOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+	state.CommitWrite(path, tool.FingerprintFromFileInfo(info), 1)
 
 	// 读之后文件被外部改动：拒绝覆盖，防止基于过期视图写丢他人修改。
 	if err := os.WriteFile(path, []byte("externally modified"), 0o600); err != nil {

@@ -325,12 +325,18 @@ func TestEditToolRejectsPartialRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), false)
-
-	// 只读了前半部分（limit 截断）：拒绝编辑，防止基于不完整视图改错位置。
+	// 票 03 区间语义：只读了前 1 行（部分读视图），编辑已读区间外（行 2）的
+	// 命中被拒——错误提示命中行号与已读区间列表，而非一刀切的 "partially
+	// read"（「部分读永不能 edit」演进为「已读区间内可 edit」）。
+	state.ObserveRead(path, tool.FingerprintFromFileInfo(info), false, 1, 1, 1, 1, 4)
 	_, err = ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "line2", "new_string": "LINE2"})
-	if err == nil || !strings.Contains(err.Error(), "partially read") {
-		t.Fatalf("expected partial-read error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "editing line 2") ||
+		!strings.Contains(err.Error(), "read ranges are 1-1") {
+		t.Fatalf("expected range-guard error, got %v", err)
+	}
+	// 已读区间内（行 1）的编辑放行。
+	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "line1", "new_string": "LINE1"}); err != nil {
+		t.Fatalf("edit inside read range must pass: %v", err)
 	}
 }
 
@@ -347,7 +353,7 @@ func TestEditToolRejectsStaleFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+	state.CommitWrite(path, tool.FingerprintFromFileInfo(info), 1)
 
 	// 读之后文件被外部（用户/linter）改动：拒绝编辑，防止基于过期内容覆盖他人修改。
 	if err := os.WriteFile(path, []byte("externally modified content"), 0o600); err != nil {
@@ -372,7 +378,7 @@ func TestEditToolFreshAfterEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
+	state.CommitWrite(path, tool.FingerprintFromFileInfo(info), 3)
 
 	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "a", "new_string": "A"}); err != nil {
 		t.Fatalf("first edit failed: %v", err)
@@ -433,9 +439,8 @@ func TestEditToolEmptyOldStringFillsEmptyFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	state.Observe(path, tool.FingerprintFromFileInfo(info), true)
-
-	// 空文件读过之后：允许填充（等同于把空文件当作可创建状态）。
+	// 空文件读过（读一次即完整视图）之后：允许填充（等同于把空文件当作可创建状态）。
+	state.CommitWrite(path, tool.FingerprintFromFileInfo(info), 0)
 	if _, err := ed.Execute(ctx, map[string]any{"file_path": path, "old_string": "", "new_string": "filled"}); err != nil {
 		t.Fatalf("fill empty file failed: %v", err)
 	}
