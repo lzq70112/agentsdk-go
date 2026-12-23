@@ -27,15 +27,13 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	didMicroCompact := c.maybeMicroCompact(hist)
-
 	snapshot := hist.All()
 	preserve := c.cfg.PreserveCount / 2
 	if preserve < 1 {
 		preserve = 1
 	}
 	if preserve >= len(snapshot) {
-		return didMicroCompact, nil
+		return false, nil
 	}
 
 	cut := len(snapshot) - preserve
@@ -46,19 +44,21 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		}
 	}
 	if cut <= 0 {
-		return didMicroCompact, nil
+		return false, nil
 	}
 
 	// 与阈值压缩路径同语义：待压缩区间全量送摘要（含真实 user 与 synthetic
 	// 注入，stripToolIO 保留其原文供九段转述），不按类型豁免回填。
 	// prompt too long 兜底压缩更要断崖回收——它触发时上下文已经爆窗。
+	// 微压缩（记账式修剪）不挂在反应式路径上：它是热事件，修剪只走空闲
+	// 边界事件（票 04），爆窗空间回收由本路径的裁头断崖兜底。
 	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
 	if err != nil {
 		return false, err
 	}
 	summary = strings.TrimSpace(summary)
 	if summary == "" {
-		return didMicroCompact, nil
+		return false, nil
 	}
 
 	out := make([]message.Message, 0, 1+preserve)

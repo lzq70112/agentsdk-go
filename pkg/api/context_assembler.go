@@ -125,8 +125,8 @@ func applyPruneDecisions(msg message.Message, prunes *PruneState) message.Messag
 		msg.ReasoningContent = ""
 	}
 	if stripped && len(msg.ContentBlocks) > 0 {
-		// 与微压缩（microCompactMessage）同一剥离集合：图片与文档块同属
-		// 重二进制内容，账本不区分（票 04 记账时按同一口径记录）。
+		// 与微压缩记账（micro_compact.go idlePruneMessageGain）同一剥离集合：
+		// 图片与文档块同属重二进制内容，账本不区分（票 04 记账时按同一口径记录）。
 		blocks := msg.ContentBlocks[:0]
 		for _, block := range msg.ContentBlocks {
 			if block.Type == message.ContentBlockImage || block.Type == message.ContentBlockDocument {
@@ -140,9 +140,9 @@ func applyPruneDecisions(msg message.Message, prunes *PruneState) message.Messag
 		}
 	}
 	if truncated && msg.Role == "tool" {
-		// 账本按消息粒度记录：与 microCompactMessage 同口径，消息内全部
-		// 未截断结果渲染为占位符（全文在 transcript 侧）；已是占位符或
-		// bash 溢写引用的不再二次截断。
+		// 账本按消息粒度记录：与空闲修剪记账（idlePruneMessageGain）同口径，
+		// 消息内全部未截断结果渲染为占位符（全文在 transcript 侧）；已是
+		// 占位符或 bash 溢写引用的不再二次截断。
 		for i := range msg.ToolCalls {
 			result := msg.ToolCalls[i].Result
 			if strings.TrimSpace(result) == "" || isMicroCompactedToolResult(result) || isOffloadedToolResult(result) {

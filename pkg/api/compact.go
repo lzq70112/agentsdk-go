@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
@@ -13,11 +14,19 @@ import (
 
 // CompactConfig controls automatic context compaction.
 type CompactConfig struct {
-	Enabled            bool    `json:"enabled"`
-	Threshold          float64 `json:"threshold"`            // trigger ratio (default 0.8)
-	PreserveCount      int     `json:"preserve_count"`       // keep latest N messages (default 5)
-	MicroPreserveCount int     `json:"micro_preserve_count"` // keep latest N messages intact for micro-compaction; zero disables
-	// OutputReservationTokens 为模型输出预留的 token 数，安全窗口按它扣减（默认 20000，
+	Enabled       bool    `json:"enabled"`
+	Threshold     float64 `json:"threshold"`      // trigger ratio (default 0.8)
+	PreserveCount int     `json:"preserve_count"` // keep latest N messages (default 5)
+	// MicroPreserveCount 已退役（票 04）：微压缩从「按条数触发 + 改写本体」
+	// 改为「空闲触发 + 记账」（见 micro_compact.go maybeIdlePrune），保留语义
+	// 由固定门槛取代（单项 200 / 总省 5000 / 最近 5 条工具结果）。字段保留仅为
+	// 宿主配置 JSON 与构造代码兼容，不再驱动任何行为。
+	MicroPreserveCount int `json:"micro_preserve_count"`
+	// IdlePruneGap 是空闲修剪触发阈值：会话空闲 ≥ 该值之后的下一轮开始前、
+	// 先于压缩预检触发一次记账式修剪（父 spec 决策 12，comate ADR-0031 同款）。
+	// 零值取默认 3 小时；负值显式禁用空闲修剪。
+	IdlePruneGap time.Duration `json:"idle_prune_gap"`
+	// OutputReservationTokens 为模型输出预留的 token 数，安全窗口按它扣减（默认 20000,
 	// 对齐 comate/CC 的输出预留封顶值）。零值取默认，负值视为未配置同样取默认。
 	OutputReservationTokens int `json:"output_reservation_tokens"`
 	// SafetyBufferTokens 是 token 粗估误差的安全缓冲，安全窗口按它扣减（默认 13000，
@@ -29,7 +38,6 @@ const (
 	defaultCompactThreshold   = 0.8
 	defaultCompactPreserve    = 5
 	defaultClaudeContextLimit = 200000
-	defaultMicroTriggerBuffer = 4
 
 	defaultOutputReservationTokens = 20000
 	defaultSafetyBufferTokens      = 13000
@@ -42,6 +50,9 @@ func (c CompactConfig) withDefaults() CompactConfig {
 	}
 	if cfg.PreserveCount <= 0 {
 		cfg.PreserveCount = defaultCompactPreserve
+	}
+	if cfg.IdlePruneGap == 0 {
+		cfg.IdlePruneGap = defaultIdlePruneGap
 	}
 	if cfg.OutputReservationTokens < 0 {
 		cfg.OutputReservationTokens = defaultOutputReservationTokens
@@ -64,6 +75,11 @@ type compactor struct {
 	mu    sync.Mutex
 	// archiver 是宿主注入的压缩归档回调（nil = 不归档，行为与旧版一致）。
 	archiver CompactArchiver
+	// prunes 是会话 → 修剪状态账本：空闲修剪记账的写入目标（compactor 记账、
+	// ContextAssembler 过滤共用同一账本）。nil = 未装配，空闲修剪不生效。
+	prunes *sessionPruneStates
+	// idles 是会话 → 最近活动时刻（空闲修剪的起算点，runLoop 回合结束时 touch）。
+	idles *sessionIdleTimes
 }
 
 func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
@@ -75,7 +91,15 @@ func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
 	if limit <= 0 {
 		limit = defaultClaudeContextLimit
 	}
-	return &compactor{cfg: cfg, limit: limit}
+	return &compactor{cfg: cfg, limit: limit, idles: newSessionIdleTimes()}
+}
+
+// withPrunes 注入修剪状态账本（nil = 不参与修剪），返回自身以支持链式构造。
+func (c *compactor) withPrunes(prunes *sessionPruneStates) *compactor {
+	if c != nil {
+		c.prunes = prunes
+	}
+	return c
 }
 
 // withArchiver 注入压缩归档回调（nil 表示不归档），返回自身以支持链式构造。
@@ -167,7 +191,9 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	didMicroCompact := c.maybeMicroCompact(hist)
+	// 微压缩不再挂在压缩预检上（票 04）：修剪只发生在空闲边界事件
+	// （maybeIdlePrune，runLoop 回合开始前），热缓存期间绝不修剪——预检只管
+	// 全量压缩的 token 水位。
 	msgCount := hist.Len()
 	tokenCount := hist.TokenCount()
 	overhead := estimateStringTokens(systemPrompt) + estimateToolTokens(tools)
@@ -175,10 +201,7 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	runtimeLogger.printf("[compact] check msgs=%d tokens=%d overhead=%d limit=%d window=%d ratio=%.2f",
 		msgCount, tokenCount, overhead, c.limit, window, float64(tokenCount+overhead)/float64(window))
 	if !c.shouldCompact(msgCount, tokenCount, overhead) {
-		if didMicroCompact {
-			runtimeLogger.printf("[micro-compact] executed: msgs=%d", msgCount)
-		}
-		return didMicroCompact, nil
+		return false, nil
 	}
 	if mdl == nil {
 		return false, errors.New("api: compaction enabled but model is nil")

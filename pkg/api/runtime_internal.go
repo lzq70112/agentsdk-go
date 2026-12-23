@@ -259,6 +259,12 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 
 	var last *model.Response
 	stopReinjections := 0
+	// 会话活动时刻（空闲修剪起算点）：回合结束（含错误/取消路径）时 touch，
+	// 下一轮开始前据此判断空闲时长。
+	if rt.compactor != nil {
+		sessionID := strings.TrimSpace(prep.normalized.SessionID)
+		defer rt.compactor.idles.touch(sessionID)
+	}
 	for iteration := 0; ; iteration++ {
 		iterations = iteration + 1
 		if iteration == 0 {
@@ -284,6 +290,18 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		// 插话并入 history，下一轮模型调用即可见。必须先于 maybeCompact 与
 		// snapshot，保证消息永远在 tool results 之后（协议序列合法）。
 		rt.drainSteerQueue(strings.TrimSpace(prep.normalized.SessionID))
+		if iteration == 0 && rt.compactor != nil {
+			// 空闲修剪边界事件（票 04）：会话空闲 ≥ 阈值之后的下一轮开始前、
+			// 先于压缩预检，一次性记账式修剪旧回合材料；热缓存期间（回合进行
+			// 中）绝不修剪。失败仅记日志：修剪是旁路优化，缺失的决策由下一次
+			// 空闲事件补记。
+			if pruned, err := rt.compactor.maybeIdlePrune(strings.TrimSpace(prep.normalized.SessionID), prep.history); err != nil {
+				runtimeLogger.warnf("[api:runLoop] idle prune record failed: session=%s err=%v",
+					strings.TrimSpace(prep.normalized.SessionID), err)
+			} else if pruned {
+				runtimeLogger.printf("[api:runLoop] idle prune recorded: session=%s", strings.TrimSpace(prep.normalized.SessionID))
+			}
+		}
 		toolDefs := availableToolsForSession(rt.registry, prep.toolWhitelist, rt.deferred)
 		if rt.opts.ToolFilter != nil {
 			toolDefs = rt.opts.ToolFilter(ctx, toolDefs)

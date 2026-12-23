@@ -266,6 +266,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	histories := newHistoryStore(opts.MaxSessions, opts.HistoryLoader)
 	fileStates := newSessionFileStates()
 	prunes := newSessionPruneStates()
+	// 空闲修剪记账与组装层共用同一账本：compactor 记账（maybeIdlePrune）、
+	// ContextAssembler 过滤（assemble），修一处生效三处。
+	compactor.withPrunes(prunes)
 	// 会话被历史容量淘汰时同步释放其文件状态表与修剪状态账本，防泄漏。
 	histories.onEvict = func(sessionID string) {
 		fileStates.release(sessionID)

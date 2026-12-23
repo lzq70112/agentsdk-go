@@ -1,368 +1,431 @@
 package api
 
 import (
-	"context"
-	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
-func TestCompactor_MicroCompactsOldMessagesBeforeLLMCompaction(t *testing.T) {
+// newIdlePruneCompactor 构造启用空闲修剪的 compactor 并装配独立账本。
+func newIdlePruneCompactor() (*compactor, *sessionPruneStates) {
+	prunes := newSessionPruneStates()
+	comp := newCompactor(CompactConfig{Enabled: true, Threshold: 0.99, PreserveCount: 2}, defaultClaudeContextLimit).withPrunes(prunes)
+	return comp, prunes
+}
+
+// markIdle 把会话的最近活动时刻拨到 ago 之前，模拟空闲已满（测试白盒：空闲
+// 起算点是回合结束时刻，真实路径由 runLoop 结束时 touch 维护）。
+func markIdle(comp *compactor, sessionID string, ago time.Duration) {
+	comp.idles.last[sessionID] = time.Now().Add(-ago)
+}
+
+func bigReasoning() string { return strings.Repeat("r", 24000) }
+func bigResult() string    { return strings.Repeat("x", 24000) }
+
+// TestCompactor_IdlePruneRecordsWithoutRewriting 固化票面验收第 1 条（单元半
+// 边）：空闲修剪是「记账」不是「改写」——过门槛的旧回合材料以 UID → 动作写入
+// 修剪状态账本，History 本体零改写；组装层（context_assembler_test.go）按账本
+// 过滤生成模型可见上下文。
+func TestCompactor_IdlePruneRecordsWithoutRewriting(t *testing.T) {
 	t.Parallel()
 
+	comp, prunes := newIdlePruneCompactor()
 	hist := message.NewHistory()
-	for i := 0; i < defaultMicroTriggerBuffer+3; i++ {
-		hist.Append(message.Message{Role: "user", Content: fmt.Sprintf("user-%d", i)})
-	}
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
 	hist.Append(message.Message{
 		Role:             "assistant",
-		Content:          "analysis",
-		ReasoningContent: "private chain of thought",
+		Content:          "old analysis",
+		ReasoningContent: bigReasoning(),
 		ContentBlocks: []message.ContentBlock{
-			{Type: message.ContentBlockText, Text: "text"},
-			{Type: message.ContentBlockImage, URL: "https://example.com/image.png"},
-			{Type: message.ContentBlockDocument, URL: "https://example.com/doc.pdf"},
+			{Type: message.ContentBlockText, Text: "see this"},
+			{Type: message.ContentBlockImage, Data: "img-bytes"},
 		},
 	})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-old",
-			Name:   "read",
-			Result: "very old tool output that should be compacted",
-		}},
-	})
-	// 尾部另起新回合：analysis/t-old 落在回合边界之外才会被修剪，
-	// 新回合内的 recent/t-new 必须原样保留。
-	hist.Append(message.Message{Role: "user", Content: "next request"})
-	hist.Append(message.Message{Role: "assistant", Content: "recent", ReasoningContent: "keep me"})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-new",
-			Name:   "read",
-			Result: "recent tool output should stay intact",
-		}},
-	})
+	hist.Append(message.Message{Role: "user", Content: "turn start"}) // 旧回合到此为止
 
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
-
-	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, "")
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	did, err := comp.maybeIdlePrune("sess", hist)
 	if err != nil {
-		t.Fatalf("maybeCompact returned error: %v", err)
+		t.Fatalf("maybeIdlePrune: %v", err)
 	}
 	if !did {
-		t.Fatal("expected micro-compaction to run")
+		t.Fatal("expected idle prune to record decisions")
 	}
 
-	msgs := hist.All()
-	oldOutput := "very old tool output that should be compacted"
-	oldAssistant := msgs[len(msgs)-5]
-	if oldAssistant.ReasoningContent != "" {
-		t.Fatalf("expected old reasoning stripped, got %q", oldAssistant.ReasoningContent)
+	snapshot := hist.All()
+	// transcript 完整性：本体零改写（图片块在、reasoning 在）。
+	if snapshot[1].ReasoningContent != bigReasoning() {
+		t.Fatalf("history reasoning must stay intact, got %d chars", len(snapshot[1].ReasoningContent))
 	}
-	if len(oldAssistant.ContentBlocks) != 1 || oldAssistant.ContentBlocks[0].Type != message.ContentBlockText {
-		t.Fatalf("expected only text blocks preserved, got %+v", oldAssistant.ContentBlocks)
+	if len(snapshot[1].ContentBlocks) != 2 {
+		t.Fatalf("history image blocks must stay intact: %+v", snapshot[1].ContentBlocks)
 	}
-
-	oldTool := msgs[len(msgs)-4]
-	if got, want := oldTool.ToolCalls[0].Result, fmt.Sprintf("[output truncated, %d chars]", len([]rune(oldOutput))); got != want {
-		t.Fatalf("old tool result = %q, want %q", got, want)
+	// 账本：assistant 记 reasoning + image 两个动作。
+	got := prunes.forSession("sess").Actions(snapshot[1].UID)
+	if len(got) != 2 || got[0] != PruneActionImageBlocks || got[1] != PruneActionReasoning {
+		t.Fatalf("expected [image_blocks_stripped reasoning_cleared], got %v", got)
 	}
-
-	recentAssistant := msgs[len(msgs)-2]
-	if got := recentAssistant.ReasoningContent; got != "keep me" {
-		t.Fatalf("recent reasoning = %q, want keep me", got)
-	}
-	recentTool := msgs[len(msgs)-1]
-	if got := recentTool.ToolCalls[0].Result; got != "recent tool output should stay intact" {
-		t.Fatalf("recent tool result changed: %q", got)
+	// 回合锚（真实 user）与旧回合起点 user 无可修剪材料，不入账。
+	if n := prunes.forSession("sess").Len(); n != 1 {
+		t.Fatalf("expected exactly 1 recorded message, got %d", n)
 	}
 }
 
-func TestCompactor_MicroCompactionIsIdempotent(t *testing.T) {
+// TestCompactor_IdlePruneAppliesViaAssembler 闭环固化记账的生效路径：账本
+// 记录后组装产物中被滤（图缺席、结果占位、reasoning 清空），而历史本体原样
+// ——「写什么落盘」与「给模型看什么」分离。
+func TestCompactor_IdlePruneAppliesViaAssembler(t *testing.T) {
 	t.Parallel()
 
+	comp, prunes := newIdlePruneCompactor()
 	hist := message.NewHistory()
-	for i := 0; i < defaultMicroTriggerBuffer+3; i++ {
-		hist.Append(message.Message{Role: "user", Content: fmt.Sprintf("user-%d", i)})
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
+	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "read", Result: bigResult()}}})
+	// 5 条小 tool 推开「最近 5 条工具结果」保护窗口，让 t1 获得记账资格。
+	for i := 0; i < 5; i++ {
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: string(rune('a' + i)), Name: "read", Result: "small"}}})
 	}
-	hist.Append(message.Message{
-		Role:             "assistant",
-		Content:          "analysis",
-		ReasoningContent: "private chain of thought",
-	})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-old",
-			Name:   "read",
-			Result: "very old tool output that should be compacted",
-		}},
-	})
-	hist.Append(message.Message{Role: "user", Content: "next request"})
+	hist.Append(message.Message{Role: "user", Content: "turn start"})
 	hist.Append(message.Message{Role: "assistant", Content: "recent"})
-	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t-new", Name: "read", Result: "recent tool output should stay intact"}}})
 
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	if did, err := comp.maybeIdlePrune("sess", hist); err != nil || !did {
+		t.Fatalf("maybeIdlePrune did=%v err=%v", did, err)
+	}
 
-	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, ""); err != nil || !did {
-		t.Fatalf("first maybeCompact did=%v err=%v", did, err)
+	a := newContextAssembler(prunes)
+	out := a.assemble("sess", hist)
+	want := "[output truncated, 24000 chars]"
+	if got := out[1].ToolCalls[0].Result; got != want {
+		t.Fatalf("assembled tool result = %q, want placeholder %q", got, want)
+	}
+	if got := hist.All()[1].ToolCalls[0].Result; got != bigResult() {
+		t.Fatalf("history tool result must keep full text, got %d chars", len(got))
+	}
+}
+
+// TestCompactor_IdlePruneIsIdempotent 固化记账幂等：第一次事件记账后，材料
+// 收益耗尽，下一次空闲事件不再记账，历史本体两次一致（不回弹的经济性前提）。
+func TestCompactor_IdlePruneIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	comp, _ := newIdlePruneCompactor()
+	hist := message.NewHistory()
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
+	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "read", Result: bigResult()}}})
+	// 5 条小 tool 推开「最近 5 条工具结果」保护窗口，让 t1 获得记账资格。
+	for i := 0; i < 5; i++ {
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: string(rune('a' + i)), Name: "read", Result: "small"}}})
+	}
+	hist.Append(message.Message{Role: "user", Content: "turn start"})
+	hist.Append(message.Message{Role: "assistant", Content: "recent"})
+
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	if did, err := comp.maybeIdlePrune("sess", hist); err != nil || !did {
+		t.Fatalf("first maybeIdlePrune did=%v err=%v", did, err)
 	}
 	first := hist.All()
-	if did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, ""); err != nil {
-		t.Fatalf("second maybeCompact err=%v", err)
+	if did, err := comp.maybeIdlePrune("sess", hist); err != nil {
+		t.Fatalf("second maybeIdlePrune err=%v", err)
 	} else if did {
-		t.Fatal("expected second micro-compaction to be a no-op")
+		t.Fatal("expected second idle prune to be a no-op (gains exhausted)")
 	}
 	second := hist.All()
-	if fmt.Sprintf("%+v", first) != fmt.Sprintf("%+v", second) {
-		t.Fatalf("micro-compaction changed history on second pass\nfirst=%+v\nsecond=%+v", first, second)
+	if len(first) != len(second) {
+		t.Fatalf("history length changed: %d -> %d", len(first), len(second))
 	}
 }
 
-// TestCompactor_MicroCompactNeverCutsIntoCurrentTurn 固化回合边界：切点
-// 不得越过最后一条真实 user 消息。当前回合的工具结果一旦被压成占位符，
-// 模型会在同一回合内反复重读同一文件而空转；即使回合内消息数远超
-// MicroPreserveCount 窗口，回合内材料也只能等回合结束后再压。
-func TestCompactor_MicroCompactNeverCutsIntoCurrentTurn(t *testing.T) {
+// TestCompactor_IdlePruneKeepsRecentToolResults 固化门槛之三：最近 5 条工具
+// 结果永不截断（无论多旧、多大）；更早的 tool 结果照常记账。
+func TestCompactor_IdlePruneKeepsRecentToolResults(t *testing.T) {
 	t.Parallel()
 
+	comp, prunes := newIdlePruneCompactor()
 	hist := message.NewHistory()
-	for i := 0; i < defaultMicroTriggerBuffer+4; i++ {
-		hist.Append(message.Message{Role: "user", Content: fmt.Sprintf("user-%d", i)})
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
+	// 1 条足够大的旧 tool（落在最近 5 条窗口之外）+ 5 条小 tool（窗口内）。
+	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t-old", Name: "read", Result: bigResult()}}})
+	for i := 0; i < 5; i++ {
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: string(rune('a' + i)), Name: "read", Result: "small"}}})
 	}
-	hist.Append(message.Message{
-		Role:             "assistant",
-		Content:          "old turn analysis",
-		ReasoningContent: "old reasoning",
-	})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-old",
-			Name:   "read",
-			Result: "old turn output",
-		}},
-	})
-	hist.Append(message.Message{Role: "user", Content: "current request"})
-	for i := 0; i < 4; i++ {
-		hist.Append(message.Message{
-			Role:             "assistant",
-			Content:          fmt.Sprintf("in-turn step %d", i),
-			ReasoningContent: fmt.Sprintf("in-turn reasoning %d", i),
-		})
-		hist.Append(message.Message{
-			Role: "tool",
-			ToolCalls: []message.ToolCall{{
-				ID:     fmt.Sprintf("t-turn-%d", i),
-				Name:   "read",
-				Result: fmt.Sprintf("in-turn output %d: %s", i, strings.Repeat("x", 500)),
-			}},
-		})
-	}
+	hist.Append(message.Message{Role: "user", Content: "turn start"})
+	hist.Append(message.Message{Role: "assistant", Content: "recent"})
 
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
-
-	did, err := comp.maybeCompact(context.Background(), hist, nil, "", nil, "")
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	did, err := comp.maybeIdlePrune("sess", hist)
 	if err != nil {
-		t.Fatalf("maybeCompact returned error: %v", err)
+		t.Fatalf("maybeIdlePrune: %v", err)
 	}
 	if !did {
-		t.Fatal("expected old-turn micro-compaction to run")
+		t.Fatal("expected idle prune to record the old tool result")
 	}
-
 	msgs := hist.All()
-	if got := msgs[8].ReasoningContent; got != "" {
-		t.Fatalf("old-turn reasoning should be stripped, got %q", got)
+	st := prunes.forSession("sess")
+	if got := st.Actions(msgs[1].UID); len(got) != 1 || got[0] != PruneActionToolResult {
+		t.Fatalf("old tool result must be recorded, got %v", got)
 	}
-	if !isMicroCompactedToolResult(msgs[9].ToolCalls[0].Result) {
-		t.Fatalf("old-turn tool result should be truncated: %q", msgs[9].ToolCalls[0].Result)
-	}
-	// 回合边界之后的所有消息原样保留。
-	turnStart := 10
-	for i := turnStart + 1; i < len(msgs); i += 2 {
-		step := (i - turnStart - 1) / 2
-		if got := msgs[i].ReasoningContent; got != fmt.Sprintf("in-turn reasoning %d", step) {
-			t.Fatalf("in-turn reasoning %d pruned: %q", step, got)
-		}
-		want := fmt.Sprintf("in-turn output %d: %s", step, strings.Repeat("x", 500))
-		if got := msgs[i+1].ToolCalls[0].Result; got != want {
-			t.Fatalf("in-turn tool result %d pruned: %q", step, got)
+	for i := 2; i <= 6; i++ {
+		if actions := st.Actions(msgs[i].UID); len(actions) != 0 {
+			t.Fatalf("recent tool result %d must stay exempt, got %v", i-2, actions)
 		}
 	}
 }
 
-// TestCompactor_MicroCompactSkipsSingleTurnHistory 固化另一端：整个历史
-// 还在同一个回合内（首条真实 user 消息就是历史开头）时，微压缩没有可
-// 修剪的区间，必须整体不动作。
-func TestCompactor_MicroCompactSkipsSingleTurnHistory(t *testing.T) {
+// TestCompactor_IdlePruneNeverCutsIntoCurrentTurn 固化回合边界：候选区间不得
+// 越过当前回合起点（最后一条真实 user 消息），回合内材料不入账；合成注入
+// （api.synthetic）整体豁免。
+func TestCompactor_IdlePruneNeverCutsIntoCurrentTurn(t *testing.T) {
 	t.Parallel()
 
+	comp, prunes := newIdlePruneCompactor()
 	hist := message.NewHistory()
-	hist.Append(message.Message{Role: "user", Content: "single turn request"})
-	for i := 0; i < 5; i++ {
-		hist.Append(message.Message{
-			Role:             "assistant",
-			Content:          fmt.Sprintf("step %d", i),
-			ReasoningContent: fmt.Sprintf("reasoning %d", i),
-		})
-		hist.Append(message.Message{
-			Role: "tool",
-			ToolCalls: []message.ToolCall{{
-				ID:     fmt.Sprintf("t-%d", i),
-				Name:   "read",
-				Result: fmt.Sprintf("output %d: %s", i, strings.Repeat("y", 500)),
-			}},
-		})
-	}
-
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
-
-	if comp.maybeMicroCompact(hist) {
-		t.Fatal("expected no micro-compaction while history is a single turn")
-	}
-	msgs := hist.All()
-	last := msgs[len(msgs)-1]
-	want := fmt.Sprintf("output 4: %s", strings.Repeat("y", 500))
-	if last.ToolCalls[0].Result != want {
-		t.Fatalf("in-turn tool result was pruned: %q", last.ToolCalls[0].Result)
-	}
-}
-
-// TestCompactor_MicroCompactSkipsHistoryWithoutRealUser 固化无锚保险丝：
-// 历史里不存在真实 user 消息（全量压缩把用户输入折进摘要后的典型形态）时，
-// 回合边界无从定位，微压缩必须整体不动作——宁可放弃修剪也不把当前工作
-// 材料压成占位符（2026-12-02 生产事故：无锚状态下 342 次工具调用中 338 次
-// 结果被压，模型循环重读文件空转至烧光迭代上限）。
-func TestCompactor_MicroCompactSkipsHistoryWithoutRealUser(t *testing.T) {
-	t.Parallel()
-
-	hist := message.NewHistory()
-	hist.Append(compactSummaryMessage("earlier summary"))
-	hist.Append(syntheticFact("memory surfaced for this turn"))
-	for i := 0; i < 6; i++ {
-		hist.Append(message.Message{
-			Role:             "assistant",
-			Content:          fmt.Sprintf("working step %d", i),
-			ReasoningContent: fmt.Sprintf("reasoning %d", i),
-		})
-		hist.Append(message.Message{
-			Role: "tool",
-			ToolCalls: []message.ToolCall{{
-				ID:     fmt.Sprintf("t-%d", i),
-				Name:   "read",
-				Result: fmt.Sprintf("working output %d: %s", i, strings.Repeat("z", 500)),
-			}},
-		})
-	}
-
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
-
-	if comp.maybeMicroCompact(hist) {
-		t.Fatal("expected micro-compaction to skip history without a real user anchor")
-	}
-	msgs := hist.All()
-	for i, m := range msgs {
-		if m.Role != "tool" {
-			continue
-		}
-		want := fmt.Sprintf("working output %d: %s", (i-3)/2, strings.Repeat("z", 500))
-		if got := m.ToolCalls[0].Result; got != want {
-			t.Fatalf("tool result %d pruned without anchor: %q", i, got[:40])
-		}
-	}
-}
-
-// TestCompactor_MicroCompactSkipsOffloadedToolResult 固化意图：bash 溢写占位
-// 符携带落盘路径与头尾预览，微压缩再截断会把路径截掉、模型永远拿不回全文
-// （2026-12-02 事故的教训：无恢复路径的占位符诱发重跑循环）。普通大结果照常
-// 截断，退出码注释拼在占位符尾部时前缀判定依旧成立。
-func TestCompactor_MicroCompactSkipsOffloadedToolResult(t *testing.T) {
-	t.Parallel()
-
-	offloaded := toolbuiltin.BashOutputReferencePrefix + "/tmp/session/out.txt (123456 bytes). First/last lines preview:\n--- head ---\nLINE_HEAD\n--- tail ---\nLINE_TAIL\nRead the file with the read tool (use offset/limit for large files) if you need more.]\nExit code: 1"
-	hist := message.NewHistory()
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
+	hist.Append(message.Message{Role: "assistant", Content: "old", ReasoningContent: bigReasoning()})
 	hist.Append(message.Message{Role: "user", Content: "turn start"})
-	hist.Append(message.Message{
-		Role:             "assistant",
-		Content:          "working",
-		ReasoningContent: "old reasoning",
-	})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-offload",
-			Name:   "bash",
-			Result: offloaded,
-		}},
-	})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-plain",
-			Name:   "bash",
-			Result: strings.Repeat("big", 1000),
-		}},
-	})
-	// 新回合锚：溢写占位符与普通大结果都落在旧回合，才会进微压缩区间。
-	hist.Append(message.Message{Role: "user", Content: "next request"})
-	hist.Append(message.Message{Role: "assistant", Content: "recent"})
-	hist.Append(message.Message{
-		Role: "tool",
-		ToolCalls: []message.ToolCall{{
-			ID:     "t-new",
-			Name:   "bash",
-			Result: "recent tool output should stay intact",
-		}},
-	})
+	hist.Append(syntheticFact("injected fact"))
+	hist.Append(message.Message{Role: "assistant", Content: "in-turn", ReasoningContent: bigReasoning()})
 
-	comp := newCompactor(CompactConfig{
-		Enabled:            true,
-		Threshold:          0.99,
-		PreserveCount:      2,
-		MicroPreserveCount: 2,
-	}, defaultClaudeContextLimit)
-
-	if !comp.maybeMicroCompact(hist) {
-		t.Fatal("expected micro-compaction to run")
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	did, err := comp.maybeIdlePrune("sess", hist)
+	if err != nil {
+		t.Fatalf("maybeIdlePrune: %v", err)
 	}
+	if !did {
+		t.Fatal("expected old-turn reasoning to be recorded")
+	}
+	st := prunes.forSession("sess")
 	msgs := hist.All()
-	if got := msgs[2].ToolCalls[0].Result; got != offloaded {
-		t.Fatalf("offloaded placeholder must survive intact, got %q", got)
+	if got := st.Actions(msgs[1].UID); len(got) != 1 || got[0] != PruneActionReasoning {
+		t.Fatalf("old-turn reasoning must be recorded, got %v", got)
 	}
-	if got := msgs[3].ToolCalls[0].Result; !isMicroCompactedToolResult(got) {
-		t.Fatalf("plain big result should be truncated: %q", got)
+	if st.Len() != 1 {
+		t.Fatalf("current-turn material must stay exempt, recorded %d messages", st.Len())
 	}
-	if got := msgs[6].ToolCalls[0].Result; got != "recent tool output should stay intact" {
-		t.Fatalf("current-turn result must stay intact: %q", got)
+	// 注入消息本体零改写（回合内材料 + synthetic 双重豁免）。
+	if msgs[3].Content != "injected fact" {
+		t.Fatalf("synthetic injection must stay intact: %+v", msgs[3])
 	}
+}
+
+// TestCompactor_IdlePruneExemptsUIDLessMessages 固化保守兼容：无 UID 的存量
+// 消息（Replace 装载的旧落盘历史）不参与记账，组装层同样豁免（见
+// context_assembler_test.go）——旧会话行为等价于现状全量保留。
+func TestCompactor_IdlePruneExemptsUIDLessMessages(t *testing.T) {
+	t.Parallel()
+
+	comp, prunes := newIdlePruneCompactor()
+	hist := message.NewHistory()
+	hist.Replace([]message.Message{
+		{Role: "user", Content: "old turn"},
+		{Role: "assistant", Content: "legacy", ReasoningContent: bigReasoning()},
+		{Role: "user", Content: "turn start"},
+	})
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+		t.Fatalf("UID-less history must not be recorded, did=%v err=%v", did, err)
+	}
+	if prunes.forSession("sess").Len() != 0 {
+		t.Fatal("UID-less messages must stay exempt from recording")
+	}
+}
+
+// TestCompactor_IdlePruneSkipsEdgeHistories 固化两端保守保险丝：整个历史还在
+// 同一回合内没有可修剪区间；历史里不存在真实 user 消息（全量压缩把用户输入
+// 折进摘要后的形态）时回合边界无从定位——宁可放弃修剪也不把工作材料压掉
+// （2026-12-02 生产事故防线，空闲触发下依旧成立）。
+func TestCompactor_IdlePruneSkipsEdgeHistories(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single turn history", func(t *testing.T) {
+		t.Parallel()
+		comp, prunes := newIdlePruneCompactor()
+		hist := message.NewHistory()
+		hist.Append(message.Message{Role: "user", Content: "single turn"})
+		hist.Append(message.Message{Role: "assistant", Content: "step", ReasoningContent: bigReasoning()})
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("expected no prune on single-turn history, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("single-turn history must record nothing")
+		}
+	})
+	t.Run("no real user anchor", func(t *testing.T) {
+		t.Parallel()
+		comp, prunes := newIdlePruneCompactor()
+		hist := message.NewHistory()
+		hist.Append(compactSummaryMessage("earlier summary"))
+		hist.Append(message.Message{Role: "assistant", Content: "working", ReasoningContent: bigReasoning()})
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("expected no prune without a real user anchor, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("anchor-less history must record nothing")
+		}
+	})
+}
+
+// TestCompactor_IdlePruneSkipsOffloadedToolResult 固化意图：bash 溢写占位符
+// 携带落盘路径与头尾预览，再截断会把路径截掉、模型永远拿不回全文——记账
+// 路径同样豁免；普通大结果照常记账。
+func TestCompactor_IdlePruneSkipsOffloadedToolResult(t *testing.T) {
+	t.Parallel()
+
+	comp, prunes := newIdlePruneCompactor()
+	offloaded := toolbuiltin.BashOutputReferencePrefix + "/tmp/session/out.txt (123456 bytes). First/last lines preview:\n--- head ---\nLINE_HEAD\n--- tail ---\nLINE_TAIL\n]"
+	// 6 条 tool：只有旧窗口外的那条有记账资格；offloaded 豁免后无合格候选，
+	// 再补一条普通大结果凑总门槛。
+	hist := message.NewHistory()
+	hist.Append(message.Message{Role: "user", Content: "old turn"})
+	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t-offload", Name: "bash", Result: offloaded}}})
+	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t-plain", Name: "bash", Result: bigResult()}}})
+	for i := 0; i < 5; i++ {
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: string(rune('a' + i)), Name: "read", Result: "small"}}})
+	}
+	hist.Append(message.Message{Role: "user", Content: "turn start"})
+
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	did, err := comp.maybeIdlePrune("sess", hist)
+	if err != nil {
+		t.Fatalf("maybeIdlePrune: %v", err)
+	}
+	if !did {
+		t.Fatal("expected the plain big result to be recorded")
+	}
+	st := prunes.forSession("sess")
+	msgs := hist.All()
+	if actions := st.Actions(msgs[1].UID); len(actions) != 0 {
+		t.Fatalf("offloaded placeholder must stay exempt, got %v", actions)
+	}
+	if got := st.Actions(msgs[2].UID); len(got) != 1 || got[0] != PruneActionToolResult {
+		t.Fatalf("plain big result must be recorded, got %v", got)
+	}
+	if got := msgs[1].ToolCalls[0].Result; got != offloaded {
+		t.Fatal("offloaded placeholder must stay byte-identical in history")
+	}
+}
+
+// TestCompactor_IdlePruneGainThresholds 固化收益门槛：单条消息收益
+// ≥ 200 token 才入账；一次事件总收益 ≥ 5000 token 才提交——不足则整体放弃
+// （一条不记），避免为碎收益打掉前缀缓存尾部。
+func TestCompactor_IdlePruneGainThresholds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("item below 200 tokens is skipped", func(t *testing.T) {
+		t.Parallel()
+		comp, prunes := newIdlePruneCompactor()
+		hist := message.NewHistory()
+		hist.Append(message.Message{Role: "assistant", Content: "tiny", ReasoningContent: strings.Repeat("r", 800)}) // 200 tok 边界下不足
+		hist.Append(message.Message{Role: "user", Content: "turn start"})
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("sub-threshold item must not trigger, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("sub-threshold item must not be recorded")
+		}
+	})
+	t.Run("total below 5000 tokens aborts whole event", func(t *testing.T) {
+		t.Parallel()
+		comp, prunes := newIdlePruneCompactor()
+		hist := message.NewHistory()
+		// 三条各 ~600 tok（均过单项门槛），总 ~1800 < 5000 → 整体放弃。
+		for i := 0; i < 3; i++ {
+			hist.Append(message.Message{Role: "assistant", Content: "old", ReasoningContent: strings.Repeat("r", 2400)})
+			hist.Append(message.Message{Role: "user", Content: "turn boundary"})
+		}
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("sub-threshold total must abort, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("aborted event must record nothing (all-or-nothing)")
+		}
+	})
+}
+
+// TestCompactor_IdlePruneIdleGate 固化空闲门全链路：无活动记录不触发；回合
+// 结束不久（空闲未满）不触发；空闲 ≥ 阈值触发；负阈值显式禁用。
+func TestCompactor_IdlePruneIdleGate(t *testing.T) {
+	t.Parallel()
+
+	build := func() (*compactor, *message.History, *sessionPruneStates) {
+		comp, prunes := newIdlePruneCompactor()
+		hist := message.NewHistory()
+		hist.Append(message.Message{Role: "user", Content: "old turn"})
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "read", Result: bigResult()}}})
+		// 5 条小 tool 推开「最近 5 条工具结果」保护窗口，让 t1 有记账资格。
+		for i := 0; i < 5; i++ {
+			hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: string(rune('a' + i)), Name: "read", Result: "small"}}})
+		}
+		hist.Append(message.Message{Role: "user", Content: "turn start"})
+		return comp, hist, prunes
+	}
+
+	t.Run("no activity record never prunes", func(t *testing.T) {
+		t.Parallel()
+		comp, hist, prunes := build()
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("first-turn session must not prune, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("hot first turn must record nothing")
+		}
+	})
+	t.Run("idle below gap never prunes", func(t *testing.T) {
+		t.Parallel()
+		comp, hist, prunes := build()
+		comp.idles.touch("sess") // 上一回合刚结束
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("hot session must not prune, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("hot session must record nothing")
+		}
+	})
+	t.Run("idle past gap prunes once", func(t *testing.T) {
+		t.Parallel()
+		comp, hist, prunes := build()
+		comp.idles.touch("sess")
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || !did {
+			t.Fatalf("idle session must prune, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() == 0 {
+			t.Fatal("idle session must record decisions")
+		}
+	})
+	t.Run("negative gap disables", func(t *testing.T) {
+		t.Parallel()
+		comp, prunes := newIdlePruneCompactor()
+		comp.cfg.IdlePruneGap = -1
+		hist := message.NewHistory()
+		hist.Append(message.Message{Role: "user", Content: "old turn"})
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "read", Result: bigResult()}}})
+		hist.Append(message.Message{Role: "user", Content: "turn start"})
+		markIdle(comp, "sess", 10*defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("negative gap must disable pruning, did=%v err=%v", did, err)
+		}
+		if prunes.forSession("sess").Len() != 0 {
+			t.Fatal("disabled pruning must record nothing")
+		}
+	})
+	t.Run("missing ledger disables", func(t *testing.T) {
+		t.Parallel()
+		comp := newCompactor(CompactConfig{Enabled: true}, defaultClaudeContextLimit)
+		hist := message.NewHistory()
+		hist.Append(message.Message{Role: "user", Content: "old turn"})
+		hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "read", Result: bigResult()}}})
+		hist.Append(message.Message{Role: "user", Content: "turn start"})
+		markIdle(comp, "sess", defaultIdlePruneGap)
+		if did, err := comp.maybeIdlePrune("sess", hist); err != nil || did {
+			t.Fatalf("missing ledger must disable pruning, did=%v err=%v", did, err)
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
@@ -98,12 +99,11 @@ func TestPruneSyntheticInjectionsKeepsUntypedToolImageInjections(t *testing.T) {
 	}
 }
 
-// TestRunLoopToolImageInjectionSurvivesMicroCompact Runtime 级固化根因修复：
-// 同一回合内多次 view_image 后微压缩触发，切点必须落在真实 user 回合起点
-// （注入消息带 api.synthetic 后不再误判为回合锚），回合内全部注入的图片块
-// 原样保留、同回合 tool 结果不被截；同时回合外的旧材料照常被修剪（微压缩
-// 确实动作了，而非没有触发）。
-func TestRunLoopToolImageInjectionSurvivesMicroCompact(t *testing.T) {
+// TestRunLoopToolImageInjectionSurvivesIdlePrune Runtime 级固化根因修复（票
+// 04 新语义）：同一回合内多次 view_image 的注入图在空闲修剪记账后依旧对模型
+// 可见（注入带 api.synthetic 整条豁免，组装层原样透传），同回合 tool 结果不
+// 被截；旧回合材料照常被记账过滤（修剪机制确实动作了，且历史本体零改写）。
+func TestRunLoopToolImageInjectionSurvivesIdlePrune(t *testing.T) {
 	t.Parallel()
 
 	root := newClaudeProject(t)
@@ -112,12 +112,12 @@ func TestRunLoopToolImageInjectionSurvivesMicroCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	b64 := base64.StdEncoding.EncodeToString(png)
+	bigReasoning := strings.Repeat("r", 24000) // 旧回合材料：6000 tok，过记账门槛
 	mdl := &stubModel{responses: []*model.Response{
-		// 回合 1：铺垫旧历史（带 ReasoningContent，微压缩可修剪）。
-		{Message: model.Message{Role: "assistant", Content: "warm ok", ReasoningContent: "private chain of thought"}},
-		// 回合 2：两轮各一次 view_image，注入堆进同一回合，第二次注入落盘后
-		// 下一轮模型调用前触发微压缩（每轮单调用，避开 hookRecorder 的存量
-		// 并发 race——该 race 在 PreToolUse 记录路径，与本票无关）。
+		// 回合 1：铺垫旧历史（大 ReasoningContent，空闲修剪可记账）。
+		{Message: model.Message{Role: "assistant", Content: "warm ok", ReasoningContent: bigReasoning}},
+		// 回合 2：两轮各一次 view_image，注入堆进同一回合（每轮单调用，避开
+		// hookRecorder 的存量并发 race——该 race 在 PreToolUse 记录路径，与本票无关）。
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{
 			{ID: "v1", Name: "view_image", Arguments: map[string]any{"path": "pic.png"}},
 		}}},
@@ -129,7 +129,7 @@ func TestRunLoopToolImageInjectionSurvivesMicroCompact(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		AutoCompact: CompactConfig{Enabled: true, Threshold: 0.99, PreserveCount: 2, MicroPreserveCount: 2},
+		AutoCompact: CompactConfig{Enabled: true, Threshold: 0.99, PreserveCount: 2, IdlePruneGap: time.Microsecond},
 		Sandbox:     SandboxOptions{AllowedPaths: []string{root}, Root: root, NetworkAllow: []string{"localhost"}},
 	})
 	if err != nil {
@@ -140,6 +140,10 @@ func TestRunLoopToolImageInjectionSurvivesMicroCompact(t *testing.T) {
 	if _, err := rt.Run(context.Background(), Request{SessionID: "s-micro-img", Prompt: "warmup", ToolWhitelist: []string{"view_image"}}); err != nil {
 		t.Fatalf("warmup run: %v", err)
 	}
+	// 显式拉大回合间隔：空闲时长 = 回合结束 touch 到下一轮开始的时间差，
+	// Windows 时钟粒度下两次紧连的 Run 差值可能为 0（实测），1µs 的 gap
+	// 稳定不过门。sleep 5ms 保证空闲门确定触发。
+	time.Sleep(5 * time.Millisecond)
 	if _, err := rt.Run(context.Background(), Request{SessionID: "s-micro-img", Prompt: "look", ToolWhitelist: []string{"view_image"}}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -167,17 +171,29 @@ func TestRunLoopToolImageInjectionSurvivesMicroCompact(t *testing.T) {
 		if isRealUserMessage(m) {
 			t.Fatalf("injection %d misjudged as real user message (turn anchor drifted)", i)
 		}
+		// transcript 完整性：注入消息本体零改写（记账路径不碰本体）。
 		if len(m.ContentBlocks) != 1 || m.ContentBlocks[0].Type != message.ContentBlockImage || m.ContentBlocks[0].Data != b64 {
 			t.Fatalf("injection %d image block pruned or mismatched: %+v", i, m.ContentBlocks)
 		}
 	}
-	// 微压缩确实动作了：回合 1 的 ReasoningContent 被清。
+	// 记账确实动作了：回合 1 的 ReasoningContent 本体原样（零改写），但组装
+	// 产物中被滤（决策生效）——「写什么落盘」与「给模型看什么」分离。
 	for _, m := range hist {
-		if m.Role == "assistant" && m.Content == "warm ok" && m.ReasoningContent != "" {
-			t.Fatalf("micro-compaction did not run: warm-up reasoning survived: %q", m.ReasoningContent)
+		if m.Role == "assistant" && m.Content == "warm ok" && m.ReasoningContent != bigReasoning {
+			t.Fatalf("history body must keep warm-up reasoning intact: %d chars", len(m.ReasoningContent))
 		}
 	}
-	// 当前回合的 tool 结果不被截断（切点没有吃进回合内）。
+	liveHist, ok := rt.histories.Loaded("s-micro-img")
+	if !ok {
+		t.Fatal("live history missing")
+	}
+	assembled := rt.assembler.assemble("s-micro-img", liveHist)
+	for _, m := range assembled {
+		if m.Role == "assistant" && m.Content == "warm ok" && m.ReasoningContent != "" {
+			t.Fatalf("idle prune did not run: warm-up reasoning still visible to the model")
+		}
+	}
+	// 回合内的 tool 结果不被截断（切点没有吃进回合内）。
 	for _, m := range hist {
 		if m.Role != "tool" {
 			continue

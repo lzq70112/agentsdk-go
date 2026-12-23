@@ -193,9 +193,10 @@ func TestReactiveCompactSummarizesAll(t *testing.T) {
 	}
 }
 
-// TestMicroCompactPreservesSyntheticMessages 固化微压缩路径豁免：合成
-// 消息的 ReasoningContent、多模态块不被修剪，普通消息照常修剪。
-func TestMicroCompactPreservesSyntheticMessages(t *testing.T) {
+// TestIdlePrunePreservesSyntheticMessages 固化微压缩记账路径豁免（票 04 新
+// 语义）：合成消息的 ReasoningContent、多模态块不入修剪账本，普通消息照常
+// 记账；所有历史本体零改写——修剪由组装层按账本过滤生效。
+func TestIdlePrunePreservesSyntheticMessages(t *testing.T) {
 	t.Parallel()
 
 	hist := message.NewHistory()
@@ -210,28 +211,42 @@ func TestMicroCompactPreservesSyntheticMessages(t *testing.T) {
 		Role:             "user",
 		Content:          "plain",
 		ContentBlocks:    []message.ContentBlock{{Type: message.ContentBlockImage}},
-		ReasoningContent: "plain-reasoning",
+		ReasoningContent: strings.Repeat("plain-reasoning-", 1600),
 	})
-	hist.Append(message.Message{Role: "tool", ToolCalls: []message.ToolCall{{ID: "t1", Name: "bash", Result: "big-output"}}})
+	hist.Append(message.Message{
+		Role:             "assistant",
+		Content:          "second plain",
+		ReasoningContent: strings.Repeat("more-reasoning-", 1600),
+	})
 	hist.Append(message.Message{Role: "user", Content: "tail-1"})
 	hist.Append(message.Message{Role: "user", Content: "tail-2"})
-	hist.Append(message.Message{Role: "user", Content: "tail-3"})
-	hist.Append(message.Message{Role: "user", Content: "tail-4"})
 
-	comp := newCompactor(CompactConfig{Enabled: true, PreserveCount: 2, MicroPreserveCount: 2, Threshold: 0.1}, 1)
-	if !comp.maybeMicroCompact(hist) {
-		t.Fatal("expected micro compaction to run")
+	comp, prunes := newIdlePruneCompactor()
+	markIdle(comp, "sess", defaultIdlePruneGap)
+	did, err := comp.maybeIdlePrune("sess", hist)
+	if err != nil {
+		t.Fatalf("maybeIdlePrune: %v", err)
+	}
+	if !did {
+		t.Fatal("expected idle prune to record the plain messages")
 	}
 
+	st := prunes.forSession("sess")
 	msgs := hist.All()
-	fact := msgs[0]
-	if fact.Content != "FACT-πλü" || fact.ReasoningContent != "fact-reasoning" || len(fact.ContentBlocks) != 1 {
-		t.Fatalf("synthetic message was pruned by micro compaction: %+v", fact)
+	if actions := st.Actions(msgs[0].UID); len(actions) != 0 {
+		t.Fatalf("synthetic message was pruned by idle prune: %v", actions)
 	}
-	if msgs[1].ReasoningContent != "" || len(msgs[1].ContentBlocks) != 0 {
-		t.Fatalf("plain message should be pruned: %+v", msgs[1])
+	if got := st.Actions(msgs[1].UID); len(got) != 2 || got[0] != PruneActionImageBlocks || got[1] != PruneActionReasoning {
+		t.Fatalf("plain message should record image+reasoning, got %v", got)
 	}
-	if !isMicroCompactedToolResult(msgs[2].ToolCalls[0].Result) {
-		t.Fatalf("plain tool result should be truncated: %q", msgs[2].ToolCalls[0].Result)
+	if got := st.Actions(msgs[2].UID); len(got) != 1 || got[0] != PruneActionReasoning {
+		t.Fatalf("second plain message should record reasoning, got %v", got)
+	}
+	// transcript 完整性：合成消息与普通消息的本体都零改写。
+	if msgs[0].Content != "FACT-πλü" || msgs[0].ReasoningContent != "fact-reasoning" || len(msgs[0].ContentBlocks) != 1 {
+		t.Fatalf("synthetic message body was rewritten: %+v", msgs[0])
+	}
+	if len(msgs[1].ContentBlocks) != 1 || msgs[1].ReasoningContent == "" {
+		t.Fatalf("plain message body must stay intact: %+v", msgs[1])
 	}
 }
