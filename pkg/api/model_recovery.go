@@ -41,7 +41,9 @@ func (rt *Runtime) completeWithRecovery(ctx context.Context, mdl model.Model, re
 					if _, compactErr := comp.reactiveCompact(ctx, hist, mdl, strings.TrimSpace(normalized.SessionID)); compactErr != nil {
 						return nil, compactErr
 					}
-					req.Messages = convertMessages(hist.All())
+					// 重试请求与 runLoop 同源：经请求组装层产出（摘要段 + 水位线
+					// 后按修剪状态过滤），三条压缩路径共用同一组装点。
+					req.Messages = convertMessages(rt.assembler.assemble(strings.TrimSpace(normalized.SessionID), hist))
 				}
 				continue
 			}

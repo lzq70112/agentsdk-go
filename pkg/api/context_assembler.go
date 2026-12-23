@@ -1,0 +1,155 @@
+package api
+
+import (
+	"strings"
+	"sync"
+
+	"github.com/lzq70112/agentsdk-go/pkg/message"
+)
+
+// sessionPruneStates 管理会话 → 修剪状态账本（票 01 PruneState 的会话挂载点）。
+// 账本必须跨回合存活：组装层每次模型调用都按它过滤，微压缩记账（票 04）与
+// 宿主 sidecar 恢复（票 05）都写这里。表随会话清理（ClearSession / 会话淘汰）。
+type sessionPruneStates struct {
+	mu     sync.Mutex
+	states map[string]*PruneState
+}
+
+func newSessionPruneStates() *sessionPruneStates {
+	return &sessionPruneStates{states: map[string]*PruneState{}}
+}
+
+// forSession 返回该会话的账本，不存在则创建。sessionID 为空返回 nil
+// （无会话标识的调用方不参与修剪）。
+func (s *sessionPruneStates) forSession(sessionID string) *PruneState {
+	sessionID = strings.TrimSpace(sessionID)
+	if s == nil || sessionID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.states[sessionID]; ok {
+		return st
+	}
+	st := NewPruneState()
+	s.states[sessionID] = st
+	return st
+}
+
+// release 释放会话的账本（会话清空或被淘汰时调用，防泄漏）。
+func (s *sessionPruneStates) release(sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if s == nil || sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.states, sessionID)
+	s.mu.Unlock()
+}
+
+// contextAssembler 是请求组装层：runLoop 每次模型调用前经它把会话历史组装成
+// 模型可见上下文，公式 = [压缩摘要消息] + [全量压缩水位线后的消息按修剪状态
+// 过滤] + [自上次组装后的增量]。阈值压缩/反应式压缩/微压缩三条路径的产物都
+// 经同一组装点生效——历史本体是唯一事实源，这里只定义「给模型看什么」
+// （用户故事 11：修一处生效三处）。
+//
+// 组装是「消息 UID × 修剪状态」的纯函数：同一输入恒产出同一视图；修剪决策
+// 一旦记入 PruneState 即单调固定（账本无移除路径），跨请求稳定复用、不回弹。
+// KV cache 四铁律由此获得结构性保证：历史在两次压缩事件之间只尾部追加、修剪
+// 状态只单调增长，故非触发轮相邻两次请求的组装产物严格「前缀稳定 + 尾部
+// 追加/尾部裁剪」；全量压缩触发轮整段重置（低频前缀重置，豁免，Q1 修订）。
+type contextAssembler struct {
+	prunes *sessionPruneStates
+}
+
+func newContextAssembler(prunes *sessionPruneStates) *contextAssembler {
+	return &contextAssembler{prunes: prunes}
+}
+
+// pruneState 返回会话的修剪状态账本；nil = 无会话标识或组装层未装配，
+// 组装产物退化为历史原样。
+func (a *contextAssembler) pruneState(sessionID string) *PruneState {
+	if a == nil {
+		return nil
+	}
+	return a.prunes.forSession(sessionID)
+}
+
+// assemble 返回模型可见消息视图（新切片；不修改入参与历史本体）。
+// 压缩摘要消息原样通过（水位线锚，UID 为空天然免修剪）；其余消息按账本中
+// 已记录的决策过滤内容——被滤掉的内容在组装产物中缺席（「已看过」注记由
+// 票 07 在此位置追加）。「自上次组装后的增量」无需显式记账：两次组装之间
+// 历史只尾部追加时，本次产物即上次产物加尾部增量。
+func (a *contextAssembler) assemble(sessionID string, hist *message.History) []message.Message {
+	if hist == nil {
+		return nil
+	}
+	snapshot := hist.All()
+	prunes := a.pruneState(sessionID)
+	if prunes == nil {
+		return snapshot
+	}
+	out := make([]message.Message, 0, len(snapshot))
+	for _, msg := range snapshot {
+		if isCompactSummaryMessage(msg) {
+			out = append(out, msg)
+			continue
+		}
+		out = append(out, applyPruneDecisions(msg, prunes))
+	}
+	return out
+}
+
+// isCompactSummaryMessage 判定全量压缩摘要消息（compact.go compactSummaryMessage
+// 的唯一构造形态）。它出现在历史头部即全量压缩水位线，其后的消息才是修剪
+// 过滤的作用域。
+func isCompactSummaryMessage(msg message.Message) bool {
+	return msg.Role == "assistant" && strings.HasPrefix(msg.Content, compactSummaryWrapper)
+}
+
+// applyPruneDecisions 按账本中已记录的决策生成该消息的模型可见形态。决策是
+// UID 的纯函数：Has 跨请求单调稳定（记录后永存），同一消息的可见形态因此
+// 跨请求稳定复用、绝不回弹。无 UID 的消息（存量历史、压缩摘要）Has 恒
+// false，整体免修剪（保守兼容）。msg 来自 History.All() 的克隆，原地修改安全。
+func applyPruneDecisions(msg message.Message, prunes *PruneState) message.Message {
+	if prunes == nil || msg.UID == "" {
+		return msg
+	}
+	stripped := prunes.Has(msg.UID, PruneActionImageBlocks)
+	truncated := prunes.Has(msg.UID, PruneActionToolResult)
+	cleared := prunes.Has(msg.UID, PruneActionReasoning)
+	if !stripped && !truncated && !cleared {
+		return msg
+	}
+	if cleared {
+		msg.ReasoningContent = ""
+	}
+	if stripped && len(msg.ContentBlocks) > 0 {
+		// 与微压缩（microCompactMessage）同一剥离集合：图片与文档块同属
+		// 重二进制内容，账本不区分（票 04 记账时按同一口径记录）。
+		blocks := msg.ContentBlocks[:0]
+		for _, block := range msg.ContentBlocks {
+			if block.Type == message.ContentBlockImage || block.Type == message.ContentBlockDocument {
+				continue
+			}
+			blocks = append(blocks, block)
+		}
+		msg.ContentBlocks = blocks
+		if len(msg.ContentBlocks) == 0 {
+			msg.ContentBlocks = nil
+		}
+	}
+	if truncated && msg.Role == "tool" {
+		// 账本按消息粒度记录：与 microCompactMessage 同口径，消息内全部
+		// 未截断结果渲染为占位符（全文在 transcript 侧）；已是占位符或
+		// bash 溢写引用的不再二次截断。
+		for i := range msg.ToolCalls {
+			result := msg.ToolCalls[i].Result
+			if strings.TrimSpace(result) == "" || isMicroCompactedToolResult(result) || isOffloadedToolResult(result) {
+				continue
+			}
+			msg.ToolCalls[i].Result = truncatedToolResult(result)
+		}
+	}
+	return msg
+}

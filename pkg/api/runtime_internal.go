@@ -296,13 +296,17 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 			}
 		}
 
-		snapshot := prep.history.All()
+		// 请求组装层（唯一组装点）：模型可见上下文 = [压缩摘要消息] + [全量
+		// 压缩水位线后的消息按修剪状态过滤] + [自上次组装后的增量]。阈值/反应
+		// 式/微压缩三条路径的产物都经此处生效；触发轮（压缩刚刚发生）整段
+		// 重置豁免，非触发轮天然「前缀稳定 + 尾部追加/尾部裁剪」。
+		assembled := rt.assembler.assemble(strings.TrimSpace(prep.normalized.SessionID), prep.history)
 		if trimmer != nil {
-			snapshot = trimmer.Trim(snapshot)
+			assembled = trimmer.Trim(assembled)
 		}
 
 		req := model.Request{
-			Messages:          convertMessages(snapshot),
+			Messages:          convertMessages(assembled),
 			Tools:             toolDefs,
 			System:            systemPrompt,
 			EnablePromptCache: enableCache,

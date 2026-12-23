@@ -82,6 +82,12 @@ type Runtime struct {
 	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
 	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
 	fileStates *sessionFileStates
+	// prunes 是会话 → 修剪状态账本（ContextAssembler 的决策来源）：微压缩
+	// 记账（票 04）与宿主 sidecar 恢复（票 05）都写这里。
+	prunes *sessionPruneStates
+	// assembler 是请求组装层：runLoop 每次模型调用前经它把历史组装成模型
+	// 可见上下文（摘要段 + 水位线后按修剪状态过滤 + 增量）。
+	assembler *contextAssembler
 	// commands 是插件贡献的斜杠命令（名称排序，跨插件先到先得），只读快照；
 	// 触发时机由宿主决定（SDK 不做 / 消息拦截）。
 	commands []plugin.Command
@@ -259,8 +265,12 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 
 	histories := newHistoryStore(opts.MaxSessions, opts.HistoryLoader)
 	fileStates := newSessionFileStates()
-	// 会话被历史容量淘汰时同步释放其文件状态表，防泄漏。
-	histories.onEvict = fileStates.release
+	prunes := newSessionPruneStates()
+	// 会话被历史容量淘汰时同步释放其文件状态表与修剪状态账本，防泄漏。
+	histories.onEvict = func(sessionID string) {
+		fileStates.release(sessionID)
+		prunes.release(sessionID)
+	}
 
 	// deferred 机制开关：宿主关闭时不构建激活状态，deferred 标记的工具按
 	// 普通路径全量下发（与机制引入前行为一致）。
@@ -283,6 +293,8 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		reminders:  newReminderEngine(),
 		commands:   pluginCommands(plugins),
 		fileStates: fileStates,
+		prunes:     prunes,
+		assembler:  newContextAssembler(prunes),
 	}
 	if subagent != nil {
 		subagent.bindRuntime(rt)
@@ -882,11 +894,12 @@ func (rt *Runtime) SessionHistory(sessionID string) ([]message.Message, bool) {
 	return rt.histories.Snapshot(sessionID)
 }
 
-// SessionContextUsage 返回会话当前上下文占用与窗口上限（tokens），占用口径
-// 与 compact 触发判定一致：历史消息 token + 系统提示与可用工具定义的 overhead。
-// 窗口上限取 compact 引擎的 limit；未启用自动压缩（compactor 为 nil）时回退
-// Options.TokenLimit，再回退默认窗口。会话未加载（不存在或已被 LRU 逐出）时
-// ok=false。
+// SessionContextUsage 返回会话当前上下文占用与窗口上限（tokens）。占用按
+// 请求组装层的组装产物估算（Q6 口径）：摘要段 + 水位线后按修剪状态过滤 +
+// 增量——被修剪决策滤掉的内容不计入，与模型实际收到的上下文同口径，进度条
+// 不虚高；系统提示与可用工具定义的 overhead 照常计入。窗口上限取 compact
+// 引擎的 limit；未启用自动压缩（compactor 为 nil）时回退 Options.TokenLimit，
+// 再回退默认窗口。会话未加载（不存在或已被 LRU 逐出）时 ok=false。
 func (rt *Runtime) SessionContextUsage(sessionID string) (used, limit int, ok bool) {
 	bd, ok := rt.SessionContextBreakdown(sessionID)
 	return bd.Used, bd.Limit, ok
@@ -903,9 +916,9 @@ type ContextBreakdown struct {
 }
 
 // SessionContextBreakdown 返回会话上下文占用的构成分解（消息/系统提示词/工具
-// 定义）。口径与 SessionContextUsage 一致（与 compact 触发判定同源）；会话未
-// 加载（不存在或已被 LRU 逐出）时 ok=false。工具不细分来源（内置/MCP/技能在
-// registry 无来源标记）。
+// 定义）。消息成分按请求组装层的组装产物估算（与 SessionContextUsage 同口径，
+// 即模型实际可见上下文）；会话未加载（不存在或已被 LRU 逐出）时 ok=false。
+// 工具不细分来源（内置/MCP/技能在 registry 无来源标记）。
 func (rt *Runtime) SessionContextBreakdown(sessionID string) (ContextBreakdown, bool) {
 	if rt == nil || rt.histories == nil {
 		return ContextBreakdown{}, false
@@ -920,7 +933,11 @@ func (rt *Runtime) SessionContextBreakdown(sessionID string) (ContextBreakdown, 
 	} else if rt.opts.TokenLimit > 0 {
 		limit = rt.opts.TokenLimit
 	}
-	messages := hist.TokenCount()
+	messages := 0
+	counter := message.NaiveCounter{}
+	for _, msg := range rt.assembler.assemble(sessionID, hist) {
+		messages += counter.Count(msg)
+	}
 	systemPrompt := estimateStringTokens(rt.systemPromptForSession(sessionID, nil))
 	tools := estimateToolTokens(availableToolsForSession(rt.registry, nil, rt.deferred))
 	return ContextBreakdown{
@@ -938,8 +955,9 @@ func (rt *Runtime) ClearSession(sessionID string) bool {
 	if rt == nil || rt.histories == nil {
 		return false
 	}
-	// 历史清空即会话终止：文件状态表一并释放，新会话从干净状态开始。
+	// 历史清空即会话终止：文件状态表与修剪状态账本一并释放，新会话从干净状态开始。
 	rt.fileStates.release(sessionID)
+	rt.prunes.release(sessionID)
 	return rt.histories.Clear(sessionID)
 }
 
