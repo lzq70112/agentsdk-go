@@ -15,10 +15,16 @@ type History struct {
 func NewHistory() *History { return &History{counter: NaiveCounter{}} }
 
 // Append stores a message at the end of the history. The message is cloned to
-// avoid external mutation after insertion.
+// avoid external mutation after insertion. Messages without a UID get one
+// assigned here; messages that already carry one (e.g. read back from a
+// persisted history) keep it. Replace does NOT assign UIDs so messages loaded
+// from legacy histories stay prune-exempt.
 func (h *History) Append(msg Message) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if msg.UID == "" {
+		msg.UID = newMessageUID()
+	}
 	cloned := CloneMessage(msg)
 	h.messages = append(h.messages, cloned)
 	counter := h.counter

@@ -21,7 +21,13 @@ type ContentBlock struct {
 // Message represents a single conversational turn used within the message
 // package. It is purposefully minimal to keep the history layer independent
 // from concrete model providers.
+//
+// UID is the stable identity assigned by History.Append (existing values are
+// preserved) and doubles as the ledger key of the prune-state model. Messages
+// loaded from legacy histories without a UID stay UID-less and are therefore
+// exempt from pruning.
 type Message struct {
+	UID              string `json:"UID,omitempty"`
 	Role             string
 	Content          string
 	ContentBlocks    []ContentBlock // Multimodal content; takes precedence over Content when non-empty
@@ -41,7 +47,7 @@ type ToolCall struct {
 // CloneMessage performs a deep clone of a model.Message, duplicating nested
 // maps to avoid mutation leaks between callers.
 func CloneMessage(msg Message) Message {
-	clone := Message{Role: msg.Role, Content: msg.Content, ReasoningContent: msg.ReasoningContent}
+	clone := Message{UID: msg.UID, Role: msg.Role, Content: msg.Content, ReasoningContent: msg.ReasoningContent}
 	clone.ContentBlocks = cloneContentBlocks(msg.ContentBlocks)
 	clone.ToolCalls = cloneToolCalls(msg.ToolCalls)
 	clone.Metadata = cloneMap(msg.Metadata)
