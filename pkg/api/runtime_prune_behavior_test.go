@@ -37,7 +37,8 @@ import (
 )
 
 // seamSig 是组装产物中一条 model.Message 的可见形态签名（convertMessages 保留
-// 的五个字段），断言 2/3 据此做跨请求对比。
+// 的五个字段；块签名编码 Type:Text:Data，注记块因此可被精确断言），断言 2/3/5
+// 据此做跨请求对比。
 type seamSig struct {
 	role      string
 	content   string
@@ -52,7 +53,7 @@ func seamSignature(m model.Message) seamSig {
 		if i > 0 {
 			b.WriteString("|")
 		}
-		fmt.Fprintf(&b, "%s:%s", blk.Type, blk.Data)
+		fmt.Fprintf(&b, "%s:%s:%s", blk.Type, blk.Text, blk.Data)
 	}
 	var tc strings.Builder
 	for i, call := range m.ToolCalls {
@@ -216,8 +217,8 @@ func TestRuntimePruneSeamTranscriptIntegrity(t *testing.T) {
 }
 
 // TestRuntimePruneSeamPruneIrreversible 断言 3：修剪不可逆——warmup 的图从
-// req[1] 起从组装产物消失，warm ok 的 reasoning 同步清空，之后全部请求
-// （含未再触发修剪的 req[4]/req[5]）持续缺席，绝不回弹。
+// req[1] 起被「已看过」注记原位替换（图块不再出现），warm ok 的 reasoning 同步
+// 清空，之后全部请求（含未再触发修剪的 req[4]/req[5]）持续缺席，绝不回弹。
 func TestRuntimePruneSeamPruneIrreversible(t *testing.T) {
 	t.Parallel()
 
@@ -231,8 +232,13 @@ func TestRuntimePruneSeamPruneIrreversible(t *testing.T) {
 	}
 	for i := 1; i < len(env.mdl.requests); i++ {
 		for _, m := range env.mdl.requests[i].Messages {
-			if m.Role == "user" && m.Content == "warmup" && len(m.ContentBlocks) != 0 {
-				t.Fatalf("req[%d]: warmup image resurfaced in assembled view (%d blocks)", i, len(m.ContentBlocks))
+			if m.Role == "user" && m.Content == "warmup" {
+				// 图被注记原位替换：组装产物中任何 image 块再现即回弹。
+				for _, blk := range m.ContentBlocks {
+					if blk.Type == model.ContentBlockImage {
+						t.Fatalf("req[%d]: warmup image resurfaced in assembled view", i)
+					}
+				}
 			}
 			if m.Role == "assistant" && m.Content == "warm ok" && m.ReasoningContent != "" {
 				t.Fatalf("req[%d]: warm ok reasoning resurfaced in assembled view", i)
@@ -259,13 +265,14 @@ func TestRuntimePruneSeamAssemblyMonotonicity(t *testing.T) {
 		sigs[i] = seamSignatures(req)
 	}
 
-	// 触发轮 req[1]：warmup 只剥图（content 原样）、warm ok 清 reasoning、
-	// look 尾部追加——差异恰为修剪点集合 + 尾部，无其他改写。
+	// 触发轮 req[1]：warmup 原位「图片→已看过注记」替换（content 原样、恰一
+	// 个 text 注记块）、warm ok 清 reasoning、look 尾部追加——差异恰为修剪点
+	// 集合 + 尾部，无其他改写。
 	if len(sigs[1]) != 3 {
 		t.Fatalf("req[1] should have 3 messages, got %d", len(sigs[1]))
 	}
-	if sigs[1][0].role != "user" || sigs[1][0].content != "warmup" || sigs[1][0].blocks != "" {
-		t.Fatalf("req[1][0] = %+v, want warmup with image stripped only", sigs[1][0])
+	if sigs[1][0].role != "user" || sigs[1][0].content != "warmup" || sigs[1][0].blocks != "text:"+seenContentNote+":" {
+		t.Fatalf("req[1][0] = %+v, want warmup with image replaced by the seen-note", sigs[1][0])
 	}
 	if sigs[1][1].role != "assistant" || sigs[1][1].content != "warm ok" || sigs[1][1].reasoning != "" {
 		t.Fatalf("req[1][1] = %+v, want warm ok with reasoning cleared only", sigs[1][1])
@@ -319,6 +326,79 @@ func TestRuntimePruneSeamCurrentTurnMaterials(t *testing.T) {
 		if !sawToolResult || !sawInjection {
 			t.Fatalf("req[%d] missing current-turn materials: tool=%v injection=%v", i, sawToolResult, sawInjection)
 		}
+	}
+}
+
+// TestRuntimePruneSeamModelToldOfDroppedImage 断言 5（告知语义，票 07）：
+// 图被剥后模型可见「已看过」注记。req[0]（触发前）无注记；触发轮 req[1] 起
+// warmup 消息原位「图片→注记」替换；之后全部请求（含未再触发修剪的
+// req[4]/req[5]）注记恒定出现且内容逐字稳定——每条消息修剪至多一次，触发轮
+// 之后组装产物重新稳定不回弹。注记是组装层产物：历史本体（落盘投影）不带注记。
+func TestRuntimePruneSeamModelToldOfDroppedImage(t *testing.T) {
+	t.Parallel()
+
+	env := runPruneSeamScenario(t)
+	if len(env.mdl.requests) != 6 {
+		t.Fatalf("expected 6 assembled requests, got %d", len(env.mdl.requests))
+	}
+
+	// 前提自检：req[0] 触发前 warmup 只有图块，无「已看过」注记——注记的
+	// 出现确由修剪导致。
+	for _, m := range env.mdl.requests[0].Messages {
+		if m.Role == "user" && m.Content == "warmup" {
+			for _, blk := range m.ContentBlocks {
+				if blk.Type == model.ContentBlockText && strings.Contains(blk.Text, "已看过") {
+					t.Fatalf("req[0] must not carry the seen-note before any decision: %q", blk.Text)
+				}
+			}
+		}
+	}
+
+	// 触发轮起：warmup 消息位置恰有一条「已看过」注记，跨请求内容逐字稳定。
+	var note string
+	for i := 1; i < len(env.mdl.requests); i++ {
+		found := false
+		for _, m := range env.mdl.requests[i].Messages {
+			if m.Role != "user" || m.Content != "warmup" {
+				continue
+			}
+			found = true
+			var notes []string
+			for _, blk := range m.ContentBlocks {
+				if blk.Type == model.ContentBlockText {
+					notes = append(notes, blk.Text)
+				}
+			}
+			if len(notes) != 1 || !strings.Contains(notes[0], "已看过") || !strings.Contains(notes[0], "已从上下文移除") {
+				t.Fatalf("req[%d]: warmup must carry exactly one seen-note, got %+v", i, notes)
+			}
+			if note == "" {
+				note = notes[0]
+			} else if note != notes[0] {
+				t.Fatalf("seen-note drifted between requests: %q vs %q", note, notes[0])
+			}
+		}
+		if !found {
+			t.Fatalf("req[%d]: warmup message missing from assembled view", i)
+		}
+	}
+
+	// 注记零泄漏：历史本体（落盘投影）warmup 的图块原样，没有 text 注记块。
+	hist, ok := env.rt.SessionHistory(env.sid)
+	if !ok {
+		t.Fatal("session history missing")
+	}
+	sawWarmup := false
+	for _, m := range hist {
+		if m.Role == "user" && m.Content == "warmup" {
+			sawWarmup = true
+			if len(m.ContentBlocks) != 1 || m.ContentBlocks[0].Type != message.ContentBlockImage || m.ContentBlocks[0].Data != env.pngB64 {
+				t.Fatalf("history body must keep the image; seen-note must not leak into the transcript: %+v", m.ContentBlocks)
+			}
+		}
+	}
+	if !sawWarmup {
+		t.Fatal("warmup message missing from session history")
 	}
 }
 

@@ -24,7 +24,10 @@ const (
 	// truncated (full text persisted on the transcript side).
 	PruneActionToolResult PruneAction = "tool_result_truncated"
 	// PruneActionReasoning marks that the reasoning content of a message has
-	// been cleared. Modeled here only in phase one; wiring lands with ticket 07.
+	// been cleared from the assembled context. Recorded by idle pruning (see
+	// micro_compact.go idlePruneMessageGain, only when reasoning is non-empty)
+	// and applied by the assembler (context_assembler.go); the transcript body
+	// is never touched.
 	PruneActionReasoning PruneAction = "reasoning_cleared"
 )
 

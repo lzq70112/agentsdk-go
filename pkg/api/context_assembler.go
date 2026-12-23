@@ -107,6 +107,13 @@ func isCompactSummaryMessage(msg message.Message) bool {
 	return msg.Role == "assistant" && strings.HasPrefix(msg.Content, compactSummaryWrapper)
 }
 
+// seenContentNote 是「已看过」注记文案（父 spec 决策 6，对齐 Claude CHANGELOG
+// 「Claude is told whether it has already seen a dropped image」）：图片/文件块
+// 被剥的消息在组装产物中以此文本块告知模型——内容已看过、已从上下文移除，防止
+// 模型因上下文缺图而重复读取。账本对图片与文档块不区分（同一动作剥离两类），
+// 注记文案同粒度。注记是组装层产物，历史本体零改写。
+const seenContentNote = "[已看过] 本条消息中的图片/文件已从上下文移除——你此前已看过这些内容，无需重新读取。"
+
 // applyPruneDecisions 按账本中已记录的决策生成该消息的模型可见形态。决策是
 // UID 的纯函数：Has 跨请求单调稳定（记录后永存），同一消息的可见形态因此
 // 跨请求稳定复用、绝不回弹。无 UID 的消息（存量历史、压缩摘要）Has 恒
@@ -138,6 +145,11 @@ func applyPruneDecisions(msg message.Message, prunes *PruneState) message.Messag
 		if len(msg.ContentBlocks) == 0 {
 			msg.ContentBlocks = nil
 		}
+		// 决策 6「被剥图告知语义」（票 07）：原位「图片→已看过注记」替换——
+		// 模型在该消息位置看到注记而非空白，防止重复读取。账本 Has 单调 +
+		// 本函数为纯函数 ⇒ 注记一旦出现恒定出现（触发轮之后组装产物重新稳定
+		// 不回弹、重复组装不叠加），且只存在于组装产物，落盘 History 零改写。
+		msg.ContentBlocks = append(msg.ContentBlocks, message.ContentBlock{Type: message.ContentBlockText, Text: seenContentNote})
 	}
 	if truncated && msg.Role == "tool" {
 		// 账本按消息粒度记录：与空闲修剪记账（idlePruneMessageGain）同口径，

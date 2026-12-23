@@ -12,7 +12,8 @@ import (
 // 决策是消息 UID 的纯函数：一旦做出即固定、只随时间单调向前扩展、不回弹——
 // 这是 KV cache 四铁律（只追加、决策单调复用、绝不回弹）在状态层的落点。
 // 无 UID 的消息（旧历史加载）一律豁免修剪（保守口径）。
-// 第三类动作（ReasoningContent 已清）本票仅建模，修剪逻辑在票 07 接线。
+// 第三类动作（ReasoningContent 已清）由空闲修剪记账（micro_compact.go）与组装层
+// 过滤（context_assembler.go）生效（票 07 收尾）；落盘本体不动。
 
 func TestPruneStateRecordAndQuery(t *testing.T) {
 	ps := NewPruneState()

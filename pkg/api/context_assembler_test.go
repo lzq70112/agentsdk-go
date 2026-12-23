@@ -95,9 +95,9 @@ func TestContextAssemblerIsCompactSummaryMessage(t *testing.T) {
 }
 
 // TestContextAssemblerAppliesRecordedPruneDecisions 固化组装公式第二段：账本
-// 中已记录的决策决定消息的模型可见形态（图/文档块缺席、tool 结果占位、思考
-// 内容清空），且历史本体零改动——transcript 是唯一事实源，组装层只定义
-// 「给模型看什么」。
+// 中已记录的决策决定消息的模型可见形态（图/文档块原位替换为「已看过」注记、
+// 消息内保留块原样、tool 结果占位、思考内容清空），且历史本体零改动——
+// transcript 是唯一事实源，组装层只定义「给模型看什么」。
 func TestContextAssemblerAppliesRecordedPruneDecisions(t *testing.T) {
 	t.Parallel()
 
@@ -120,8 +120,10 @@ func TestContextAssemblerAppliesRecordedPruneDecisions(t *testing.T) {
 		t.Fatalf("assembled %d messages, want %d (decisions filter content, not messages)", len(out), len(msgs))
 	}
 	prunedAssistant := out[1]
-	if len(prunedAssistant.ContentBlocks) != 1 || prunedAssistant.ContentBlocks[0].Type != message.ContentBlockText {
-		t.Fatalf("image/document blocks must be absent from assembled view: %+v", prunedAssistant.ContentBlocks)
+	if len(prunedAssistant.ContentBlocks) != 2 ||
+		prunedAssistant.ContentBlocks[0].Type != message.ContentBlockText || prunedAssistant.ContentBlocks[0].Text != "see this" ||
+		prunedAssistant.ContentBlocks[1].Type != message.ContentBlockText || prunedAssistant.ContentBlocks[1].Text != seenContentNote {
+		t.Fatalf("image/document blocks must be replaced by the seen-note with kept text intact: %+v", prunedAssistant.ContentBlocks)
 	}
 	if prunedAssistant.ReasoningContent != "" {
 		t.Fatalf("reasoning must be cleared in assembled view: %q", prunedAssistant.ReasoningContent)
@@ -159,8 +161,8 @@ func TestContextAssemblerDecisionsStableAcrossRequests(t *testing.T) {
 		t.Fatalf("record: %v", err)
 	}
 	second := a.assemble("sess", hist)
-	if len(second[1].ContentBlocks) != 1 {
-		t.Fatalf("recorded decision must apply on next request: %+v", second[1].ContentBlocks)
+	if len(second[1].ContentBlocks) != 2 {
+		t.Fatalf("recorded decision must apply on next request (kept text + seen-note): %+v", second[1].ContentBlocks)
 	}
 
 	// 增量：历史尾部追加新消息后，组装产物 = 上一请求产物 + 新消息。
@@ -183,8 +185,8 @@ func TestContextAssemblerDecisionsStableAcrossRequests(t *testing.T) {
 		t.Fatalf("record reasoning: %v", err)
 	}
 	fourth := a.assemble("sess", hist)
-	if len(fourth[1].ContentBlocks) != 1 {
-		t.Fatalf("image decision must not rebound: %+v", fourth[1].ContentBlocks)
+	if len(fourth[1].ContentBlocks) != 2 {
+		t.Fatalf("image decision must not rebound (kept text + seen-note): %+v", fourth[1].ContentBlocks)
 	}
 	if fourth[1].ReasoningContent != "" {
 		t.Fatalf("newly recorded action must apply: %q", fourth[1].ReasoningContent)
@@ -215,6 +217,118 @@ func TestContextAssemblerUIDLessMessagesExempt(t *testing.T) {
 	out := a.assemble("sess", hist)
 	if len(out) != 1 || len(out[0].ContentBlocks) != 2 {
 		t.Fatalf("UID-less message must pass through unpruned: %+v", out)
+	}
+}
+
+// TestContextAssemblerSeenNoteTellsModelImageWasSeen 固化决策 6（票 07 验收
+// 第 1 条，单元半边）：账本记图剥离后，该消息在组装产物原位以「已看过」文本
+// 注记告知模型——图片已看过、已从上下文移除，防止模型重复读取。注记是组装层
+// 产物：落在剥离后 ContentBlocks 的 text 块里，历史本体零改写（图块原样）。
+func TestContextAssemblerSeenNoteTellsModelImageWasSeen(t *testing.T) {
+	t.Parallel()
+
+	hist := message.NewHistory()
+	hist.Append(message.Message{
+		Role:          "user",
+		Content:       "warmup",
+		ContentBlocks: []message.ContentBlock{{Type: message.ContentBlockImage, MediaType: "image/png", Data: "img-bytes"}},
+	})
+	hist.Append(message.Message{Role: "user", Content: "turn 2"})
+	msgs := hist.All()
+
+	prunes := newSessionPruneStates()
+	if err := prunes.forSession("sess").Record(msgs[0].UID, PruneActionImageBlocks); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+
+	a := newContextAssembler(prunes)
+	out := a.assemble("sess", hist)
+
+	// 原位「图片→注记」替换：组装产物带一个 text 注记块，模型可见。
+	if len(out[0].ContentBlocks) != 1 || out[0].ContentBlocks[0].Type != message.ContentBlockText {
+		t.Fatalf("assembled view must replace the image with one text note: %+v", out[0].ContentBlocks)
+	}
+	note := out[0].ContentBlocks[0].Text
+	if !strings.Contains(note, "已看过") || !strings.Contains(note, "已从上下文移除") {
+		t.Fatalf("seen-note must tell the model the image was seen and removed: %q", note)
+	}
+
+	// 注记是组装层产物：历史本体（落盘投影）图块原样，注记零泄漏。
+	body := hist.All()[0].ContentBlocks
+	if len(body) != 1 || body[0].Type != message.ContentBlockImage || body[0].Data != "img-bytes" {
+		t.Fatalf("history body must keep the image (note is assembly-only): %+v", body)
+	}
+}
+
+// TestContextAssemblerSeenNoteCoexistsAndNeverStacks 固化注记的三条边界：
+// ① 与保留块共存（剥图不吞消息内其他内容，注记附加在剥离后的块列表尾部）；
+// ② 幂等不叠加（重复组装恒一条注记——每条消息修剪至多一次的组装侧呈现）；
+// ③ 只记 Reasoning/ToolResult 动作的消息不产生注记（注记专属图剥离告知）。
+func TestContextAssemblerSeenNoteCoexistsAndNeverStacks(t *testing.T) {
+	t.Parallel()
+
+	hist := message.NewHistory()
+	hist.Append(message.Message{
+		Role:             "assistant",
+		Content:          "analysis",
+		ReasoningContent: "chain of thought",
+		ContentBlocks: []message.ContentBlock{
+			{Type: message.ContentBlockText, Text: "see this"},
+			{Type: message.ContentBlockImage, Data: "img-bytes"},
+		},
+	})
+	hist.Append(message.Message{
+		Role:          "user",
+		Content:       "docs",
+		ContentBlocks: []message.ContentBlock{{Type: message.ContentBlockDocument, MediaType: "application/pdf", Data: "doc-bytes"}},
+	})
+	msgs := hist.All()
+
+	prunes := newSessionPruneStates()
+	if err := prunes.forSession("sess").Record(msgs[0].UID, PruneActionImageBlocks); err != nil {
+		t.Fatalf("record image blocks: %v", err)
+	}
+	if err := prunes.forSession("sess").Record(msgs[0].UID, PruneActionReasoning); err != nil {
+		t.Fatalf("record reasoning: %v", err)
+	}
+	if err := prunes.forSession("sess").Record(msgs[1].UID, PruneActionImageBlocks); err != nil {
+		t.Fatalf("record document blocks: %v", err)
+	}
+
+	a := newContextAssembler(prunes)
+	first := a.assemble("sess", hist)
+
+	// ① 共存：保留的 text 块原样，注记附加其后；文档块剥离同样产出注记。
+	if len(first[0].ContentBlocks) != 2 ||
+		first[0].ContentBlocks[0].Type != message.ContentBlockText || first[0].ContentBlocks[0].Text != "see this" ||
+		first[0].ContentBlocks[1].Type != message.ContentBlockText || !strings.Contains(first[0].ContentBlocks[1].Text, "已看过") {
+		t.Fatalf("kept text block must survive with the note appended: %+v", first[0].ContentBlocks)
+	}
+	if len(first[1].ContentBlocks) != 1 || first[1].ContentBlocks[0].Type != message.ContentBlockText || !strings.Contains(first[1].ContentBlocks[0].Text, "已看过") {
+		t.Fatalf("stripped document blocks must yield the seen-note: %+v", first[1].ContentBlocks)
+	}
+
+	// ② 幂等：重复组装注记恒一条，形态逐字节稳定。
+	second := a.assemble("sess", hist)
+	if len(second[0].ContentBlocks) != len(first[0].ContentBlocks) {
+		t.Fatalf("repeated assembly must not stack notes: %+v", second[0].ContentBlocks)
+	}
+	for i := range first {
+		if !reflect.DeepEqual(first[i], second[i]) {
+			t.Fatalf("assembled view must be stable across requests (note never drifts):\nprev[%d]=%+v\nnow [%d]=%+v", i, first[i], i, second[i])
+		}
+	}
+
+	// ③ 注记专属图剥离：只记 Reasoning 动作的消息（如 tool 结果截断同理）不产生注记。
+	reasoningOnly := message.NewHistory()
+	reasoningOnly.Append(message.Message{Role: "assistant", Content: "thought hard", ReasoningContent: "chain"})
+	rMsgs := reasoningOnly.All()
+	if err := prunes.forSession("sess2").Record(rMsgs[0].UID, PruneActionReasoning); err != nil {
+		t.Fatalf("record reasoning: %v", err)
+	}
+	out := newContextAssembler(prunes).assemble("sess2", reasoningOnly)
+	if len(out[0].ContentBlocks) != 0 {
+		t.Fatalf("reasoning-only prune must not produce a seen-note: %+v", out[0].ContentBlocks)
 	}
 }
 
@@ -368,15 +482,15 @@ func TestRunLoopPruneDecisionStableAcrossRequests(t *testing.T) {
 		}
 	}
 
-	// Q6 口径：Breakdown 按组装产物估算 = 全量历史 token − 被滤图块（NaiveCounter
-	// 对 image block 计 1600）。
+	// Q6 口径：Breakdown 按组装产物估算 = 全量历史 token − 被滤图块（1600）
+	// + 「已看过」注记 text 块（NaiveCounter 对 text 块按 len/4 计）。
 	bd, ok := rt.SessionContextBreakdown(sid)
 	if !ok {
 		t.Fatal("breakdown missing")
 	}
 	fullTokens := hist.TokenCount()
-	if want := fullTokens - 1600; bd.Messages != want {
-		t.Fatalf("breakdown.Messages=%d, want assembled-basis %d (full %d - 1600 image)", bd.Messages, want, fullTokens)
+	if want := fullTokens - 1600 + len(seenContentNote)/4; bd.Messages != want {
+		t.Fatalf("breakdown.Messages=%d, want assembled-basis %d (full %d - 1600 image + note)", bd.Messages, want, fullTokens)
 	}
 	if bd.Used != bd.Messages+bd.SystemPrompt+bd.Tools {
 		t.Fatalf("Used=%d must equal sum of parts", bd.Used)
