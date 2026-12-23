@@ -343,6 +343,11 @@ func (t *runtimeToolExecutor) appendCallResult(call model.ToolCall, result *tool
 // （appendCallResult）两个结果落盘点都会调用；注入只发生在主 goroutine 的
 // 落盘时序里，顺序与工具调用顺序一致，无并发写。图片 base64 只进 history
 // 消息，不进日志与 hooks payload（两者只取 Output 文本）。
+//
+// 本路径直连 history.Append 绕过 Inject 路由的强制补标，必须自带合成标记：
+// api.synthetic=true 让微压缩按 isSyntheticMessage 整条豁免（回合内工作材料
+// 原样保留）且 isRealUserMessage 不再把它误判为回合起点；不带 synthetic_type
+// 键，pruneSyntheticInjections 按 type 计数即不参与——历史图片通知不删。
 func (t *runtimeToolExecutor) appendImageInjection(call model.ToolCall, result *tool.CallResult) {
 	if t == nil || t.history == nil || result == nil || result.Result == nil || len(result.Result.Images) == 0 {
 		return
@@ -367,6 +372,7 @@ func (t *runtimeToolExecutor) appendImageInjection(call model.ToolCall, result *
 		ContentBlocks: blocks,
 		Metadata: map[string]any{
 			metadataTimestamp: time.Now().UnixMilli(),
+			metadataSynthetic: true,
 			"kind":            "tool_image",
 			"tool":            call.Name,
 		},
