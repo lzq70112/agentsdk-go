@@ -21,7 +21,7 @@ import (
 
 // v2.1 feature demonstration suite.
 // Covers: token budget, diminishing returns, tool concurrency, output limits,
-// micro-compaction, stop reinjection, max-tokens escalation, stream stall,
+// micro-compaction, stop reinjection, stream stall,
 // deferred tools, system prompt builder, and async subagents.
 
 var demoFatal = log.Fatal

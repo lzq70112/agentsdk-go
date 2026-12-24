@@ -3048,8 +3048,8 @@ func TestSubagentTool_CompletionHandlerFiresOnFailure(t *testing.T) {
 	}
 }
 
-// fixedStopModel 每次调用都返回相同 content+stop_reason：用于测试"升档重试
-// 反复发生但每次仍撞输出上限"的场景（reasoning 模型面对整批大生成的极端形态）。
+// fixedStopModel 每次调用都返回相同 content+stop_reason：用于测试"撞输出上限
+// 仍空收尾"的场景（reasoning 模型面对整批大生成的极端形态）。
 type fixedStopModel struct {
 	calls   int
 	content string
@@ -3071,8 +3071,8 @@ func (m *fixedStopModel) CompleteStream(_ context.Context, _ model.Request, cb m
 // TestSubagentTool_EmptyOutputTruncationFailsDispatch 验证意图：reasoning 模型
 // （思考与输出共享单次 max_tokens）面对整批大生成时会把预算烧在思考流上，子 agent
 // 收尾时无文本无工具调用，Run 不报错、仓库零改动，父回合却收到"成功+空报告"
-// （空转假成功）。完整链路应为：升档重试（0→8192→16384→32768，MaxAttempts=3）
-// 每次仍截断 → runLoop 返回最终截断响应 → dispatch 把"输出预算耗尽 + 空输出"
+// （空转假成功）。完整链路应为：单次调用撞输出上限截断（SDK 不再自动升档重试，
+// 输出预算归宿主管理）→ runLoop 返回截断响应 → dispatch 把"输出预算耗尽 + 空输出"
 // 判为失败，让父回合可感知、可重试；若业务语义变化（例如允许子 agent 静默完成），
 // 这条测试应当挂起提示重新审视。
 func TestSubagentTool_EmptyOutputTruncationFailsDispatch(t *testing.T) {
@@ -3114,9 +3114,9 @@ func TestSubagentTool_EmptyOutputTruncationFailsDispatch(t *testing.T) {
 	if !strings.Contains(res.Output, "输出被截断") {
 		t.Fatalf("result should mention truncation, got: %s", res.Output)
 	}
-	// 升档重试链：0 起步 + 3 次升档尝试 = 共 4 次模型调用，全部截断。
-	if mm.calls != 4 {
-		t.Fatalf("expected 4 model calls (initial + 3 escalations), got %d", mm.calls)
+	// 无升档重试：单次模型调用即返回截断响应。
+	if mm.calls != 1 {
+		t.Fatalf("expected 1 model call, got %d", mm.calls)
 	}
 	if captured.Err == nil {
 		t.Fatal("SubagentCompletion.Err = nil, want truncation error")
@@ -3127,7 +3127,7 @@ func TestSubagentTool_EmptyOutputTruncationFailsDispatch(t *testing.T) {
 }
 
 // TestSubagentTool_TruncatedButNonEmptyOutputNotFailed 验证对照语义：末轮虽撞输出
-// 上限（升档重试后仍截断）、但有文本产出时不得判失败——工作可能已完成，只是总结
+// 上限、但有文本产出时不得判失败——工作可能已完成，只是总结
 // 被截断；SDK 只透传 stop_reason 供宿主自行判断，避免误伤已完成的任务。
 func TestSubagentTool_TruncatedButNonEmptyOutputNotFailed(t *testing.T) {
 	t.Parallel()

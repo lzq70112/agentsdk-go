@@ -13,8 +13,6 @@ import (
 
 var ErrStreamStall = errors.New("api: streaming stall detected")
 
-const defaultMaxTokensEscalationBase = 8192
-
 type streamOutcome struct {
 	resp *model.Response
 	err  error
@@ -28,9 +26,7 @@ func (rt *Runtime) completeWithRecovery(ctx context.Context, mdl model.Model, re
 		return nil, errors.New("api: model is nil")
 	}
 
-	escalation := rt.opts.MaxTokensEscalation.withDefaults()
 	reactiveRetried := false
-	escalationAttempts := 0
 
 	for {
 		resp, err := rt.completeOnce(ctx, mdl, req, tracer, agentSpan, normalized)
@@ -49,16 +45,7 @@ func (rt *Runtime) completeWithRecovery(ctx context.Context, mdl model.Model, re
 			}
 			return nil, err
 		}
-		if !shouldEscalateMaxTokens(resp, escalation, escalationAttempts) {
-			return resp, nil
-		}
-
-		nextMaxTokens := nextEscalatedMaxTokens(req.MaxTokens, escalation.Ceiling)
-		if nextMaxTokens <= 0 || nextMaxTokens == req.MaxTokens {
-			return resp, nil
-		}
-		req.MaxTokens = nextMaxTokens
-		escalationAttempts++
+		return resp, nil
 	}
 }
 
@@ -255,36 +242,6 @@ func isOutputLimitStopReason(reason string) bool {
 		return true
 	}
 	return false
-}
-
-func shouldEscalateMaxTokens(resp *model.Response, cfg MaxTokensEscalationConfig, attempts int) bool {
-	if resp == nil || !cfg.Enabled || attempts >= cfg.MaxAttempts {
-		return false
-	}
-	return isOutputLimitStopReason(resp.StopReason)
-}
-
-func nextEscalatedMaxTokens(current, ceiling int) int {
-	if ceiling <= 0 {
-		ceiling = defaultEscalationCeiling
-	}
-	if current <= 0 {
-		if defaultMaxTokensEscalationBase > ceiling {
-			return ceiling
-		}
-		return defaultMaxTokensEscalationBase
-	}
-	next := current * 2
-	if next < defaultMaxTokensEscalationBase {
-		next = defaultMaxTokensEscalationBase
-	}
-	if next > ceiling {
-		next = ceiling
-	}
-	if next <= current {
-		return current
-	}
-	return next
 }
 
 func (s streamOutcome) String() string {

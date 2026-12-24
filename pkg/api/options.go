@@ -46,8 +46,6 @@ const (
 	defaultMaxSessions                     = 1000
 	defaultStopReinjectionLimit            = 3
 	defaultStreamStallTimeout              = 60 * time.Second
-	defaultEscalationAttempts              = 3
-	defaultEscalationCeiling               = 65536
 )
 
 type ModelTier string
@@ -193,26 +191,6 @@ func (c StreamStallConfig) withDefaults() StreamStallConfig {
 	return cfg
 }
 
-type MaxTokensEscalationConfig struct {
-	Enabled     bool `json:"enabled"`
-	MaxAttempts int  `json:"max_attempts"`
-	Ceiling     int  `json:"ceiling"`
-}
-
-func (c MaxTokensEscalationConfig) withDefaults() MaxTokensEscalationConfig {
-	cfg := c
-	if cfg.MaxAttempts <= 0 {
-		cfg.MaxAttempts = defaultEscalationAttempts
-	}
-	if cfg.Ceiling <= 0 {
-		cfg.Ceiling = defaultEscalationCeiling
-	}
-	if !cfg.Enabled && c.MaxAttempts <= 0 && c.Ceiling <= 0 {
-		cfg.Enabled = true
-	}
-	return cfg
-}
-
 type SkillRegistration struct {
 	Definition skills.Definition
 	Handler    skills.Handler
@@ -341,7 +319,6 @@ type Options struct {
 	ToolConcurrency        int
 	StopReinjectionLimit   int
 	StreamStall            StreamStallConfig
-	MaxTokensEscalation    MaxTokensEscalationConfig
 	MaxSessions            int
 	MaxConcurrentSubagents int
 	HistoryLoader          func(sessionID string) ([]message.Message, error) // restores persisted session history
@@ -646,7 +623,6 @@ func (o Options) withDefaults() Options {
 		o.StopReinjectionLimit = defaultStopReinjectionLimit
 	}
 	o.StreamStall = o.StreamStall.withDefaults()
-	o.MaxTokensEscalation = o.MaxTokensEscalation.withDefaults()
 	if o.Memory == nil {
 		// 宿主未配置 Memory：派生默认目录保持一期"默认启用"语义，但标记
 		// autoDerived——后台抽取不在默认派生配置上运行（见 MemoryOptions）。
