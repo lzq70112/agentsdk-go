@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -137,9 +136,13 @@ type memoryRuntime struct {
 	extractor *memoryExtractor
 	dreamer   *memoryDreamer
 
-	// writeObserved 防双写标志：主对话自游标以来有成功的记忆目录写入
-	// （工具执行器置位，回合结束抽取时消费清零）。
-	writeObserved atomic.Bool
+	// writeObservedMu/writeObserved 是防双写标志的按会话存储：某会话主对话自
+	// 游标以来有成功的记忆目录写入（工具执行器按会话置位，该会话回合结束抽取
+	// 时消费清零）。共享桶下多会话同桶，标志必须按会话隔离——runtime 级单标志
+	// 会让 A 会话的写记忆错误压制 B 会话的抽取（B 该批消息整批丢失）；跨会话
+	// 的内容重复由抽取子代理的既有记忆清单（buildMemoryManifest）兜底。
+	writeObservedMu sync.Mutex
+	writeObserved   map[string]struct{}
 
 	// recallMu/recallJob 是 llmSelector 异步召回的单槽任务：beginMemoryRecall
 	// 放入，consumeMemoryRecall 在首次模型调用前 try-consume。
@@ -157,6 +160,28 @@ type memoryRuntime struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+// markMemoryWriteObserved 置位指定会话的防双写标志（map 懒初始化，零值可用）。
+func (m *memoryRuntime) markMemoryWriteObserved(sessionID string) {
+	m.writeObservedMu.Lock()
+	defer m.writeObservedMu.Unlock()
+	if m.writeObserved == nil {
+		m.writeObserved = map[string]struct{}{}
+	}
+	m.writeObserved[sessionID] = struct{}{}
+}
+
+// consumeMemoryWriteObserved 消费并清零指定会话的防双写标志，返回该会话是否
+// 置位过。只动本会话的条目，其他会话的置位不受影响。
+func (m *memoryRuntime) consumeMemoryWriteObserved(sessionID string) bool {
+	m.writeObservedMu.Lock()
+	defer m.writeObservedMu.Unlock()
+	if _, ok := m.writeObserved[sessionID]; !ok {
+		return false
+	}
+	delete(m.writeObserved, sessionID)
+	return true
 }
 
 // memoryRecallReuseTurns 是一次 LLM 召回选择结果在同会话内的沿用回合数（含

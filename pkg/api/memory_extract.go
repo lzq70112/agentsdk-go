@@ -62,8 +62,9 @@ func memoryExtractToolWhitelist() []string {
 }
 
 // memoryExtractor 在回合正常结束后用后台子代理抽取记忆（spec §7.1）：
-// 全局并发 1，抽取进行中又来新回合则记 pending、完成后自动补跑一轮；
-// 抽取失败只 warn，绝不影响主回合。
+// 全局并发 1，抽取进行中又有会话回合结束则把该会话登记进待抽取集合，当前
+// 一轮完成后逐个补跑（每个登记过的会话必得一轮）；抽取失败只 warn，绝不
+// 影响主回合。
 type memoryExtractor struct {
 	rt *Runtime
 
@@ -77,7 +78,11 @@ type memoryExtractor struct {
 
 	mu      sync.Mutex
 	running bool
-	pending bool
+	// pending 是抽取进行中登记的待抽取会话集合（mu 保护）：登记发生在该会话
+	// 自身回合结束时刻，run 消化集合保证每个登记过的会话都以自己的 sessionID
+	// 获得一次抽取（旧实现单 bool 丢 sessionID，共享桶下会互相顶掉抽取窗口），
+	// 集合清空即停。
+	pending map[string]struct{}
 }
 
 // memoryStateFileNameFor 返回会话专属游标文件名。
@@ -165,8 +170,8 @@ func (e *memoryExtractor) saveCursorErr(sessionID string, count int) error {
 	return nil
 }
 
-// start 登记一次抽取请求：空闲则起后台 goroutine；进行中则置 pending，
-// 当前一轮完成后自动补跑。
+// start 登记一次抽取请求：空闲则起后台 goroutine；进行中则把 sessionID 登记
+// 进待抽取集合，当前一轮完成后逐个补跑。
 func (e *memoryExtractor) start(sessionID string) {
 	if e == nil || strings.TrimSpace(sessionID) == "" {
 		return
@@ -174,7 +179,10 @@ func (e *memoryExtractor) start(sessionID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.running {
-		e.pending = true
+		if e.pending == nil {
+			e.pending = make(map[string]struct{})
+		}
+		e.pending[sessionID] = struct{}{}
 		return
 	}
 	e.running = true
@@ -182,14 +190,16 @@ func (e *memoryExtractor) start(sessionID string) {
 	go e.run(sessionID)
 }
 
-// run 串行消费抽取请求：每轮结束后若 pending 置位则补跑一轮。
+// run 串行消费抽取请求：每轮结束后消化待抽取集合——集合中每个登记过的会话
+// 无条件各获一轮（登记发生在其自身回合结束时刻，与上一轮有无新内容无关），
+// 集合清空即停。
 func (e *memoryExtractor) run(sessionID string) {
 	defer e.wg.Done()
+	current := sessionID
 	for {
-		cont := e.once(sessionID)
+		e.once(current)
 		e.mu.Lock()
-		again := cont && e.pending
-		e.pending = false
+		next, again := e.takePendingLocked()
 		if !again {
 			e.running = false
 		}
@@ -200,19 +210,33 @@ func (e *memoryExtractor) run(sessionID string) {
 		if err := e.ctx.Err(); err != nil {
 			return
 		}
+		current = next
 	}
 }
 
+// takePendingLocked 弹出待抽取集合中的一个会话（mu 持有下调用），集合空返回
+// false。同一会话重复登记去重为一轮——登记语义是「该会话有一批未抽取的新消
+// 息」，一轮抽取消化其全部增量。
+func (e *memoryExtractor) takePendingLocked() (string, bool) {
+	for id := range e.pending {
+		delete(e.pending, id)
+		return id, true
+	}
+	return "", false
+}
+
 // extractOnce 执行一轮抽取：计算新增消息 → 起子代理跑 extract 提示词 →
-// 推进游标。返回 false 表示无新内容（不触发 pending 补跑）。
+// 推进游标。返回 true 表示本轮已处理（含防双写跳过），false 表示无新内容。
 func (e *memoryExtractor) extractOnce(sessionID string) bool {
 	rt := e.rt
 	if rt == nil || rt.memory == nil {
 		return false
 	}
-	// 防双写（comate memory_extract.py 同款）：游标以来主对话已有成功的记忆
-	// 目录写入 → 本轮跳过（标志消费清零，游标推进，避免重复考虑同一批消息）。
-	if rt.memory.writeObserved.Swap(false) {
+	// 防双写（comate memory_extract.py 同款）：本会话自游标以来主对话已有成功
+	// 的记忆目录写入 → 本轮跳过（标志消费清零，游标推进，避免重复考虑同一批
+	// 消息）。标志按会话隔离，只消费本会话的置位——其他会话的写记忆不压制本
+	// 轮抽取（共享桶下跨会话内容重复由 buildMemoryManifest 内容级去重兜底）。
+	if rt.memory.consumeMemoryWriteObserved(sessionID) {
 		runtimeLogger.printf("[api:memory-extract] session=%s skip: main conversation wrote memory this cycle", sessionID)
 		if history, ok := rt.SessionHistory(sessionID); ok {
 			e.saveCursor(sessionID, len(history))
@@ -381,8 +405,9 @@ func (rt *Runtime) maybeStartMemoryExtraction(sessionID, prompt string) {
 	rt.maybeStartMemoryDream(sessionID)
 }
 
-// noteSuccessfulMemoryWrite 由工具执行器在 write/edit 成功执行后调用：
-// 目标落在记忆目录内置位防双写标志（回合结束抽取时消费）。PerSession 模式下
+// noteSuccessfulMemoryWrite 由工具执行器在 write/edit 成功执行后调用：目标落
+// 在记忆目录内则按当前会话置位防双写标志（该会话回合结束抽取时消费）。
+// PerSession 模式下
 // 只有落进当前会话桶的写入才算数——主对话写错位置（如桶根，PerSession 召回
 // 扫不到）时不能压制抽取，由抽取子代理把内容正确落进会话桶兜底。
 func (m *memoryRuntime) noteSuccessfulMemoryWrite(toolName string, params map[string]any, sessionID string) {
@@ -403,7 +428,7 @@ func (m *memoryRuntime) noteSuccessfulMemoryWrite(toolName string, params map[st
 		dir = m.store.sessionBucketDir(sessionID)
 	}
 	if withinDir(dir, target) {
-		m.writeObserved.Store(true)
+		m.markMemoryWriteObserved(sessionID)
 	}
 }
 

@@ -284,21 +284,20 @@ func TestMemoryWriteNoteSessionScoped(t *testing.T) {
 		"file_path": filepath.Join(bucket, "user_role.md"),
 		"content":   "x",
 	}, "dingtalk:user:1001")
-	if !m.writeObserved.Load() {
+	if !m.consumeMemoryWriteObserved("dingtalk:user:1001") {
 		t.Fatal("write into the session bucket must set writeObserved")
 	}
 
 	// 写进桶根（PerSession 召回扫不到的搁浅位置）：不置位，抽取兜底仍会跑。
-	m.writeObserved.Store(false)
 	m.noteSuccessfulMemoryWrite("write", map[string]any{
 		"file_path": filepath.Join(dir, "stranded.md"),
 		"content":   "x",
 	}, "dingtalk:user:1001")
-	if m.writeObserved.Load() {
+	if m.consumeMemoryWriteObserved("dingtalk:user:1001") {
 		t.Fatal("write outside the session bucket must not set writeObserved in PerSession mode")
 	}
 
-	// 全局桶模式：桶根写入照旧置位（历史行为不变）。
+	// 全局桶模式：桶根写入照旧置位（写入会话自身的防双写语义不变）。
 	global := &memoryRuntime{
 		cfg:   MemoryOptions{Dir: dir},
 		store: &memoryStore{autoDir: dir},
@@ -308,7 +307,7 @@ func TestMemoryWriteNoteSessionScoped(t *testing.T) {
 		"file_path": filepath.Join(dir, "legacy.md"),
 		"content":   "x",
 	}, "dingtalk:user:1001")
-	if !global.writeObserved.Load() {
+	if !global.consumeMemoryWriteObserved("dingtalk:user:1001") {
 		t.Fatal("global mode root write must still set writeObserved")
 	}
 }

@@ -240,6 +240,55 @@ func TestMemoryExtractPendingMerge(t *testing.T) {
 	}
 }
 
+// TestMemoryExtractPendingPreservesSessionID 验证待抽取会话集合语义：抽取进行
+// 中其他会话回合结束触发 start，登记的是该会话自身的 sessionID——当前一轮完
+// 成后逐个消化集合，每个登记过的会话都以自己的 ID 获得一次抽取，且不被上一
+// 轮「无新内容（cont=false）」门控吞掉（旧实现单 bool 丢 sessionID，补跑只会
+// 用启动会话的 ID 重跑，B 的抽取被顶掉延迟到其下个回合末）。
+func TestMemoryExtractPendingPreservesSessionID(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		firstReturn bool // 首轮 once 的返回值：true=有新内容，false=无新内容
+	}{
+		{name: "prior round has new content", firstReturn: true},
+		{name: "prior round has no new content", firstReturn: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &Runtime{memory: newTestMemoryRuntime(t.TempDir())}
+			rt.memory.initExtractor(rt)
+			e := rt.memory.extractor
+
+			var mu sync.Mutex
+			var calls []string
+			release := make(chan struct{})
+			firstEntered := make(chan struct{})
+			e.once = func(sessionID string) bool {
+				mu.Lock()
+				calls = append(calls, sessionID)
+				first := len(calls) == 1
+				mu.Unlock()
+				if first {
+					close(firstEntered)
+					<-release // 首轮阻塞在抽取中，给 B 留出登记窗口
+				}
+				return tc.firstReturn
+			}
+
+			e.start("sess-a")
+			<-firstEntered // A 的抽取进行中（running）
+			e.start("sess-b")
+			close(release)
+			e.wg.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != 2 || calls[1] != "sess-b" {
+				t.Fatalf("pending session must be extracted with its own sessionID, calls=%v", calls)
+			}
+		})
+	}
+}
+
 // extractGateModel 只对抽取子代理的请求设闸，用于控制后台抽取的时序。
 type extractGateModel struct {
 	inner   *stubModel
@@ -434,6 +483,59 @@ func TestMemoryExtractSkipsWhenMainWroteMemory(t *testing.T) {
 	}
 	if len(mdl.requests) != 2 {
 		t.Fatalf("model calls = %d, want 2 (main turn only; extraction skipped)", len(mdl.requests))
+	}
+}
+
+// TestMemoryExtractSkipFlagPerSession 验证防双写标志按会话隔离：A 会话主对话
+// 写记忆只置位 A 自己的标志——B 会话回合末的抽取不被跨会话压制，必须真的跑
+// 抽取子代理把 B 的批次落成记忆（旧实现 runtime 级单标志会让 A 的写记忆吞掉
+// B 的整批抽取，游标照推即丢失）；写记忆会话自身的防双写跳过语义保持不变。
+func TestMemoryExtractSkipFlagPerSession(t *testing.T) {
+	memDir := t.TempDir()
+	root := newClaudeProject(t)
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", Content: "B 会话回合回复"}}, // B 主回合（scheduled 前缀，不自动抽取）
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{
+			writeMemoryToolCall(filepath.Join(memDir, "mem_b.md"),
+				"---\nname: memb\ndescription: B 会话批次记忆\ntype: project\n---\n\nB 批次内容"),
+		}}},
+		{Message: model.Message{Role: "assistant", Content: "已保存"}}, // 抽取子代理收尾
+	}}
+	rt, err := New(context.Background(), Options{
+		ProjectRoot: root,
+		Model:       mdl,
+		Memory:      &MemoryOptions{Dir: memDir},
+	})
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	// B 会话先跑一个 scheduled 回合攒历史（scheduled 前缀不触发自动抽取，
+	// 抽取时点完全由测试控制）。
+	if _, err := rt.Run(context.Background(), Request{Prompt: scheduledFirePrefix + "B 会话内容", SessionID: "sess-b"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// A 会话主对话成功写进记忆目录：按会话置位防双写标志。
+	rt.memory.noteSuccessfulMemoryWrite("write", map[string]any{
+		"file_path": filepath.Join(memDir, "a_note.md"),
+		"content":   "x",
+	}, "sess-a")
+
+	// B 会话回合末的抽取：不得被 A 的写记忆压制（旧实现此处消费 runtime 级
+	// 标志走 skip 分支：无子代理调用、无记忆文件落盘）。
+	rt.memory.extractor.extractOnce("sess-b")
+
+	if _, err := os.Stat(filepath.Join(memDir, "mem_b.md")); err != nil {
+		t.Fatalf("session B's extraction must not be suppressed by session A's memory write: %v", err)
+	}
+	if state := readMemoryCursor(t, memDir, "sess-b"); state.LastCursorMessageID != 2 {
+		t.Fatalf("session B cursor = %d, want 2 (user + assistant)", state.LastCursorMessageID)
+	}
+
+	// 对照组：写记忆会话自身的抽取照旧被防双写跳过（skip 分支返回 true）。
+	if !rt.memory.extractor.extractOnce("sess-a") {
+		t.Fatal("writer session's own extraction must still be skipped (skip returns true)")
 	}
 }
 
