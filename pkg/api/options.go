@@ -333,6 +333,14 @@ type Options struct {
 	// 直接不可见，而非调用后报错。只影响模型可见性，不影响工具注册与执行；
 	// nil 表示不过滤。随 buildSubOptions 继承给子 runtime。
 	ToolFilter func(ctx context.Context, defs []model.ToolDefinition) []model.ToolDefinition
+
+	// SessionToolGate 按会话身份拒绝工具执行的宿主回调（会话工具门卫）：
+	// 在权限 deny 评估点旁、PreToolUse 之前调用，命中即把拒绝原因落成
+	// tool result 回给模型（回合不中断，模型读到原因自我纠正），与权限拒绝
+	// 同一落点。典型用途：宿主内某类会话物理断手——工具保留在下发列表
+	// （工具面跨会话一致，KV 前缀不分叉），仅执行层按会话拒调。
+	// 返回 nil 放行；缺省 nil 时零行为变化。
+	SessionToolGate func(sessionID, toolName string) error
 	MCPServers []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时

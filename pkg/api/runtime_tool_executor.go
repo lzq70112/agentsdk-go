@@ -103,6 +103,9 @@ type runtimeToolExecutor struct {
 	// deny 是 settings permissions.deny 编译后的规则（nil = 未配置），
 	// 在 hooks 之前评估，命中即拒。
 	deny []denyRule
+	// toolGate 是宿主会话工具门卫回调（nil = 未装配）：deny 评估点旁按会话
+	// 身份拒调，命中走 deniedCallResult。
+	toolGate func(sessionID, toolName string) error
 	// memoryWrites 是 auto memory 的防双写记账（Memory 禁用时为 nil）：
 	// write/edit 成功落记忆目录时置位，回合结束抽取时消费。
 	memoryWrites *memoryRuntime
@@ -222,6 +225,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 溯源补写在 PreToolUse 内从 ctx 解析当前会话，晚注入会让主对话自写记忆
 	// 时解析不到 ID、溯源键丢失。
 	ctx = WithToolSessionID(ctx, t.sessionID)
+	// 会话工具门卫：宿主按会话身份拒调，与 deny 同在 hooks 之前评估——被拒
+	// 的调用不应触发 hook 副作用；命中走 deniedCallResult。
+	if t.toolGate != nil {
+		if gateErr := t.toolGate(t.sessionID, call.Name); gateErr != nil {
+			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, gateErr))
+		}
+	}
 	var (
 		params map[string]any
 		preErr error

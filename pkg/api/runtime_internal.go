@@ -140,6 +140,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deferred:  rt.deferred,
 		questions: rt.questions,
 		deny:      rt.opts.permissionDeny,
+		toolGate:  rt.opts.SessionToolGate,
 		fileState: rt.fileStates.forSession(prep.normalized.SessionID),
 	}
 	// 激活状态投影重建：权威状态在会话历史（激活消息），每轮 Run 首轮模型
