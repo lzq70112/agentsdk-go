@@ -60,11 +60,17 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 					toolbuiltin.NewBashJobStopTool(bash))
 				continue
 			}
-			// memory_review 依赖 Memory 配置（桶目录解析闭包由 New() 构造），
-			// 未配置时不在 factories 里，这里跳过注册。
+			// memory_review/memory_save 依赖 Memory 配置（桶目录解析闭包由
+			// New() 构造），未配置时不在 factories 里，这里跳过注册。
 			if canonicalToolName(name) == toolbuiltin.MemoryReviewToolName {
 				if opts.memoryBucketDir != nil {
 					tools = append(tools, toolbuiltin.NewMemoryReviewTool(opts.memoryBucketDir))
+				}
+				continue
+			}
+			if canonicalToolName(name) == toolbuiltin.MemorySaveToolName {
+				if opts.memoryBucketDir != nil {
+					tools = append(tools, toolbuiltin.NewMemorySaveTool(opts.memoryBucketDir))
 				}
 				continue
 			}
@@ -232,7 +238,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {
