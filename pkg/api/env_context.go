@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
 
 // envProbeTimeout 是单个环境探测命令的上限。环境探测是尽力而为的：任何
@@ -132,6 +134,7 @@ func runProbe(dir, name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), envProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	sysproc.HideConsole(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}

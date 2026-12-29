@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
 
 // maxZipBytes caps a downloaded plugin archive to keep a bad URL from
@@ -34,7 +36,9 @@ func AddMarketplace(root, url string) (MarketplaceManifest, error) {
 	}
 	provisional := filepath.Join(root, "marketplaces", "tmp-"+hashShort(url))
 	defer os.RemoveAll(provisional)
-	if out, err := exec.Command("git", "clone", "--depth", "1", url, provisional).CombinedOutput(); err != nil {
+	cloneCmd := exec.Command("git", "clone", "--depth", "1", url, provisional)
+	sysproc.HideConsole(cloneCmd)
+	if out, err := cloneCmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(provisional)
 		return MarketplaceManifest{}, fmt.Errorf("plugin: git clone %s: %w: %s", url, err, strings.TrimSpace(string(out)))
 	}
@@ -235,11 +239,15 @@ func installGitSource(root, mpName string, entry MarketplacePlugin) (InstalledEn
 		args = append(args, "--depth", "1")
 	}
 	args = append(args, s.URL, tmp)
-	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+	cloneCmd := exec.Command("git", args...)
+	sysproc.HideConsole(cloneCmd)
+	if out, err := cloneCmd.CombinedOutput(); err != nil {
 		return InstalledEntry{}, fmt.Errorf("plugin: git clone %s: %w: %s", s.URL, err, strings.TrimSpace(string(out)))
 	}
 	if pin != "" {
-		if out, err := exec.Command("git", "-C", tmp, "checkout", pin).CombinedOutput(); err != nil {
+		checkoutCmd := exec.Command("git", "-C", tmp, "checkout", pin)
+		sysproc.HideConsole(checkoutCmd)
+		if out, err := checkoutCmd.CombinedOutput(); err != nil {
 			return InstalledEntry{}, fmt.Errorf("plugin: checkout %s: %w: %s", pin, err, strings.TrimSpace(string(out)))
 		}
 	}

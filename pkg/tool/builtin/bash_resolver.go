@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
 
 // bash 解析三段式：候选枚举 → 探活验证 → 进程级缓存。核心原则：PATH 命中
@@ -212,7 +214,9 @@ func runBashProbe(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bashProbeTimeout)
 	defer cancel()
 	script := bashProbeScript()
-	out, err := exec.CommandContext(ctx, path, "-c", script).CombinedOutput()
+	probe := exec.CommandContext(ctx, path, "-c", script)
+	sysproc.HideConsole(probe)
+	out, err := probe.CombinedOutput()
 	if err != nil {
 		return string(out), err
 	}

@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
 
 // bashKillTreeBudget taskkill 整树终止的执行预算。cmd.Cancel 钩子被 Go
@@ -17,9 +19,13 @@ import (
 // 进程强杀（TerminateProcess 系统调用不会挂住），保证 Cancel 有界返回。
 const bashKillTreeBudget = 2 * time.Second
 
-// bashConfigureProcessGroup Windows 无进程组等价物；整树终止由
-// taskkill /T 完成，无需额外 spawn 配置。
-func bashConfigureProcessGroup(cmd *exec.Cmd) {}
+// bashConfigureProcessGroup Windows spawn 配置：①隐藏控制台——宿主可能是
+// windowsgui 子系统（自身无控制台），bash 会各自弹出黑色控制台窗口（生产实证：
+// charger 桌面壳化后 agent 每跑一次 bash 弹一个 bash.exe 黑框）；②无进程组
+// 等价物，整树终止由 taskkill /T 完成，无需额外 spawn 配置。
+func bashConfigureProcessGroup(cmd *exec.Cmd) {
+	sysproc.HideConsole(cmd)
+}
 
 // bashKillProcessTree taskkill /T /F 强杀整棵进程树。控制台进程对软关闭
 // （WM_CLOSE）基本无响应，不做两阶段，直接强杀（对齐 zcode 的 Windows 路径）。
@@ -31,6 +37,7 @@ func bashKillProcessTree(p *os.Process) error {
 	ctx, cancel := context.WithTimeout(context.Background(), bashKillTreeBudget)
 	defer cancel()
 	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid))
+	sysproc.HideConsole(kill)
 	err := kill.Run()
 	if err == nil {
 		return nil

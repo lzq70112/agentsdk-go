@@ -9,6 +9,8 @@ import (
 	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
 
 type (
@@ -293,6 +295,9 @@ func buildStdioTransport(ctx context.Context, cmdSpec string) (Transport, error)
 		return nil, fmt.Errorf("mcp stdio command is empty")
 	}
 	command := exec.Command(parts[0], parts[1:]...) // #nosec G204
+	// windowsgui 宿主（无控制台可继承）下 console 型 MCP server 会各自弹黑框
+	// （生产实证：charger 桌面壳化后 cua-driver 等 stdio server 启动即弹窗）。
+	sysproc.HideConsole(command)
 	return &CommandTransport{Command: command}, nil
 }
 
