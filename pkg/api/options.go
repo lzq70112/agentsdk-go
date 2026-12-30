@@ -287,10 +287,11 @@ func (fn ModelFactoryFunc) Model(ctx context.Context) (model.Model, error) {
 
 // 压缩归档触发方式：CompactTriggerThreshold 为水位达到阈值触发的主动压缩，
 // CompactTriggerReactive 为 prompt-too-long 触发的反应式压缩（含自动压缩未
-// 配置时的兜底路径）。
+// 配置时的兜底路径），CompactTriggerManual 为宿主 /compact 手动命令触发（票 13）。
 const (
 	CompactTriggerThreshold = "threshold"
 	CompactTriggerReactive  = "reactive"
+	CompactTriggerManual    = "manual"
 )
 
 // CompactArchive 是压缩归档回调的载荷：一次压缩提交后，被替换出内存历史的

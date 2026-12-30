@@ -363,6 +363,95 @@ func (r *Registry) ListMCPServers() []MCPServerInfo {
 	return result
 }
 
+// MCPPromptCommandEntry 描述一个已注册的 MCP prompt 能力面工具（宿主命令化
+// 的数据源，票 13）。
+type MCPPromptCommandEntry struct {
+	Server      string
+	Prompt      string
+	Description string
+	Arguments   []string
+	ToolName    string
+}
+
+// MCPPromptCommands 返回当前注册表里全部 prompt__* 能力面工具的清单快照
+// （server 名排序）。能力面工具的名字固定为 prompt__<server>__<name>（或无
+// server 名前缀时 prompt__<name>），据此从工具名反解与 Description/Schema
+// 补全条目。会话侧 schema 参数名从工具 Schema().Properties 提取。
+func (r *Registry) MCPPromptCommands() []MCPPromptCommandEntry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	entries := make([]MCPPromptCommandEntry, 0, len(r.mcpSessions))
+	for _, info := range r.mcpSessions {
+		if info == nil || info.session == nil || len(info.capToolNames) == 0 {
+			continue
+		}
+		for name := range info.capToolNames {
+			if !strings.HasPrefix(name, "prompt__") {
+				continue
+			}
+			t := r.tools[name]
+			if t == nil {
+				continue
+			}
+			rest := strings.TrimPrefix(name, "prompt__")
+			server := info.serverName
+			prompt := rest
+			if prefix := server + "__"; prefix != "" && strings.HasPrefix(rest, prefix) {
+				prompt = strings.TrimPrefix(rest, prefix)
+			}
+			var args []string
+			if s := t.Schema(); s != nil {
+				for k := range s.Properties {
+					args = append(args, k)
+				}
+			}
+			sort.Strings(args)
+			entries = append(entries, MCPPromptCommandEntry{
+				Server:      server,
+				Prompt:      prompt,
+				Description: t.Description(),
+				Arguments:   args,
+				ToolName:    name,
+			})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Server != entries[j].Server {
+			return entries[i].Server < entries[j].Server
+		}
+		return entries[i].Prompt < entries[j].Prompt
+	})
+	return entries
+}
+
+// MCPServerToolNames returns the registered tool names (regular + capability)
+// belonging to the MCP server identified by serverID. Used by the api layer to
+// converge session-level state (deferred activation sets) when a server is
+// dynamically removed at runtime. Unknown serverID returns nil.
+func (r *Registry) MCPServerToolNames(serverID string) []string {
+	serverID = strings.TrimSpace(serverID)
+	if serverID == "" || r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, info := range r.mcpSessions {
+		if info == nil || info.serverID != serverID {
+			continue
+		}
+		names := make([]string, 0, len(info.toolNames)+len(info.capToolNames))
+		for name := range info.toolNames {
+			names = append(names, name)
+		}
+		for name := range info.capToolNames {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return names
+	}
+	return nil
+}
+
 // RemoveMCPServer disconnects and removes an MCP server by its serverID
 // (the spec/path used during registration). All tools belonging to this
 // server are also removed from the registry. The session is closed outside
