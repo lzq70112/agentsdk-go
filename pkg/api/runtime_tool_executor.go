@@ -79,7 +79,7 @@ func TurnModelNameFromContext(ctx context.Context) string {
 // WithToolSessionID injects the current session id into the context so that
 // custom tools (e.g. a subagent tool) can retrieve it via ToolSessionIDFromContext.
 // 票 08：底座换 tool.WithSessionID 的共享 key 类型——builtin 工具侧
-//（SessionWorkdirOverrides.BaseDir）经 tool.SessionIDFromContext 读同一值，
+// （SessionWorkdirOverrides.BaseDir）经 tool.SessionIDFromContext 读同一值，
 // 两端 key 类型一致才能跨包取到。
 func WithToolSessionID(ctx context.Context, sessionID string) context.Context {
 	return tool.WithSessionID(ctx, sessionID)
@@ -111,6 +111,10 @@ type runtimeToolExecutor struct {
 	// sessionSandbox 是会话沙箱策略门卫回调（长线票子票 B，nil = 未装配）：
 	// deny 之后、mode 之前按会话绑定环境资源的 pin 版本沙箱策略收紧。
 	sessionSandbox SessionSandboxPolicyResolver
+	// skillGate 是会话 skill 放行清单回调（长线票子票 A，nil = 未装配）：
+	// 具体技能清单判定在 skill 执行入口（executeSkillWithGate）评估，
+	// 清单外技能拒绝走 ErrToolUseDenied 落 tool result。
+	skillGate SessionSkillGateResolver
 	// memoryWrites 是 auto memory 的防双写记账（Memory 禁用时为 nil）：
 	// write/edit 成功落记忆目录时置位，回合结束抽取时消费。
 	memoryWrites *memoryRuntime
@@ -263,7 +267,7 @@ func (t *runtimeToolExecutor) isAllowed(ctx context.Context, name string) bool {
 	}
 	reqAllowed := len(t.allow) == 0
 	if len(t.allow) > 0 {
-		_, reqAllowed = t.allow[canon]
+		reqAllowed = whitelistAllows(t.allow, canon)
 	}
 	subCtx, ok := subagents.FromContext(ctx)
 	if !ok || len(subCtx.ToolWhitelist) == 0 {
@@ -353,6 +357,24 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// deniedCallResult 通道（hook 副作用同样不触发）。
 	if sbErr := t.enforceSessionSandbox(call); sbErr != nil {
 		return deniedCallResult(sbErr)
+	}
+
+	// 会话 skill 清单（长线票子票 A）：skill 工具调用的 command 参数命中
+	// 会话绑定的 agent 资源 pin 版本放行清单才放行（deny 之后、mode 之前，
+	// 与会话沙箱门卫同落点；被拒的调用不触发 hook 副作用）。清单为 nil =
+	// 未绑定/未配置，零收窄；非 skill 工具不受此门卫影响（工具面收窄走
+	// ToolWhitelist 既有机制）。
+	if canon := canonicalToolName(call.Name); canon == skillToolName && t.skillGate != nil {
+		if allowed := t.skillGate(t.sessionID); len(allowed) > 0 {
+			name, _ := call.Arguments["command"].(string)
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name != "" {
+				if _, ok := allowed[name]; !ok {
+					return deniedCallResult(fmt.Errorf("%w: skill %q is not in the session skill allowlist (agent resource); allowed: %s",
+						ErrToolUseDenied, name, sortedKeys(allowed)))
+				}
+			}
+		}
 	}
 
 	// skill 执行期工具面收窄（票 01 剩余缺口）：deny 之后、mode 之前评估。

@@ -157,6 +157,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deny:            rt.opts.permissionDeny,
 		toolGate:        rt.opts.SessionToolGate,
 		sessionSandbox:  rt.opts.SessionSandboxPolicy,
+		skillGate:       rt.opts.SessionSkillGate,
 		fileState:       rt.fileStates.forSession(prep.normalized.SessionID),
 		checkpoints:     rt.checkpoints,
 		permMode:        rt.opts.permissionMode,
@@ -574,8 +575,16 @@ func (rt *Runtime) executeSkills(ctx context.Context, prompt string, activation 
 		return nil, prompt, nil
 	}
 	matches := rt.opts.skReg.Match(activation)
+	// 会话 skill 清单（子票 A）：绑定 agent 资源的会话只允许清单内技能自动
+	// 激活（nil = 未绑定，全量保留）。forced 清单同受约束（见下方统一过滤）。
+	var sessionSkillAllowed map[string]struct{}
+	if rt.opts.SessionSkillGate != nil {
+		sessionSkillAllowed = rt.opts.SessionSkillGate(req.SessionID)
+	}
+	matches = filterSkillMatches(matches, sessionSkillAllowed)
 	forced := orderedForcedSkills(rt.opts.skReg, req.ForceSkills)
 	matches = append(matches, forced...)
+	matches = filterSkillMatches(matches, sessionSkillAllowed)
 	if len(matches) == 0 {
 		return nil, prompt, nil
 	}

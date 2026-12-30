@@ -407,7 +407,17 @@ type Options struct {
 	// nil 函数或返回 nil = 该会话未绑定（零行为变化）。子 runtime 经
 	// BaseOptions 结构体拷贝天然继承（子 agent 与父会话同受环境策略约束）。
 	SessionSandboxPolicy SessionSandboxPolicyResolver
-	MCPServers           []string
+
+	// SessionSkillGate 按会话返回 skill 放行清单（长线票子票 A agent 资源
+	// skills 维度资源化）：宿主按会话绑定的 agent 资源 pin 版本返回清单，
+	// 在 skill 工具执行（executeSkillWithGate，清单外拒绝走 ErrToolUseDenied
+	// 落 tool result）与自动激活（executeSkills 的 Match 产物过滤）两层生效。
+	// skill 工具本身保留在工具列表（工具面收窄走 ToolWhitelist），skill
+	// 清单段保持全量（KV 前缀跨会话不分叉）。nil 函数或返回 nil = 该会话
+	// 未绑定（零收窄，回归红线）。子 runtime 经 BaseOptions 结构体拷贝
+	// 天然继承（子 agent 与父会话同受会话 skill 清单约束）。
+	SessionSkillGate SessionSkillGateResolver
+	MCPServers       []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时
 	// 跳过，并随 buildSubOptions 继承给子 runtime，保证宿主的禁用决定对主/子

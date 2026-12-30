@@ -42,7 +42,7 @@ func availableToolsFromList(tools []tool.Tool, whitelist map[string]struct{}, de
 		}
 		canon := canonicalToolName(name)
 		if len(whitelist) > 0 {
-			if _, ok := whitelist[canon]; !ok {
+			if !whitelistAllows(whitelist, canon) {
 				continue
 			}
 		}
