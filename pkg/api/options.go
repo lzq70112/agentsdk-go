@@ -22,6 +22,7 @@ import (
 	"github.com/lzq70112/agentsdk-go/pkg/runtime/subagents"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
+	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
 var (
@@ -528,6 +529,13 @@ type Options struct {
 	// checkpointWorkdir 是快照相对路径解析基准（= sandbox root），New()
 	// 内部设置。
 	checkpointWorkdir string
+
+	// SharedTaskStore 是可跨主/子 runtime 共享的任务清单（票 02 remaining-gaps）：
+	// 非 nil 时 Runtime 注册官方同名 TaskCreate/TaskGet/TaskUpdate/TaskList
+	// 四件套并绑定该 store——主 agent 与经 subagent 派发的子 agent 共用同一
+	// 份清单（buildSubOptions 继承同一指针），实现协调者派发与子线程回写。
+	// nil = 不注册四件套（既有 TodoWrite 型 task 工具行为不变）。
+	SharedTaskStore *toolbuiltin.SharedTaskStore
 
 	// ToolApprovalBridge 是工具调用审批回调（票 01 接口，票 02 实现通道）：
 	// 权限模式判定"需要审批"时调用；返回 approved=true 放行，false 或错误

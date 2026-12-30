@@ -110,6 +110,18 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				tools = append(tools, newEnterPlanModeTool(), newExitPlanModeTool())
 				continue
 			}
+			// Task 四件套（票 02 remaining-gaps）：宿主注入 SharedTaskStore 时
+			// 注册官方同名工具组，主/子 runtime 经同一 store 共享清单；未注入
+			// 时不注册（既有 task/TodoWrite 面不变）。
+			if canonicalToolName(name) == "taskcreate" && opts.SharedTaskStore != nil {
+				store := opts.SharedTaskStore
+				tools = append(tools,
+					toolbuiltin.NewTaskCreateTool(store),
+					toolbuiltin.NewTaskGetTool(store),
+					toolbuiltin.NewTaskUpdateTool(store),
+					toolbuiltin.NewTaskListTool(store))
+				continue
+			}
 			ctor := factories[name]
 			if ctor == nil {
 				continue
@@ -279,7 +291,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {
