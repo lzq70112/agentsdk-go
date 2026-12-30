@@ -624,6 +624,21 @@ func (rt *Runtime) ReloadAgentsMD() error {
 	if err != nil {
 		return fmt.Errorf("api: reload agents.md: %w", err)
 	}
+	// CLAUDE.md 家族（票 08）与 New() 的 loadAgentsMDCached 同口径并入：
+	// 祖先链上界同样取 ProjectRoot 的上一级（父目录层）。
+	claudeStop := ""
+	if root := strings.TrimSpace(rt.opts.ProjectRoot); root != "" {
+		if abs, aerr := filepath.Abs(root); aerr == nil {
+			claudeStop = filepath.Dir(abs)
+		} else {
+			claudeStop = filepath.Dir(filepath.Clean(root))
+		}
+	}
+	if claude, cerr := config.LoadClaudeMdFamilyRooted(rt.opts.ProjectRoot, claudeStop); cerr != nil {
+		runtimeLogger.warnf("claude.md family loader warning: %v", cerr)
+	} else if strings.TrimSpace(claude) != "" {
+		memory = strings.TrimSpace(claude + "\n\n" + strings.TrimSpace(memory))
+	}
 
 	if rt.opts.SystemPromptBuilder == nil {
 		rt.opts.SystemPromptBuilder = NewSystemPromptBuilder()

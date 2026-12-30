@@ -1,0 +1,35 @@
+# 实现笔记：full-parity（2026-12-30）— 票 08 CLAUDE.md 家族加载
+
+> 本文件为 Markdown 内容（.html 后缀沿票据约定），终稿。
+
+## 票 08：CLAUDE.md 家族加载（四层拼接/父目录/懒加载/@import）— 已完成
+
+### 落地面（SDK 仓）
+| 文件 | 内容 |
+|---|---|
+| `pkg/config/claude_md_family.go` | 家族发现（DiscoverClaudeMdFamily：managed → ~/.claude → 祖先链远→近 → .claude/CLAUDE.md → CLAUDE.local.md）+ 拼接（LoadClaudeMdFamily[Rooted]），@import 复用 agents_md.go 的 @include 展开器 |
+| `pkg/api/runtime_helpers.go` | loadAgentsMDCached 把家族内容并入 Memory 段（家族在前、AGENTS.md 在后），祖先链上界=ProjectRoot 上一级 |
+| `pkg/api/agent.go` | ReloadAgentsMD 同口径重建 |
+| `pkg/api/claude_md_lazy.go` | lazyClaudeMDResolver：ReadTool 懒加载钩子（项目根之下的子目录 CLAUDE.md 按需附带，8KB 预算截断，system-reminder 包裹） |
+| `pkg/api/tool_registration.go` | read 工具构造后注入钩子 |
+| `pkg/tool/builtin/read.go` | SetLazyClaudeMD 钩子挂点，Execute 尾部附加 |
+
+### 测试
+- 新增：pkg/config/claude_md_family_test.go（4 测试：发现顺序/拼接+import/环/空）、pkg/api/claude_md_family_test.go（3 测试：Memory 段并入与顺序/Reload/懒加载）。
+- 结果：pkg/config 全量 ok；pkg/api 票相关集（ClaudeMd/SystemPrompt/Reload/ReadTool/InjectProjectInstructions/LoadAgentsMD/Permission/Settings/Sandbox）全绿；pkg/tool/builtin Read 全绿。
+- 基线说明：pkg/api 全量在并行票（01/02/05/10 等）未提交在途代码下有预存失败与 OOM（checkpoint/fork/runLoop 相关），非本票引入——以「票相关集不新增失败」为口径。
+
+### 设计决策（终稿）
+1. 家族内容走系统提示 Memory 段（与 AGENTS.md 同段落、同缓存/重载链），不走 project_instructions.go 合成 user 注入——KV cache 去重键为单文件 path+sha，多文件家族语义不匹配。
+2. 官方顺序：managed（仅非 Windows）→ 用户 ~/.claude/CLAUDE.md → 祖先链（远→近）→ 项目根 .claude/CLAUDE.md → CLAUDE.local.md。
+3. @import 沿用既有 @include 机制（代码块内豁免、visited 环检测、深度 8/单文件 1MiB/总量 4MiB 上限、项目根逃逸拒绝）。
+4. 子目录懒加载：ReadTool 读到项目根之下文件时，从文件目录向上到项目根找最近 CLAUDE.md，未在启动期注入即附带（8KB 截断，system-reminder 标注 loaded on demand）。
+
+### 偏离与权衡
+- 参考仓把 .claude/rules/*.md 纳入家族——本项目 .agents/rules 已有独立 rules.go 加载链，为避免双载未并入（待用户拍板是否对齐）。
+- CLAUDE.local.md 不做 git 忽略状态判定，仅按存在性加载（与参考仓一致）。
+- 不新增 Settings 开关：文件存在即生效（零改造消费既有 Claude Code 项目），缺失时零开销（几次 stat）。
+- 参考仓 include 环检测用 `<!-- skipped -->` 注释占位；本项目沿用 AGENTS.md 既有 visited 去重（静默不重复展开）——与仓库现有行为一致。
+
+### 待定问题（留用户拍板）
+- .claude/rules/*.md 是否并入家族拼接（当前不并入）。
