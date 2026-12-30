@@ -32,6 +32,7 @@ examples/http/http
 **/.agents/history/
 **/.agents/state/
 **/.agents/logs/
+**/.agents/tmp/
 **/.http-trace/
 
 tools.json
