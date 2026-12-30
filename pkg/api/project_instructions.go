@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
+	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 )
 
@@ -110,6 +111,16 @@ func (rt *Runtime) injectProjectInstructions(prep *preparedRun) {
 			projectInstrSHA:      sha,
 		},
 	})
+	// 票 05：注入成功 → InstructionsLoaded 事件（载荷携带路径、类型与注入
+	// 字符数；旁路事件，失败仅记日志）。经 prep.recorder 直录——本函数无
+	// hookAdapter 形参，录制的会话事件统一进响应载荷。
+	if prep.recorder != nil {
+		prep.recorder.Record(hooks.Event{Type: hooks.InstructionsLoaded, Payload: hooks.InstructionsLoadedPayload{
+			Path:  path,
+			Kind:  "agents_md",
+			Chars: len([]rune(content)),
+		}})
+	}
 	pruneSyntheticInjections(prep.history)
 }
 

@@ -113,3 +113,34 @@ func (rt *Runtime) emitTurnCompletedNotification(ctx context.Context, adapter *r
 		runtimeLogger.warnf("agentsdk: Notification hook failed: session=%s err=%v", sessionID, err)
 	}
 }
+
+// emitTurnEntryHooks 发布回合入口两事件（票 05）：UserPromptSubmit（用户
+// 消息落盘后、首次模型调用前，载荷携带原始 prompt）与 Setup（会话首回合
+// 一次性，账记在 setupEmitted）。旁路事件，失败仅记日志。
+func (rt *Runtime) emitTurnEntryHooks(ctx context.Context, adapter *runtimeHookAdapter, prep preparedRun) {
+	if adapter == nil {
+		return
+	}
+	emitCtx := ctx
+	if emitCtx == nil {
+		emitCtx = context.Background()
+	}
+	sessionID := strings.TrimSpace(prep.normalized.SessionID)
+	prompt := strings.TrimSpace(prep.prompt)
+	if err := adapter.publish(hooks.Event{Type: hooks.UserPromptSubmit, Payload: hooks.UserPromptSubmitPayload{
+		Prompt: prompt,
+	}}); err != nil {
+		runtimeLogger.warnf("agentsdk: UserPromptSubmit hook failed: session=%s err=%v", sessionID, err)
+	}
+	if rt.setupEmitted == nil {
+		rt.setupEmitted = map[string]bool{}
+	}
+	if sessionID != "" && !rt.setupEmitted[sessionID] {
+		rt.setupEmitted[sessionID] = true
+		if err := adapter.publish(hooks.Event{Type: hooks.Setup, Payload: hooks.SetupPayload{
+			Source: "startup",
+		}}); err != nil {
+			runtimeLogger.warnf("agentsdk: Setup hook failed: session=%s err=%v", sessionID, err)
+		}
+	}
+}

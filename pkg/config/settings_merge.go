@@ -124,6 +124,22 @@ func mergeHooks(lower, higher *HooksConfig) *HooksConfig {
 	out.FileChanged = mergeHookEntries(lower.FileChanged, higher.FileChanged)
 	out.Notification = mergeHookEntries(lower.Notification, higher.Notification)
 	out.Stop = mergeHookEntries(lower.Stop, higher.Stop)
+	// 票 05：hooks 事件面扩展第二批。
+	out.UserPromptSubmit = mergeHookEntries(lower.UserPromptSubmit, higher.UserPromptSubmit)
+	out.PostToolUseFailure = mergeHookEntries(lower.PostToolUseFailure, higher.PostToolUseFailure)
+	out.PostToolBatch = mergeHookEntries(lower.PostToolBatch, higher.PostToolBatch)
+	out.TaskCreated = mergeHookEntries(lower.TaskCreated, higher.TaskCreated)
+	out.TaskCompleted = mergeHookEntries(lower.TaskCompleted, higher.TaskCompleted)
+	out.Interrupt = mergeHookEntries(lower.Interrupt, higher.Interrupt)
+	out.CwdChanged = mergeHookEntries(lower.CwdChanged, higher.CwdChanged)
+	out.StopFailure = mergeHookEntries(lower.StopFailure, higher.StopFailure)
+	out.PermissionRequest = mergeHookEntries(lower.PermissionRequest, higher.PermissionRequest)
+	out.PermissionDenied = mergeHookEntries(lower.PermissionDenied, higher.PermissionDenied)
+	out.PreSkillShellCommand = mergeHookEntries(lower.PreSkillShellCommand, higher.PreSkillShellCommand)
+	out.Setup = mergeHookEntries(lower.Setup, higher.Setup)
+	out.InstructionsLoaded = mergeHookEntries(lower.InstructionsLoaded, higher.InstructionsLoaded)
+	out.ConfigChange = mergeHookEntries(lower.ConfigChange, higher.ConfigChange)
+	out.DirectoryAdded = mergeHookEntries(lower.DirectoryAdded, higher.DirectoryAdded)
 	return out
 }
 
@@ -446,6 +462,22 @@ func cloneHooks(src *HooksConfig) *HooksConfig {
 	out.FileChanged = cloneHookEntries(src.FileChanged)
 	out.Notification = cloneHookEntries(src.Notification)
 	out.Stop = cloneHookEntries(src.Stop)
+	// 票 05：hooks 事件面扩展第二批。
+	out.UserPromptSubmit = cloneHookEntries(src.UserPromptSubmit)
+	out.PostToolUseFailure = cloneHookEntries(src.PostToolUseFailure)
+	out.PostToolBatch = cloneHookEntries(src.PostToolBatch)
+	out.TaskCreated = cloneHookEntries(src.TaskCreated)
+	out.TaskCompleted = cloneHookEntries(src.TaskCompleted)
+	out.Interrupt = cloneHookEntries(src.Interrupt)
+	out.CwdChanged = cloneHookEntries(src.CwdChanged)
+	out.StopFailure = cloneHookEntries(src.StopFailure)
+	out.PermissionRequest = cloneHookEntries(src.PermissionRequest)
+	out.PermissionDenied = cloneHookEntries(src.PermissionDenied)
+	out.PreSkillShellCommand = cloneHookEntries(src.PreSkillShellCommand)
+	out.Setup = cloneHookEntries(src.Setup)
+	out.InstructionsLoaded = cloneHookEntries(src.InstructionsLoaded)
+	out.ConfigChange = cloneHookEntries(src.ConfigChange)
+	out.DirectoryAdded = cloneHookEntries(src.DirectoryAdded)
 	return &out
 }
 

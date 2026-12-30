@@ -97,6 +97,22 @@ func buildSettingsHooks(settings *config.Settings, projectRoot string) []hooks.S
 	addEntries(hooks.PostModelSwitch, settings.Hooks.PostModelSwitch, "post_model_switch")
 	addEntries(hooks.FileChanged, settings.Hooks.FileChanged, "file_changed")
 	addEntries(hooks.Notification, settings.Hooks.Notification, "notification")
+	// 票 05：hooks 事件面扩展第二批的 settings 配置面。
+	addEntries(hooks.UserPromptSubmit, settings.Hooks.UserPromptSubmit, "user_prompt_submit")
+	addEntries(hooks.PostToolUseFailure, settings.Hooks.PostToolUseFailure, "post_tool_use_failure")
+	addEntries(hooks.PostToolBatch, settings.Hooks.PostToolBatch, "post_tool_batch")
+	addEntries(hooks.TaskCreated, settings.Hooks.TaskCreated, "task_created")
+	addEntries(hooks.TaskCompleted, settings.Hooks.TaskCompleted, "task_completed")
+	addEntries(hooks.Interrupt, settings.Hooks.Interrupt, "interrupt")
+	addEntries(hooks.CwdChanged, settings.Hooks.CwdChanged, "cwd_changed")
+	addEntries(hooks.StopFailure, settings.Hooks.StopFailure, "stop_failure")
+	addEntries(hooks.PermissionRequest, settings.Hooks.PermissionRequest, "permission_request")
+	addEntries(hooks.PermissionDenied, settings.Hooks.PermissionDenied, "permission_denied")
+	addEntries(hooks.PreSkillShellCommand, settings.Hooks.PreSkillShellCommand, "pre_skill_shell_command")
+	addEntries(hooks.Setup, settings.Hooks.Setup, "setup")
+	addEntries(hooks.InstructionsLoaded, settings.Hooks.InstructionsLoaded, "instructions_loaded")
+	addEntries(hooks.ConfigChange, settings.Hooks.ConfigChange, "config_change")
+	addEntries(hooks.DirectoryAdded, settings.Hooks.DirectoryAdded, "directory_added")
 
 	return out
 }

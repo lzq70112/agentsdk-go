@@ -245,6 +245,9 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		rt.injectMemoryDirHint(&prep)
 		// 会话 workdir 的 AGENTS.md 项目指令（路径+sha 去重，变更追加 supersede）。
 		rt.injectProjectInstructions(&prep)
+		// 票 05：UserPromptSubmit（回合入口，用户消息落盘后）+ Setup（会话
+		// 首回合一次性）。旁路事件，失败仅记日志。
+		rt.emitTurnEntryHooks(ctx, hookAdapter, prep)
 	}
 
 	state := &middleware.State{Values: map[string]any{}}

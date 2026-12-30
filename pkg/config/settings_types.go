@@ -96,6 +96,23 @@ type HooksConfig struct {
 	PostModelSwitch []HookMatcherEntry `json:"PostModelSwitch,omitempty"`
 	FileChanged     []HookMatcherEntry `json:"FileChanged,omitempty"`
 	Notification    []HookMatcherEntry `json:"Notification,omitempty"`
+
+	// 票 05：hooks 事件面扩展第二批（settings 配置面同步接入）。
+	UserPromptSubmit     []HookMatcherEntry `json:"UserPromptSubmit,omitempty"`
+	PostToolUseFailure   []HookMatcherEntry `json:"PostToolUseFailure,omitempty"`
+	PostToolBatch        []HookMatcherEntry `json:"PostToolBatch,omitempty"`
+	TaskCreated          []HookMatcherEntry `json:"TaskCreated,omitempty"`
+	TaskCompleted        []HookMatcherEntry `json:"TaskCompleted,omitempty"`
+	Interrupt            []HookMatcherEntry `json:"Interrupt,omitempty"`
+	CwdChanged           []HookMatcherEntry `json:"CwdChanged,omitempty"`
+	StopFailure          []HookMatcherEntry `json:"StopFailure,omitempty"`
+	PermissionRequest    []HookMatcherEntry `json:"PermissionRequest,omitempty"`
+	PermissionDenied     []HookMatcherEntry `json:"PermissionDenied,omitempty"`
+	PreSkillShellCommand []HookMatcherEntry `json:"PreSkillShellCommand,omitempty"`
+	Setup                []HookMatcherEntry `json:"Setup,omitempty"`
+	InstructionsLoaded   []HookMatcherEntry `json:"InstructionsLoaded,omitempty"`
+	ConfigChange         []HookMatcherEntry `json:"ConfigChange,omitempty"`
+	DirectoryAdded       []HookMatcherEntry `json:"DirectoryAdded,omitempty"`
 }
 
 // SandboxConfig controls bash sandboxing.
