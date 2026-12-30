@@ -49,6 +49,10 @@ const (
 	InstructionsLoaded   EventType = "InstructionsLoaded"
 	ConfigChange         EventType = "ConfigChange"
 	DirectoryAdded       EventType = "DirectoryAdded"
+	// WorktreeCreate/Remove：agent 主动工作树出入口（票 08 EnterWorktree/
+	// ExitWorktree 为触发点；票 05 遗留复核补接）。
+	WorktreeCreate EventType = "WorktreeCreate"
+	WorktreeRemove EventType = "WorktreeRemove"
 )
 
 // Event represents a single occurrence in the system. It is intentionally
@@ -263,6 +267,13 @@ type InstructionsLoadedPayload struct {
 type ConfigChangePayload struct {
 	Source string
 	Keys   []string
+}
+
+// WorktreeEventPayload is emitted when an agent enters (WorktreeCreate) or
+// exits (WorktreeRemove) a dedicated git worktree via EnterWorktree/ExitWorktree.
+type WorktreeEventPayload struct {
+	Path   string
+	Branch string
 }
 
 // DirectoryAddedPayload is emitted when a session gains an additional working

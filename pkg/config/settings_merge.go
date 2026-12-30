@@ -140,6 +140,8 @@ func mergeHooks(lower, higher *HooksConfig) *HooksConfig {
 	out.InstructionsLoaded = mergeHookEntries(lower.InstructionsLoaded, higher.InstructionsLoaded)
 	out.ConfigChange = mergeHookEntries(lower.ConfigChange, higher.ConfigChange)
 	out.DirectoryAdded = mergeHookEntries(lower.DirectoryAdded, higher.DirectoryAdded)
+	out.WorktreeCreate = mergeHookEntries(lower.WorktreeCreate, higher.WorktreeCreate)
+	out.WorktreeRemove = mergeHookEntries(lower.WorktreeRemove, higher.WorktreeRemove)
 	return out
 }
 
@@ -478,6 +480,8 @@ func cloneHooks(src *HooksConfig) *HooksConfig {
 	out.InstructionsLoaded = cloneHookEntries(src.InstructionsLoaded)
 	out.ConfigChange = cloneHookEntries(src.ConfigChange)
 	out.DirectoryAdded = cloneHookEntries(src.DirectoryAdded)
+	out.WorktreeCreate = cloneHookEntries(src.WorktreeCreate)
+	out.WorktreeRemove = cloneHookEntries(src.WorktreeRemove)
 	return &out
 }
 

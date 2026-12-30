@@ -113,6 +113,8 @@ type HooksConfig struct {
 	InstructionsLoaded   []HookMatcherEntry `json:"InstructionsLoaded,omitempty"`
 	ConfigChange         []HookMatcherEntry `json:"ConfigChange,omitempty"`
 	DirectoryAdded       []HookMatcherEntry `json:"DirectoryAdded,omitempty"`
+	WorktreeCreate       []HookMatcherEntry `json:"WorktreeCreate,omitempty"`
+	WorktreeRemove       []HookMatcherEntry `json:"WorktreeRemove,omitempty"`
 }
 
 // SandboxConfig controls bash sandboxing.

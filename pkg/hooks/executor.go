@@ -556,6 +556,9 @@ func buildPayload(evt Event) ([]byte, error) {
 	case DirectoryAddedPayload:
 		setIfStr(envelope, "path", p.Path)
 		setIfStr(envelope, "source", p.Source)
+	case WorktreeEventPayload:
+		setIfStr(envelope, "path", p.Path)
+		setIfStr(envelope, "branch", p.Branch)
 	case nil:
 		// allowed
 	default:
@@ -654,6 +657,8 @@ func extractMatcherTarget(eventType EventType, payload any) string {
 		}
 	case UserPromptSubmit, PostToolBatch, Interrupt, CwdChanged, StopFailure, Setup, InstructionsLoaded, ConfigChange, DirectoryAdded:
 		return ""
+	case WorktreeCreate, WorktreeRemove:
+		return "" // 会话级事件，路径/分支在 payload
 	}
 	return ""
 }
@@ -665,7 +670,8 @@ func validateEvent(t EventType) error {
 		// 票 05：hooks 事件面扩展第二批。
 		UserPromptSubmit, PostToolUseFailure, PostToolBatch, TaskCreated, TaskCompleted, Interrupt,
 		CwdChanged, StopFailure, PermissionRequest, PermissionDenied, PreSkillShellCommand,
-		Setup, InstructionsLoaded, ConfigChange, DirectoryAdded:
+		Setup, InstructionsLoaded, ConfigChange, DirectoryAdded,
+		WorktreeCreate, WorktreeRemove:
 		return nil
 	default:
 		return fmt.Errorf("hooks: unsupported event %s", t)

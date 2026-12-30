@@ -113,6 +113,8 @@ func buildSettingsHooks(settings *config.Settings, projectRoot string) []hooks.S
 	addEntries(hooks.InstructionsLoaded, settings.Hooks.InstructionsLoaded, "instructions_loaded")
 	addEntries(hooks.ConfigChange, settings.Hooks.ConfigChange, "config_change")
 	addEntries(hooks.DirectoryAdded, settings.Hooks.DirectoryAdded, "directory_added")
+	addEntries(hooks.WorktreeCreate, settings.Hooks.WorktreeCreate, "worktree_create")
+	addEntries(hooks.WorktreeRemove, settings.Hooks.WorktreeRemove, "worktree_remove")
 
 	return out
 }

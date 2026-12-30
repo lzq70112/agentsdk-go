@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
@@ -168,6 +169,16 @@ func (t *runtimeToolExecutor) handleEnterWorktree(
 	// bash 持久 cwd 同步切到树根：会话此前 cd 过时旧 cwd 指向主工作区，
 	// 不切会让下一调 bash 仍在旧目录。
 	t.resetBashSessionCwd(path)
+	// 票 05 遗留复核：进树成功点发 WorktreeCreate + DirectoryAdded + CwdChanged
+	//（source=worktree_enter）。旁路事件，失败仅记日志。
+	t.emitWorktreeHooks(hooks.WorktreeCreate, hooks.DirectoryAddedPayload{
+		Path:   path,
+		Source: "worktree_enter",
+	}, hooks.CwdChangedPayload{
+		From:   origin,
+		To:     path,
+		Source: "worktree_enter",
+	}, path, branch)
 	output := fmt.Sprintf("已进入独立工作树：%s（分支 %s）。\nbash 与文件工具的工作目录已切到树根；完成后调用 ExitWorktree 切回 %s。树保留，改动由用户人工归并。", path, branch, origin)
 	appendResult(output)
 	now := time.Now()
@@ -197,6 +208,13 @@ func (t *runtimeToolExecutor) handleExitWorktree(
 		}
 	}
 	t.resetBashSessionCwd(origin)
+	// 票 05 遗留复核：退树点发 WorktreeRemove + CwdChanged（source=worktree_exit）。
+	// 树保留在盘，Remove 指会话退出树内态（官方语义即离开工作树），非删树。
+	t.emitWorktreeHooks(hooks.WorktreeRemove, hooks.DirectoryAddedPayload{}, hooks.CwdChangedPayload{
+		From:   st.path,
+		To:     origin,
+		Source: "worktree_exit",
+	}, st.path, st.branch)
 	output := fmt.Sprintf("已退出工作树 %s，工作目录切回 %s。工作树保留在原处（分支 %s），未提交改动不丢弃，归并由用户人工完成。", st.path, origin, st.branch)
 	appendResult(output)
 	now := time.Now()
@@ -206,6 +224,27 @@ func (t *runtimeToolExecutor) handleExitWorktree(
 		StartedAt:   now,
 		CompletedAt: now,
 	}, nil
+}
+
+// emitWorktreeHooks 发布工作树出入口的旁路 hooks 事件（票 05 遗留复核）：
+// 主事件（WorktreeCreate/Remove）+ 进树附带的 DirectoryAdded + 两端的
+// CwdChanged。失败仅记日志，不影响工具结果。
+func (t *runtimeToolExecutor) emitWorktreeHooks(main hooks.EventType, dirAdded hooks.DirectoryAddedPayload, cwd hooks.CwdChangedPayload, path, branch string) {
+	if t.hooks == nil {
+		return
+	}
+	publish := func(evt hooks.Event, what string) {
+		if err := t.hooks.publish(evt); err != nil {
+			runtimeLogger.warnf("[api:worktree] %s hook failed: session=%s err=%v", what, t.sessionID, err)
+		}
+	}
+	publish(hooks.Event{Type: main, Payload: hooks.WorktreeEventPayload{Path: path, Branch: branch}}, string(main))
+	if dirAdded.Path != "" {
+		publish(hooks.Event{Type: hooks.DirectoryAdded, Payload: dirAdded}, "DirectoryAdded")
+	}
+	if cwd.From != cwd.To {
+		publish(hooks.Event{Type: hooks.CwdChanged, Payload: cwd}, "CwdChanged")
+	}
 }
 
 // workdirOverrideBase 返回会话当前覆盖基准（无覆盖返回 false）。

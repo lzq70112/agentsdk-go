@@ -198,6 +198,32 @@ func TestPayloadDirectoryAdded(t *testing.T) {
 	}
 }
 
+// 票 05 遗留复核：WorktreeCreate/Remove payload 平铺（path/branch）与
+// validateEvent 接受面。
+func TestPayloadWorktreeCreateRemove(t *testing.T) {
+	m := mustPayload(t, Event{Type: WorktreeCreate, SessionID: "s1", Payload: WorktreeEventPayload{
+		Path: "/repo/wt-fix1", Branch: "agent-wt/fix1",
+	}})
+	if m["path"] != "/repo/wt-fix1" || m["branch"] != "agent-wt/fix1" {
+		t.Fatalf("worktree create payload = %v", m)
+	}
+	m = mustPayload(t, Event{Type: WorktreeRemove, SessionID: "s1", Payload: WorktreeEventPayload{
+		Path: "/repo/wt-fix1", Branch: "agent-wt/fix1",
+	}})
+	if m["path"] != "/repo/wt-fix1" {
+		t.Fatalf("worktree remove payload = %v", m)
+	}
+	if err := validateEvent(WorktreeCreate); err != nil {
+		t.Fatalf("validateEvent WorktreeCreate: %v", err)
+	}
+	if err := validateEvent(WorktreeRemove); err != nil {
+		t.Fatalf("validateEvent WorktreeRemove: %v", err)
+	}
+	if got := extractMatcherTarget(WorktreeCreate, WorktreeEventPayload{Path: "/p"}); got != "" {
+		t.Fatalf("WorktreeCreate target = %q, want empty", got)
+	}
+}
+
 // Selector matcher target 语义：任务事件按 task_id、权限事件按工具名匹配。
 func TestMatcherTargetsBatch2(t *testing.T) {
 	if got := extractMatcherTarget(TaskCreated, TaskEventPayload{TaskID: "task-7"}); got != "task-7" {
