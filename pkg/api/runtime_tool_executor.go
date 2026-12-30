@@ -463,32 +463,43 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			evt.IsStderr = &isStderr
 			emit(ctx, evt)
 		}
-		// 结构化工具事件出口：工具经 tool.ToolEventSink 推送协议事件（如
-		// task 工具的清单全量快照），此处适配为 StreamEvent 复用既有事件流
-		// 管道，并补全会话标识。闭包捕获外层 ctx 与 sessionID，避免依赖
-		// 工具侧再包装后的 ctx。
-		sessionID := t.sessionID
+	}
+	// 结构化工具事件出口：工具经 tool.ToolEventSink 推送协议事件（如 task
+	// 工具的清单全量快照），此处适配为 StreamEvent 复用既有事件流管道，并
+	// 补全会话标识。闭包捕获外层 ctx 与 sessionID，避免依赖工具侧再包装后
+	// 的 ctx。
+	sessionID := t.sessionID
+	// 票 05：task 四件套的条目级事件适配为同名 hooks 事件（旁路，失败仅记
+	// 日志）。独立于 emit 注入——非流式 Run 也发（hooks 事件不依赖事件流
+	// 管道）。
+	emitTaskHooks := func(ev tool.ToolEvent) {
+		if ev.Type != toolbuiltin.TaskCreatedEventType && ev.Type != toolbuiltin.TaskCompletedEventType {
+			return
+		}
+		hookType := hooks.TaskCreated
+		if ev.Type == toolbuiltin.TaskCompletedEventType {
+			hookType = hooks.TaskCompleted
+		}
+		if entry, ok := ev.Payload.(toolbuiltin.TaskEntry); ok {
+			if err := t.hooks.publish(hooks.Event{Type: hookType, Payload: hooks.TaskEventPayload{
+				TaskID:      entry.ID,
+				Subject:     entry.Subject,
+				Description: entry.Description,
+				Status:      string(entry.Status),
+				BlockedBy:   entry.BlockedBy,
+			}}); err != nil {
+				runtimeLogger.warnf("[api:toolExec] %s hook failed: session=%s err=%v", ev.Type, sessionID, err)
+			}
+		}
+	}
+	if emit := streamEmitFromContext(ctx); emit != nil {
 		ctx = tool.WithToolEventSink(ctx, func(_ context.Context, ev tool.ToolEvent) {
 			emit(ctx, StreamEvent{Type: ev.Type, Name: ev.Name, Output: ev.Payload, SessionID: sessionID})
-			// 票 05：task 四件套的条目级事件适配为同名 hooks 事件（旁路，
-			// 失败仅记日志）。
-			if ev.Type == toolbuiltin.TaskCreatedEventType || ev.Type == toolbuiltin.TaskCompletedEventType {
-				hookType := hooks.TaskCreated
-				if ev.Type == toolbuiltin.TaskCompletedEventType {
-					hookType = hooks.TaskCompleted
-				}
-				if entry, ok := ev.Payload.(toolbuiltin.TaskEntry); ok {
-					if err := t.hooks.publish(hooks.Event{Type: hookType, Payload: hooks.TaskEventPayload{
-						TaskID:      entry.ID,
-						Subject:     entry.Subject,
-						Description: entry.Description,
-						Status:      string(entry.Status),
-						BlockedBy:   entry.BlockedBy,
-					}}); err != nil {
-						runtimeLogger.warnf("[api:toolExec] %s hook failed: session=%s err=%v", ev.Type, sessionID, err)
-					}
-				}
-			}
+			emitTaskHooks(ev)
+		})
+	} else {
+		ctx = tool.WithToolEventSink(ctx, func(_ context.Context, ev tool.ToolEvent) {
+			emitTaskHooks(ev)
 		})
 	}
 
