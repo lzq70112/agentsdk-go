@@ -283,9 +283,10 @@ func loadAgentsMDCached(opts *Options, fsLayer *config.FS) (string, error) {
 		return "", err
 	}
 	// CLAUDE.md 家族（票 08）并入同一段落：managed/用户级/父目录/项目根/local
-	// 拼接（@import 已展开），家族无文件时零附加。祖先链上界取 ProjectRoot 的
-	// 上一级——官方语义父目录层即项目根之外的一层；家族解析失败仅 warn 不阻断
-	// AGENTS.md 内容——家族缺失属常态，不应让既有指令加载失败。
+	// 拼接（@import 已展开），家族无文件时零附加。root=项目根（.claude/local
+	// 层落点）、stop=项目根的上一级（祖先链上界）——官方语义父目录层即项目根
+	// 之外的一层；家族解析失败仅 warn 不阻断 AGENTS.md 内容——家族缺失属常态，
+	// 不应让既有指令加载失败。
 	familyRoot := strings.TrimSpace(opts.ProjectRoot)
 	familyStop := ""
 	if familyRoot != "" {
@@ -295,7 +296,7 @@ func loadAgentsMDCached(opts *Options, fsLayer *config.FS) (string, error) {
 			familyStop = filepath.Dir(filepath.Clean(familyRoot))
 		}
 	}
-	if claude, cerr := config.LoadClaudeMdFamilyRooted(familyRoot, familyStop); cerr != nil {
+	if claude, cerr := config.LoadClaudeMdFamilyRooted(familyRoot, familyRoot, familyStop); cerr != nil {
 		runtimeLogger.warnf("claude.md family loader warning: %v", cerr)
 	} else if strings.TrimSpace(claude) != "" {
 		memory = strings.TrimSpace(claude + "\n\n" + memory)

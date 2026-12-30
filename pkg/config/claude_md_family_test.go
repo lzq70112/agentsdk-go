@@ -59,7 +59,10 @@ func TestDiscoverClaudeMdFamily(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files := DiscoverClaudeMdFamily(child, parent)
+	// Runtime 同口径：root=项目根（.claude/local 落点）、stop=父目录（祖先链
+	// 上界，只并入父目录的 CLAUDE.md）。票 08 缺陷修复回归：root 与 stop 曾
+	// 混用同一参数，落点被带偏到父目录，项目根两层静默丢失。
+	files := DiscoverClaudeMdFamily(child, parent, filepath.Dir(parent))
 	var paths []string
 	for _, f := range files {
 		paths = append(paths, filepath.ToSlash(f.Path))
@@ -131,7 +134,7 @@ func TestLoadClaudeMdFamily(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	content, err := LoadClaudeMdFamilyRooted(sub, root)
+	content, err := LoadClaudeMdFamilyRooted(sub, root, filepath.Dir(root))
 	if err != nil {
 		t.Fatalf("load failed: %v", err)
 	}

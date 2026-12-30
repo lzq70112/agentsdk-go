@@ -39,10 +39,14 @@ type ClaudeMDFile struct {
 
 // DiscoverClaudeMdFamily 从 startDir 向上收集家族文件，顺序即拼接顺序：
 // managed → 用户级 → 祖先链（远→近）→ 项目根 CLAUDE.md/.claude/CLAUDE.md →
-// local。缺失层静默跳过；root 参数（可选）限定祖先链上界——到达 root 即停，
-// 不再向外层目录扩展（root 为空时一路走到文件系统根）。
-func DiscoverClaudeMdFamily(startDir, root string) []ClaudeMDFile {
-	dirs := ancestorDirs(startDir, root)
+// local。缺失层静默跳过。root 与 stop 语义分离（票 08 缺陷修复）：
+//   - root：.claude/CLAUDE.md 与 CLAUDE.local.md 的落点目录（官方语义为项目根）；
+//     空时取祖先链尾。
+//   - stop：祖先链向上发现的停止点（如项目根的上一级）；空时一路走到文件系统根。
+//
+// stop 不影响落点：root 在 stop 之外（更深处）也照常落位。
+func DiscoverClaudeMdFamily(startDir, root, stop string) []ClaudeMDFile {
+	dirs := ancestorDirs(startDir, stop)
 	var files []ClaudeMDFile
 
 	if runtime.GOOS != "windows" {
@@ -66,7 +70,8 @@ func DiscoverClaudeMdFamily(startDir, root string) []ClaudeMDFile {
 	}
 
 	// 官方语义：祖先链上的目录只拼其 CLAUDE.md；.claude/CLAUDE.md 与
-	// CLAUDE.local.md 仅在项目根（root 参数指定；空时取链尾）落位。
+	// CLAUDE.local.md 仅在项目根（root 参数）落位。stop 只限定祖先链，
+	// 不改变落点——Runtime 传 stop=父目录、root=项目根，两层不被带偏。
 	rootDir := ""
 	if r := strings.TrimSpace(root); r != "" {
 		if abs, err := filepathAbs(r); err == nil {
@@ -94,13 +99,13 @@ func DiscoverClaudeMdFamily(startDir, root string) []ClaudeMDFile {
 // @import（复用 @include 机制），带 "Contents of <path>:" header；家族任一
 // 文件解析失败整体报错（与 AGENTS.md 的失败语义一致），无文件返回 ("", nil)。
 func LoadClaudeMdFamily(startDir string) (string, error) {
-	return LoadClaudeMdFamilyRooted(startDir, "")
+	return LoadClaudeMdFamilyRooted(startDir, "", "")
 }
 
-// LoadClaudeMdFamilyRooted 同 LoadClaudeMdFamily，但以 root 限定祖先链上界
-// 与 local/.claude 层的落点目录（通常为项目根）。
-func LoadClaudeMdFamilyRooted(startDir, root string) (string, error) {
-	files := DiscoverClaudeMdFamily(startDir, root)
+// LoadClaudeMdFamilyRooted 同 LoadClaudeMdFamily：root 指定 .claude/local 层
+// 落点目录（项目根），stop 限定祖先链向上发现的上界（通常为项目根的上一级）。
+func LoadClaudeMdFamilyRooted(startDir, root, stop string) (string, error) {
+	files := DiscoverClaudeMdFamily(startDir, root, stop)
 	if len(files) == 0 {
 		return "", nil
 	}

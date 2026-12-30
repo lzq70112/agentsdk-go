@@ -54,6 +54,51 @@ func TestSystemPromptIncludesClaudeMdFamily(t *testing.T) {
 	}
 }
 
+// TestSystemPromptIncludesProjectRootClaudeLayers 守住票 08 缺陷修复（TC-0805
+// 确证）：Runtime 口径 root=ProjectRoot、stop=父目录下，项目根的
+// .claude/CLAUDE.md 与 CLAUDE.local.md 必须进入 system prompt；父目录的
+// .claude/CLAUDE.md 不并入（官方语义祖先层只拼 CLAUDE.md）。缺陷期落点被
+// stop 带偏到父目录，这两层静默丢失。
+func TestSystemPromptIncludesProjectRootClaudeLayers(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Dir(root)
+	if err := os.MkdirAll(filepath.Join(root, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(parent, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(p, c string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(filepath.Join(root, ".claude", "CLAUDE.md"), "dot-claude-rules")
+	writeFile(filepath.Join(root, "CLAUDE.local.md"), "local-rules")
+	writeFile(filepath.Join(parent, ".claude", "CLAUDE.md"), "parent-dot-claude-rules")
+
+	rt, err := New(context.Background(), Options{
+		ProjectRoot:         root,
+		Model:               staticModel{content: "ok"},
+		EnabledBuiltinTools: []string{},
+		RulesEnabled:        boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	prompt := rt.GetSystemPrompt()
+	for _, want := range []string{"dot-claude-rules", "local-rules"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("system prompt missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "parent-dot-claude-rules") {
+		t.Fatal("parent .claude/CLAUDE.md must not be merged (ancestor dirs only contribute CLAUDE.md)")
+	}
+}
+
 // TestReloadAgentsMDRefreshesClaudeMdFamily 守住重载链路：ReloadAgentsMD 后
 // 家族内容变更反映到 system prompt。
 func TestReloadAgentsMDRefreshesClaudeMdFamily(t *testing.T) {
