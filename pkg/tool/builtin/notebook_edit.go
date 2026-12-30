@@ -20,7 +20,8 @@ import (
 // 语义对齐官方 NotebookEdit（cell_id 定位；.ipynb 即 nbformat JSON，直接按
 // JSON 结构处理，不引入 notebook 专用库）。写回用保序 JSON 编解码：除目标
 // cell 的 source（insert 时另附新 cell）外，其余键序、metadata、outputs
-// 字节级不变。不做 kernel 执行——官方 NotebookEdit 也不执行。
+// 语义不变；写回保留原文件缩进风格（紧凑输入保持紧凑，探测不到按 nbformat
+// 官方惯例 1 空格）。不做 kernel 执行——官方 NotebookEdit 也不执行。
 const notebookEditDescription = `Edits a cell of a Jupyter notebook (.ipynb) within the configured sandbox.
 Usage:
 - edit_mode: replace (default), insert, or delete.
@@ -28,7 +29,7 @@ Usage:
 - insert: inserts a new cell (cell_type + new_source required) AFTER the cell identified by cell_id; if cell_id is omitted the new cell is appended.
 - delete: removes the cell identified by cell_id.
 - cell_id must match an existing cell id; the error lists available ids when it does not.
-- The notebook JSON structure (key order, metadata, outputs of other cells) is preserved byte-for-byte.`
+- The notebook JSON structure (key order, metadata, outputs of other cells) is preserved, and the original indentation style is kept.`
 
 var notebookEditSchema = &tool.JSONSchema{
 	Type: "object",
@@ -148,8 +149,8 @@ const (
 )
 
 // applyEdit 在 per-path 锁内完成一次 cell 编辑：读原文 → 解析（保序）→ 定位
-// 目标 cell → 应用操作 → 原子写回 → 提交写后状态。整文件覆盖写复用 write 的
-// 守卫语义（读过即可，票 03）。
+// 目标 cell → 应用操作 → 按原文件缩进风格原子写回 → 提交写后状态。整文件
+// 覆盖写复用 write 的守卫语义（读过即可，票 03）。
 func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource string, state *tool.FileState) (*tool.ToolResult, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -225,10 +226,15 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 	}
 
 	var buf bytes.Buffer
-	if err := encodeValue(nb, &buf); err != nil {
+	indent := detectIndent(raw)
+	if err := encodeValueIndented(nb, &buf, indent, 0); err != nil {
 		return nil, fmt.Errorf("encode notebook: %w", err)
 	}
 	updated := buf.String()
+	// 原文件以换行结尾则保持结尾换行（nbformat 惯例）。
+	if bytes.HasSuffix(raw, []byte("\n")) && !strings.HasSuffix(updated, "\n") {
+		updated += "\n"
+	}
 	if n.base.maxBytes > 0 && int64(len(updated)) > n.base.maxBytes {
 		return nil, fmt.Errorf("edited content exceeds %d bytes limit", n.base.maxBytes)
 	}
@@ -398,7 +404,8 @@ func paramStringOrEmpty(params map[string]interface{}, key string) string {
 }
 
 // jsonObject 是保序 JSON 对象：decode 保留键序，encode 按原序写出——notebook
-// 写回只动目标 cell，其余键（含 metadata 内层）字节级不变（票 07）。
+// 写回只动目标 cell，其余键（含 metadata 内层）语义不变，缩进按原文件风格
+// 保留（票 07 及其遗留修复）。
 type jsonObject struct {
 	keys []string
 	vals map[string]interface{}
@@ -551,5 +558,118 @@ func encodeValue(value interface{}, buf *bytes.Buffer) error {
 		}
 		buf.Write(encoded)
 		return nil
+	}
+}
+
+// detectIndent 从原文件探测缩进风格：取行首空白序列（多行值内部除外，故只认
+// 行首为空白且下一非空白字符为 '{'、'['、'"'、'-'、数字等 JSON token 起始的
+// 短缩进段）。返回 "" 表示保持紧凑；tab 原样；空格数原样；探测不到时按
+// nbformat 官方写盘惯例返回 1 空格。仅当原文件为多行（含换行）时才视为有缩进。
+func detectIndent(raw []byte) string {
+	s := string(raw)
+	if !strings.Contains(s, "\n") {
+		return ""
+	}
+	// 候选缩进频次统计：只统计「整行缩进后紧跟结构 token 起始字符」的行，
+	// 避免把多行字符串值内部的空白误判为缩进。
+	counts := map[string]int{}
+	maxLen := 0
+	for _, line := range strings.Split(s, "\n")[1:] {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			continue
+		}
+		prefix := line[:len(line)-len(trimmed)]
+		if prefix == "" {
+			continue
+		}
+		// 结构 token 起始字符：括号、引号（键/字符串）、标量起始。
+		c := trimmed[0]
+		if c == '{' || c == '[' || c == '"' || c == '-' || c == 't' || c == 'f' || c == 'n' || (c >= '0' && c <= '9') {
+			if len(prefix) <= 16 {
+				counts[prefix]++
+				if len(prefix) > maxLen {
+					maxLen = len(prefix)
+				}
+			}
+		}
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	// 最短候选缩进作为基准单元（最外层缩进必然最短；嵌套更深的行是它的整数倍）。
+	best := ""
+	for k := range counts {
+		if best == "" || len(k) < len(best) {
+			best = k
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	if strings.Contains(best, "\t") {
+		return "\t"
+	}
+	return best
+}
+
+// encodeValueIndented 按 decodeJSONOrdered 的产物写回 JSON 文本，保持键序与
+// json.Number 原样输出，并按 indent 缩进（"" = 紧凑）。新增/改动的值与既有
+// 值统一用同一缩进风格，保证写回文件风格一致（票 07 遗留修复）。
+func encodeValueIndented(value interface{}, buf *bytes.Buffer, indent string, depth int) error {
+	if indent == "" {
+		return encodeValue(value, buf)
+	}
+	nl := func(depth int) {
+		buf.WriteByte('\n')
+		for i := 0; i < depth; i++ {
+			buf.WriteString(indent)
+		}
+	}
+	switch v := value.(type) {
+	case *jsonObject:
+		if len(v.keys) == 0 {
+			buf.WriteString("{}")
+			return nil
+		}
+		buf.WriteByte('{')
+		for i, key := range v.keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			nl(depth + 1)
+			keyJSON, err := json.Marshal(key)
+			if err != nil {
+				return err
+			}
+			buf.Write(keyJSON)
+			buf.WriteString(": ")
+			if err := encodeValueIndented(v.vals[key], buf, indent, depth+1); err != nil {
+				return err
+			}
+		}
+		nl(depth)
+		buf.WriteByte('}')
+		return nil
+	case []interface{}:
+		if len(v) == 0 {
+			buf.WriteString("[]")
+			return nil
+		}
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			nl(depth + 1)
+			if err := encodeValueIndented(item, buf, indent, depth+1); err != nil {
+				return err
+			}
+		}
+		nl(depth)
+		buf.WriteByte(']')
+		return nil
+	default:
+		return encodeValue(value, buf)
 	}
 }
