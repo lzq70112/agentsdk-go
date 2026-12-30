@@ -229,10 +229,17 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 	factories := map[string]func() tool.Tool{}
 
 	readCtor := func() tool.Tool {
+		var read tool.Tool
 		if sandboxDisabled {
-			return toolbuiltin.NewReadToolWithSandbox(root, nil)
+			read = toolbuiltin.NewReadToolWithSandbox(root, nil)
+		} else {
+			read = toolbuiltin.NewReadToolWithRoot(root)
 		}
-		return toolbuiltin.NewReadToolWithRoot(root)
+		// 票 04：Read 图片直读跟随模型 vision 能力，与 view_image 同源接线。
+		if setter, ok := read.(interface{ SetVisionEnabled(bool) }); ok {
+			setter.SetVisionEnabled(visionEnabled)
+		}
+		return read
 	}
 	writeCtor := func() tool.Tool {
 		if sandboxDisabled {

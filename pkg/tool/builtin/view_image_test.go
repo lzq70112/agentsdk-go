@@ -138,7 +138,7 @@ func TestViewImageVisionDisabled(t *testing.T) {
 	}
 }
 
-// read 读到图片文件时错误文案把模型引向 view_image；非图片二进制保持原文案。
+// read 读到图片文件时错误文案把模型引向 read 的图片直读（票 04）；非图片二进制保持原文案。
 func TestReadImageHintsViewImage(t *testing.T) {
 	dir := t.TempDir()
 	sb := newFileSandbox(dir)
@@ -146,15 +146,15 @@ func TestReadImageHintsViewImage(t *testing.T) {
 	if err := os.WriteFile(pngPath, viewImageTinyPNG(t, 4, 4), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sb.readFile(pngPath); err == nil || !strings.Contains(err.Error(), "view_image") {
-		t.Fatalf("read on image should hint view_image, got: %v", err)
+	if _, err := sb.readFile(pngPath); err == nil || !strings.Contains(err.Error(), "use the read tool") {
+		t.Fatalf("read on image should hint read image semantics, got: %v", err)
 	}
 	binPath := filepath.Join(dir, "blob.bin")
 	if err := os.WriteFile(binPath, []byte("abc\x00def"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := sb.readFile(binPath)
-	if err == nil || !strings.Contains(err.Error(), "binary file") || strings.Contains(err.Error(), "view_image") {
+	if err == nil || !strings.Contains(err.Error(), "binary file") || strings.Contains(err.Error(), "use the read tool") {
 		t.Fatalf("non-image binary should keep original text, got: %v", err)
 	}
 }

@@ -20,9 +20,13 @@ const (
 	// viewImageVisionDisabledMsg 是模型不支持多模态输入时的固定拒绝文案：
 	// 一次说清不可用且不得重试，终止模型的循环尝试。
 	viewImageVisionDisabledMsg = "view_image is not allowed because the current model does not support image inputs. Do not retry with this tool; continue based on textual information only."
+	// pdfMaxBytes 是 Read PDF 直读分支的原始文件读入上限（防呆）：PDF 文本
+	// 层抽取在内存里整读整解析，远大于该体积的 PDF 不适合直接 read。
+	pdfMaxBytes = 25 << 20
 )
 
 const viewImageDescription = `Views an image file from the local filesystem within the configured sandbox.
+Compatibility alias: read now has the same image semantics (official parity); prefer read.
 Usage:
 - path can be absolute or relative to the sandbox root.
 - Accepts PNG / JPEG / GIF / WEBP; the format is detected from file content, not the extension.

@@ -92,10 +92,11 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 		return "", fmt.Errorf("read file: %w", err)
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
-		// 图片字节必含 NUL，先嗅探：命中时把模型引向 view_image，而不是
-		// 让它对着"binary not supported"反复重试 read。
+		// 图片字节必含 NUL，先嗅探：命中时把模型引向 read 的图片直读（票 04
+		// 起 read 支持 .png/.jpg/.jpeg/.gif/.webp 直读注入），而不是让它对着
+		// "binary not supported" 反复重试。
 		if mediaType, ok := media.Sniff(data); ok {
-			return "", fmt.Errorf("binary file %s is not supported; it looks like an image (%s) — use the view_image tool to view it", path, mediaType)
+			return "", fmt.Errorf("binary file %s is not supported as text; it looks like an image (%s) — use the read tool on the image file to view it", path, mediaType)
 		}
 		return "", fmt.Errorf("binary file %s is not supported", path)
 	}

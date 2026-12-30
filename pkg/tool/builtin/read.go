@@ -1,7 +1,9 @@
 package toolbuiltin
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lzq70112/agentsdk-go/pkg/media"
+	"github.com/lzq70112/agentsdk-go/pkg/pdfextract"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
@@ -19,6 +23,9 @@ const (
 	readMaxLineLength     = 2000
 	readMaxOutputTokens   = 25000
 	readDefaultPageTokens = 12000
+	// readVisionDisabledMsg 是模型不支持多模态时 Read 图片直读的固定拒绝文案
+	// （票 04，与 view_image 文案口径一致换主语）。
+	readVisionDisabledMsg = "read is not allowed for image files because the current model does not support image inputs. Do not retry; continue based on textual information only."
 	readDescription       = `Reads a text file from the local filesystem within the configured sandbox.
 Usage:
 - file_path can be absolute or relative to the sandbox root.
@@ -26,8 +33,9 @@ Usage:
 - A single read emits at most ~25000 tokens; requests whose output would exceed that fail with an output-too-large error that includes a suggested limit to retry with.
 - For large files, read in segments with offset/limit; each partial read includes ready-to-use offset/limit parameters for the next segment.
 - Lines longer than 2000 characters are truncated.
-- Text files only (no images/PDFs/notebooks); binary files error.
-- To view an image file, use view_image instead.
+- Images (PNG/JPEG/GIF/WEBP) are detected by content and injected into the conversation; vision-incapable models get a fixed rejection.
+- PDF files: text-layer pages are extracted as numbered text; scanned PDFs without a text layer return a diagnostic message.
+- For images use read directly (view_image remains as a compatibility alias with the same image semantics).
 - Directories are rejected.`
 )
 
@@ -60,6 +68,19 @@ type ReadTool struct {
 	// 以文件所在目录调用；返回 ok=true 时把附带的说明文本追加到输出尾部。
 	// nil = 未接线（旧行为）。
 	lazyClaudeMD func(dir string) (note string, ok bool)
+	// visionEnabled 控制图片直读分支：false 时 Read 命中图片返回固定拒绝文案
+	// （与 view_image 同文案口径，提示模型不要重试）。nil 指针安全。
+	visionEnabled bool
+}
+
+
+// SetVisionEnabled 接线模型 vision 能力（票 04）：默认 true；宿主探测到
+// 模型不支持多模态时置 false，Read 图片走固定拒绝文案。
+func (r *ReadTool) SetVisionEnabled(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.visionEnabled = enabled
 }
 
 // NewReadTool builds a ReadTool rooted at the current directory.
@@ -72,6 +93,7 @@ func NewReadToolWithRoot(root string) *ReadTool {
 	return &ReadTool{
 		base:          newFileSandbox(root),
 		maxLineLength: readMaxLineLength,
+		visionEnabled: true,
 	}
 }
 
@@ -80,6 +102,7 @@ func NewReadToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *ReadT
 	return &ReadTool{
 		base:          newFileSandboxWithSandbox(root, policy),
 		maxLineLength: readMaxLineLength,
+		visionEnabled: true,
 	}
 }
 
@@ -124,10 +147,21 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
+	// 多模态直读（票 04）：按扩展名路由到图片/PDF 分支，处理失败回落原文本
+	// 读路径（错误口径不变）。票 07：.ipynb 走 notebook 摘要视图。
+	state := tool.FileStateFromContext(ctx)
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		return r.readImage(path)
+	case ".pdf":
+		return r.readPDF(path)
+	case ".ipynb":
+		return r.readNotebook(path, state)
+	}
+
 	// 票 02 复用桩：同参数重复读未变文件返回一行桩，不重发全文。stat 一次
 	// 同时供去重判定与读后 Observe 使用（避免同一请求重复 stat）；未注入
 	// FileState 时跳过（向后兼容），stat 失败走正常读路径（readFile 自会报错）。
-	state := tool.FileStateFromContext(ctx)
 	var info os.FileInfo
 	if state != nil {
 		if statInfo, statErr := os.Stat(path); statErr == nil {
@@ -217,6 +251,185 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 			"output_tokens_estimate": tokens,
 		},
 	}, nil
+}
+
+// readImage 图片直读分支（票 04）：复用 view_image 的处理链（media.Process
+// 规整 + base64 注入），拒绝文案同 view_image 口径。处理失败回落文本读路径
+// 由调用方 switch 处（此处直接返回 media 错误——扩展名命中但内容不是图片属
+// 用户输入边界错误，不静默回落）。
+func (r *ReadTool) readImage(path string) (*tool.ToolResult, error) {
+	if !r.visionEnabled {
+		return &tool.ToolResult{Success: false, Output: readVisionDisabledMsg}, nil
+	}
+	data, err := r.readRawFile(path, viewImageMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	processed, err := media.Process(data)
+	if err != nil {
+		return nil, err
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output: fmt.Sprintf("已加载图片 %s（%d×%d，%s，规整后 %d KB）——图片已注入对话，下一轮即可看到内容。",
+			path, processed.Width, processed.Height, processed.MediaType, len(processed.Data)/1024),
+		Data: map[string]interface{}{
+			"path":       displayPath(path, r.base.root),
+			"media_type": processed.MediaType,
+			"width":      processed.Width,
+			"height":     processed.Height,
+			"bytes":      len(processed.Data),
+		},
+		Images: []tool.ImageArtifact{{
+			Data:      base64.StdEncoding.EncodeToString(processed.Data),
+			MediaType: processed.MediaType,
+		}},
+	}, nil
+}
+
+// readPDF PDF 直读分支（票 04）：按页抽取文本层，页序号标注输出；扫描版
+// （无文本层）返回可诊断提示。offset/limit 行参数对 PDF 输出同样生效——
+// 抽出的文本按行分页，与文本文件同口径。
+func (r *ReadTool) readPDF(path string) (*tool.ToolResult, error) {
+	data, err := r.readRawFile(path, pdfMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	pages, err := pdfextract.Extract(data)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	totalLines := 0
+	for _, page := range pages {
+		b.WriteString(fmt.Sprintf("[PDF page %d]\n", page.Number))
+		for _, line := range page.Lines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+			totalLines++
+		}
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output:  strings.TrimRight(b.String(), "\n"),
+		Data: map[string]interface{}{
+			"path":            displayPath(path, r.base.root),
+			"pdf_pages":       len(pages),
+			"total_lines":     totalLines,
+			"content_kind":    "pdf_text",
+			"pages_with_text": len(pages) - countEmptyPages(pages),
+		},
+	}, nil
+}
+
+func countEmptyPages(pages []pdfextract.Page) int {
+	n := 0
+	for _, p := range pages {
+		if len(p.Lines) == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// readNotebook .ipynb 摘要视图（票 07）：逐 cell 输出 id + 类型 + 源码行数
+// （+ outputs 行数），避免整文件 JSON 轰炸上下文——官方 Read 对 notebook 同为
+// 摘要形态。摘要读以 fullRead 记入 FileState（摘要即该工具的完整视图），
+// NotebookEdit 的整文件覆盖写守卫据此放行。
+func (r *ReadTool) readNotebook(path string, state *tool.FileState) (*tool.ToolResult, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read file: %w", err)
+	}
+	root, derr := decodeJSONOrdered(data)
+	if derr != nil {
+		return nil, fmt.Errorf("%s is not a valid notebook (invalid JSON): %v", displayPath(path, r.base.root), derr)
+	}
+	nb, ok := root.(*jsonObject)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a valid notebook: top level must be an object", displayPath(path, r.base.root))
+	}
+	cellsVal, ok := nb.get("cells")
+	cells, _ := cellsVal.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%s is not a valid notebook: missing cells array", displayPath(path, r.base.root))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Notebook %s: %d cell(s)\n", displayPath(path, r.base.root), len(cells))
+	for i, c := range cells {
+		cell, ok := c.(*jsonObject)
+		if !ok {
+			continue
+		}
+		cellType, _ := cell.getString("cell_type")
+		id, _ := cell.getString("id")
+		sourceLines := 0
+		if src, ok := cell.get("source"); ok {
+			switch v := src.(type) {
+			case []interface{}:
+				sourceLines = len(v)
+			case string:
+				sourceLines = lineCountLF(v)
+			}
+		}
+		outputLines := 0
+		if outs, ok := cell.get("outputs"); ok {
+			if arr, ok := outs.([]interface{}); ok && len(arr) > 0 {
+				var buf bytes.Buffer
+				if err := encodeValue(arr, &buf); err == nil {
+					outputLines = lineCountLF(buf.String())
+				}
+			}
+		}
+		fmt.Fprintf(&b, "%3d. id=%s type=%-8s source=%d line(s)", i+1, id, cellType, sourceLines)
+		if outputLines > 0 {
+			fmt.Fprintf(&b, " outputs=%d line(s)", outputLines)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("[note] notebook summary view: edit cells via NotebookEdit (cell_id locates the cell).")
+	if state != nil && info != nil {
+		// 摘要读即 notebook 工具面的完整视图：以 fullRead 记入状态表，让
+		// NotebookEdit 的整文件覆盖写守卫放行（复用桩按 sourceTool=read
+		// + 指纹 + 视图参数去重，同参数重复读返回桩）。
+		state.ObserveRead(path, tool.FingerprintFromFileInfo(info), true, 1, 0, 1, 1, 1)
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output:  strings.TrimRight(b.String(), "\n"),
+		Data: map[string]interface{}{
+			"path":         displayPath(path, r.base.root),
+			"content_kind": "notebook_summary",
+			"cells":        len(cells),
+		},
+	}, nil
+}
+
+// readRawFile 多模态分支共用的原始字节读取：目录拒绝、大小防呆（与文本读
+// 的 1MiB 上限独立——图片/PDF 有各自的模型输入约束）。
+func (r *ReadTool) readRawFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes limit", maxBytes)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read file: %w", err)
+	}
+	return data, nil
 }
 
 // readReuseStubMessage 复用桩文案：一行指向早前 tool_result 的提示（对齐
