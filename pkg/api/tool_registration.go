@@ -76,6 +76,8 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				tools = append(tools, bash,
 					toolbuiltin.NewBashJobOutputTool(bash),
 					toolbuiltin.NewBashJobStopTool(bash),
+					toolbuiltin.NewMonitorTool(bash),
+					toolbuiltin.NewPowerShellToolWithRoot(opts.ProjectRoot))
 				continue
 			}
 			// memory_review/memory_save 依赖 Memory 配置（桶目录解析闭包由
