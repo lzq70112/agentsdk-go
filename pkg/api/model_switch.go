@@ -1,0 +1,115 @@
+package api
+
+import (
+	"context"
+	"strings"
+	"sync"
+
+	"github.com/lzq70112/agentsdk-go/pkg/hooks"
+)
+
+// sessionModelSwitches 记录会话 → 最近一次选中的模型标识。ModelSwitch hooks
+// （票 12 遗留接线）在会话内模型标识变化时触发：标识取请求命名名（NamedModels
+// 命中），否则档位名，否则 "default"。首次记录只建立基线不发事件——"切换"
+// 需要一个此前模型；子代理回合不记账（其模型映射不代表主对话的选择）。
+type sessionModelSwitches struct {
+	mu     sync.Mutex
+	lastBy map[string]string
+}
+
+func newSessionModelSwitches() *sessionModelSwitches {
+	return &sessionModelSwitches{lastBy: map[string]string{}}
+}
+
+// record 记录会话本次选中模型，返回（上一标识, 是否构成切换）。sessionID 为空
+// 不记账、不触发。
+func (s *sessionModelSwitches) record(sessionID, modelKey string) (string, bool) {
+	sessionID = strings.TrimSpace(sessionID)
+	if s == nil || sessionID == "" || strings.TrimSpace(modelKey) == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.lastBy[sessionID]
+	s.lastBy[sessionID] = modelKey
+	return prev, ok && prev != modelKey
+}
+
+func turnModelKey(selectedName string, selectedTier ModelTier) string {
+	if name := strings.TrimSpace(selectedName); name != "" {
+		return name
+	}
+	if tier := strings.TrimSpace(string(selectedTier)); tier != "" {
+		return tier
+	}
+	return "default"
+}
+
+// emitPreModelSwitch 在回合选模变化时发布 PreModelSwitch（旁路能力，失败仅记
+// 日志），发生在本回合模型调用之前。
+func (rt *Runtime) emitPreModelSwitch(ctx context.Context, adapter *runtimeHookAdapter, evt hooks.ModelSwitchPayload) {
+	if adapter == nil {
+		return
+	}
+	emitCtx := ctx
+	if emitCtx == nil {
+		emitCtx = context.Background()
+	}
+	if err := adapter.PreModelSwitch(emitCtx, evt); err != nil {
+		runtimeLogger.warnf("agentsdk: PreModelSwitch hook failed: session=%s from=%s to=%s err=%v", evt.SessionID, evt.From, evt.To, err)
+	}
+}
+
+// modelSwitchPayloadKey 是回合 ctx 上的待发布 PostModelSwitch 载荷：PreModelSwitch
+// 判定命中切换时挂载，runLoop 成功返回后消费发布（失败/取消路径不发布）。
+type modelSwitchPayloadKey struct{}
+
+func withModelSwitchPayload(ctx context.Context, evt hooks.ModelSwitchPayload) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, modelSwitchPayloadKey{}, evt)
+}
+
+// emitPostModelSwitch 在切换回合成功收尾后发布 PostModelSwitch（旁路能力，
+// 失败仅记日志）。
+func (rt *Runtime) emitPostModelSwitch(adapter *runtimeHookAdapter, evt hooks.ModelSwitchPayload) {
+	if adapter == nil {
+		return
+	}
+	if err := adapter.PostModelSwitch(context.Background(), evt); err != nil {
+		runtimeLogger.warnf("agentsdk: PostModelSwitch hook failed: session=%s from=%s to=%s err=%v", evt.SessionID, evt.From, evt.To, err)
+	}
+}
+
+// emitPendingPostModelSwitch 消费回合 ctx 上挂载的切换载荷（无则跳过），
+// 在切换回合成功收尾后发布 PostModelSwitch。
+func (rt *Runtime) emitPendingPostModelSwitch(ctx context.Context, adapter *runtimeHookAdapter) {
+	if ctx == nil {
+		return
+	}
+	evt, ok := ctx.Value(modelSwitchPayloadKey{}).(hooks.ModelSwitchPayload)
+	if !ok {
+		return
+	}
+	rt.emitPostModelSwitch(adapter, evt)
+}
+
+// emitTurnCompletedNotification 在回合正常收尾时发布 Notification 事件
+// （票 12 遗留接线；对照官方 Notification face 的 turn 完成/空闲提示语义；
+// 旁路能力，失败仅记日志）。
+func (rt *Runtime) emitTurnCompletedNotification(ctx context.Context, adapter *runtimeHookAdapter, sessionID string) {
+	if adapter == nil {
+		return
+	}
+	emitCtx := ctx
+	if emitCtx == nil {
+		emitCtx = context.Background()
+	}
+	if err := adapter.Notification(emitCtx, hooks.NotificationPayload{
+		SessionID: sessionID,
+		Message:   "Turn completed",
+	}); err != nil {
+		runtimeLogger.warnf("agentsdk: Notification hook failed: session=%s err=%v", sessionID, err)
+	}
+}

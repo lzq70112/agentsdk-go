@@ -72,6 +72,11 @@ rt, _ := api.New(ctx, api.Options{
 | SubagentStart | 子 Agent 启动 | agent_type |
 | SubagentStop | 子 Agent 停止 | agent_type |
 | Stop | Agent 停止 | (无 matcher) |
+| SubagentComplete | 后台子代理结束（**本项目自有扩展**，非官方 hooks 事件） | agent_name |
+| PreCompact / PostCompact | 全量压缩前/后 | (无 matcher，会话级) |
+| PreModelSwitch / PostModelSwitch | 会话内模型切换前后 | 目标模型名 |
+| FileChanged | bash 改动了此前已读的文件 | (无 matcher，会话级) |
+| Notification | 会话级通知（需审批、回合完成等） | (无 matcher，会话级) |
 
 ## Payload 格式 (扁平化)
 

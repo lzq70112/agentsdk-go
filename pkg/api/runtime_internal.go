@@ -120,6 +120,21 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		recorder:          prep.recorder,
 		disableSafetyHook: rt.opts.DisableSafetyHook,
 	}
+	// 票 12 遗留接线：会话内模型标识变化时在回合模型调用前发 PreModelSwitch。
+	// 切换判定记账在会话模型表上（首次记录只建基线不触发）；PostModelSwitch
+	// 在 runLoop 成功返回后发布（见 runLoop 尾部）。
+	if switchFrom, switched := rt.modelSwitches.record(prep.normalized.SessionID, turnModelKey(selectedName, selectedTier)); switched {
+		rt.emitPreModelSwitch(prep.ctx, hookAdapter, hooks.ModelSwitchPayload{
+			SessionID: prep.normalized.SessionID,
+			From:      switchFrom,
+			To:        turnModelKey(selectedName, selectedTier),
+		})
+		prep.ctx = withModelSwitchPayload(prep.ctx, hooks.ModelSwitchPayload{
+			SessionID: prep.normalized.SessionID,
+			From:      switchFrom,
+			To:        turnModelKey(selectedName, selectedTier),
+		})
+	}
 	switch {
 	case rt.memory != nil:
 		hookAdapter.memoryGuard = rt.memory.guard
@@ -426,6 +441,8 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 				// 工具请求收尾（如提问超时需等待用户指示）：不再进行下一轮
 				// 模型迭代，以当前响应干净结束回合。
 				runErr = nil
+				rt.emitTurnCompletedNotification(ctx, hookAdapter, prep.normalized.SessionID)
+				rt.emitPendingPostModelSwitch(ctx, hookAdapter)
 				return resp, nil
 			}
 		}
@@ -454,6 +471,8 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 				}
 			}
 			runErr = nil
+			rt.emitTurnCompletedNotification(ctx, hookAdapter, prep.normalized.SessionID)
+			rt.emitPendingPostModelSwitch(ctx, hookAdapter)
 			return resp, nil
 		}
 	}

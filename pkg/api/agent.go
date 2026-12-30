@@ -91,6 +91,9 @@ type Runtime struct {
 	// prunes 是会话 → 修剪状态账本（ContextAssembler 的决策来源）：微压缩
 	// 记账（票 04）与宿主 sidecar 恢复（票 05）都写这里。
 	prunes *sessionPruneStates
+	// modelSwitches 是会话 → 最近选中模型标识（票 12 遗留接线）：会话内模型
+	// 切换时触发 Pre/PostModelSwitch hooks。
+	modelSwitches *sessionModelSwitches
 	// checkpoints 是会话 → 快照管理器（票 05）：写类工具落盘前自动快照与
 	// Rewind 的状态面；nil 表示未启用（WithCheckpointStore 未设置）。
 	checkpoints *sessionCheckpointManagers
@@ -332,22 +335,23 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		opts:        opts,
-		sbRoot:      sbRoot,
-		registry:    registry,
-		executor:    executor,
-		hooks:       hooks,
-		histories:   histories,
-		compactor:   compactor,
-		deferred:    deferred,
-		subagent:    subagent,
-		bash:        bash,
-		reminders:   newReminderEngine(),
-		commands:    pluginCommands(plugins),
-		fileStates:  fileStates,
-		prunes:      prunes,
-		checkpoints: checkpoints,
-		assembler:   newContextAssembler(prunes),
+		opts:          opts,
+		sbRoot:        sbRoot,
+		registry:      registry,
+		executor:      executor,
+		hooks:         hooks,
+		histories:     histories,
+		compactor:     compactor,
+		deferred:      deferred,
+		subagent:      subagent,
+		bash:          bash,
+		reminders:     newReminderEngine(),
+		commands:      pluginCommands(plugins),
+		fileStates:    fileStates,
+		prunes:        prunes,
+		modelSwitches: newSessionModelSwitches(),
+		checkpoints:   checkpoints,
+		assembler:     newContextAssembler(prunes),
 	}
 	if subagent != nil {
 		subagent.bindRuntime(rt)

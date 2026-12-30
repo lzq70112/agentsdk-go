@@ -164,6 +164,24 @@ func (t *runtimeToolExecutor) withoutHistory() *runtimeToolExecutor {
 	return &clone
 }
 
+// emitNotification 发布会话级 Notification 事件（票 12 遗留接线；旁路能力，
+// 失败仅记日志，不影响主流程）。
+func (t *runtimeToolExecutor) emitNotification(ctx context.Context, message string) {
+	if t == nil || t.hooks == nil {
+		return
+	}
+	emitCtx := ctx
+	if emitCtx == nil {
+		emitCtx = context.Background()
+	}
+	if err := t.hooks.Notification(emitCtx, hooks.NotificationPayload{
+		SessionID: t.sessionID,
+		Message:   message,
+	}); err != nil {
+		runtimeLogger.warnf("[api:toolExec] Notification hook failed: session=%s err=%v", t.sessionID, err)
+	}
+}
+
 func (t *runtimeToolExecutor) measureUsage() sandbox.ResourceUsage {
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
@@ -275,6 +293,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 票 09：拒绝文案同用生效模式（写死配置值会把 plan 态拒绝报成原模式）。
 	effectiveMode := t.effectivePermMode()
 	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
+		// 票 12 遗留接线：工具需审批/被权限模式拦下 → Notification 事件
+		//（对照官方 Notification face 的 permission 面语义；旁路，失败仅记日志）。
+		if decision == permissionNeedApproval {
+			t.emitNotification(ctx, fmt.Sprintf("Permission needed to use %s (mode %s)", call.Name, effectiveMode))
+		}
 		if request, ok := func() (func() (bool, error), bool) {
 			if decision == permissionNeedApproval {
 				return t.requestApproval(ctx, call.Name, call.Arguments)
@@ -376,11 +399,22 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 	result, err := t.executor.Execute(ctx, callSpec)
 	if watchStale {
-		if hint := staleFileHint(t.fileState.StaleFiles(), staleBefore); hint != "" && result != nil && result.Result != nil {
-			if result.Result.Output == "" {
-				result.Result.Output = hint
-			} else {
-				result.Result.Output += "\n" + hint
+		changed := staleChangedFiles(t.fileState.StaleFiles(), staleBefore)
+		if len(changed) > 0 {
+			// 票 12 遗留接线：本次命令改动了已读文件 → FileChanged 事件
+			//（旁路能力，失败仅记日志，不影响工具结果）。
+			if hookErr := t.hooks.FileChanged(ctx, hooks.FileChangedPayload{
+				SessionID: t.sessionID,
+				Files:     changed,
+			}); hookErr != nil {
+				runtimeLogger.warnf("[api:toolExec] FileChanged hook failed: session=%s err=%v", t.sessionID, hookErr)
+			}
+			if hint := staleFileHint(changed); hint != "" && result != nil && result.Result != nil {
+				if result.Result.Output == "" {
+					result.Result.Output = hint
+				} else {
+					result.Result.Output += "\n" + hint
+				}
 			}
 		}
 	}
@@ -496,16 +530,21 @@ func stalePathSet(paths []string) map[string]struct{} {
 	return set
 }
 
-// staleFileHint 对比 bash 执行前后的 stale 文件集合，为本次命令新改动的
-// 已读文件生成一行重读注记（文案与 FileState.Guard 的 stale 错误同族）；
-// 无命中返回空串（结果不附加任何内容）。
-func staleFileHint(after []string, before map[string]struct{}) string {
+// staleChangedFiles 对比 bash 执行前后的 stale 文件集合，返回本次命令新改动
+// 的已读文件路径（FileChanged 事件与重读注记共用同一事实源）。
+func staleChangedFiles(after []string, before map[string]struct{}) []string {
 	var changed []string
 	for _, path := range after {
 		if _, ok := before[path]; !ok {
 			changed = append(changed, path)
 		}
 	}
+	return changed
+}
+
+// staleFileHint 为本次命令新改动的已读文件生成一行重读注记（文案与
+// FileState.Guard 的 stale 错误同族）；无命中返回空串（结果不附加任何内容）。
+func staleFileHint(changed []string) string {
 	if len(changed) == 0 {
 		return ""
 	}

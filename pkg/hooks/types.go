@@ -11,13 +11,16 @@ import (
 type EventType string
 
 const (
-	PreToolUse       EventType = "PreToolUse"
-	PostToolUse      EventType = "PostToolUse"
-	SessionStart     EventType = "SessionStart"
-	SessionEnd       EventType = "SessionEnd"
-	Stop             EventType = "Stop"
-	SubagentStart    EventType = "SubagentStart"
-	SubagentStop     EventType = "SubagentStop"
+	PreToolUse    EventType = "PreToolUse"
+	PostToolUse   EventType = "PostToolUse"
+	SessionStart  EventType = "SessionStart"
+	SessionEnd    EventType = "SessionEnd"
+	Stop          EventType = "Stop"
+	SubagentStart EventType = "SubagentStart"
+	SubagentStop  EventType = "SubagentStop"
+	// SubagentComplete 为本项目自有扩展（非官方 hooks.md 事件目录成员，票 12
+	// 约定）：后台子代理结束时发布，携带 TaskID/Name/Status/Output 等富载荷，
+	// 供 IM 前端推送结果卡。官方对照事件是 SubagentStop（子代理停止信号）。
 	SubagentComplete EventType = "SubagentComplete"
 
 	// 票 12 P2：hooks 高频事件族（对照官方 hooks.md 事件目录的压缩/模型
