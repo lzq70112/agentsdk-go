@@ -63,6 +63,13 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				if !sandboxDisabled && opts.Sandbox.ResourceLimit.MaxProcesses > 0 {
 					bash.SetProcessLimit(opts.Sandbox.ResourceLimit.MaxProcesses)
 				}
+				// 出网白名单代理接线（票 07）：沙箱启用 + settings 配置了域
+				// 名白名单时，bash 子进程环境注入指向宿主白名单代理的
+				// HTTP(S)_PROXY——curl 等遵循代理变量的客户端出网即经白名
+				// 单判定；沙箱关闭或无白名单不接线（旧行为）。
+				if !sandboxDisabled && opts.sandboxNetProxy != nil && opts.sandboxNetProxy.addr != "" {
+					bash.SetNetworkProxy("http://" + opts.sandboxNetProxy.addr)
+				}
 				if entry == EntryPointCLI {
 					bash.AllowShellMetachars(true)
 				}

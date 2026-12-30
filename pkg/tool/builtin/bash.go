@@ -116,6 +116,9 @@ type BashTool struct {
 	processLimit int
 	// runningCommands 是当前在跑命令计数（Enter/Exit 成对维护）。
 	runningCommands atomic.Int64
+	// networkProxy 出网代理地址（票 07，空 = 不注入）：非空时子进程环境追
+	// 加 HTTP_PROXY/HTTPS_PROXY 指向宿主白名单代理（NO_PROXY 排除环回）。
+	networkProxy string
 }
 
 // SetCommandAllowlist 设置 bash 命令白名单。语义：
@@ -151,11 +154,64 @@ func (b *BashTool) SetChildEnvAllowlist(names []string) {
 }
 
 // childEnv 按白名单配置构造子进程环境：未配置时全量继承，配置时过滤。
+// networkProxy 非空时追加 HTTP(S)_PROXY/NO_PROXY（票 07 出网白名单接线）。
 func (b *BashTool) childEnv(env []string) []string {
 	if b == nil {
 		return bashChildEnv(env, nil)
 	}
-	return bashChildEnv(env, b.childEnvAllowlist)
+	out := bashChildEnv(env, b.childEnvAllowlist)
+	if b.networkProxy != "" {
+		out = bashAppendEnv(out,
+			"HTTP_PROXY="+b.networkProxy,
+			"HTTPS_PROXY="+b.networkProxy,
+			"http_proxy="+b.networkProxy,
+			"https_proxy="+b.networkProxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+			"no_proxy=localhost,127.0.0.1,::1",
+		)
+	}
+	return out
+}
+
+// SetNetworkProxy 注入出网代理地址（票 07）：非空时子进程环境追加
+// HTTP_PROXY/HTTPS_PROXY 指向宿主白名单代理，bash 内 curl 等遵循代理环境
+// 变量的客户端出网即经白名单判定；空串 = 不注入（旧行为）。运行期设置对
+// 后续命令生效。
+func (b *BashTool) SetNetworkProxy(addr string) {
+	if b == nil {
+		return
+	}
+	b.networkProxy = strings.TrimSpace(addr)
+}
+
+// bashAppendEnv 覆盖或追加环境条目（同名变量以新值替换，保持其余原序）。
+func bashAppendEnv(env []string, entries ...string) []string {
+	byName := make(map[string]string, len(entries))
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name, _, _ := strings.Cut(e, "=")
+		byName[name] = e
+		names = append(names, name)
+	}
+	out := make([]string, 0, len(env)+len(entries))
+	seen := make(map[string]struct{}, len(names))
+	for _, e := range env {
+		name, _, _ := strings.Cut(e, "=")
+		if _, ok := byName[name]; ok {
+			if _, dup := seen[name]; !dup {
+				seen[name] = struct{}{}
+				out = append(out, byName[name])
+			}
+			continue
+		}
+		out = append(out, e)
+	}
+	for _, name := range names {
+		if _, ok := seen[name]; !ok {
+			out = append(out, byName[name])
+		}
+	}
+	return out
 }
 
 // NewBashTool builds a BashTool rooted at the current directory.

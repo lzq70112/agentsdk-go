@@ -103,10 +103,11 @@ func matchesHost(target, allowed string) bool {
 	if target == allowed {
 		return true
 	}
-	// wildcard prefix
+	// wildcard prefix：必须命中「.suffix」边界，避免 notexample.com 误匹配
+	// *.example.com（票 07 验收②钉住的规则行为）。
 	if strings.HasPrefix(allowed, "*.") {
 		suffix := strings.TrimPrefix(allowed, "*.")
-		return strings.HasSuffix(target, suffix)
+		return strings.HasSuffix(target, "."+suffix) || target == suffix
 	}
 	return strings.HasSuffix(target, "."+allowed)
 }

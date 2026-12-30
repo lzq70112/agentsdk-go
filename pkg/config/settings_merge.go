@@ -186,6 +186,7 @@ func mergeSandboxNetwork(lower, higher *SandboxNetworkConfig) *SandboxNetworkCon
 	}
 	out := cloneSandboxNetwork(lower)
 	out.AllowUnixSockets = mergeStringSlices(lower.AllowUnixSockets, higher.AllowUnixSockets)
+	out.AllowDomains = mergeStringSlices(lower.AllowDomains, higher.AllowDomains)
 	if higher.AllowLocalBinding != nil {
 		out.AllowLocalBinding = boolPtr(*higher.AllowLocalBinding)
 	}
@@ -447,6 +448,7 @@ func cloneSandboxNetwork(src *SandboxNetworkConfig) *SandboxNetworkConfig {
 	}
 	out := *src
 	out.AllowUnixSockets = mergeStringSlices(nil, src.AllowUnixSockets)
+	out.AllowDomains = mergeStringSlices(nil, src.AllowDomains)
 	if src.HTTPProxyPort != nil {
 		v := *src.HTTPProxyPort
 		out.HTTPProxyPort = &v

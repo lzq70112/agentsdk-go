@@ -239,6 +239,19 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// 票 06：受限 bash 的 FS 写守卫与 Manager 同源（root + AllowedPaths +
 	// memory 目录放行面），沙箱禁用时为 nil 不接线。
 	opts.sandboxFS = sandboxFileSystemPolicy(sbox)
+	// 票 07：出网白名单代理——沙箱启用 + settings 配置了域名白名单时启动
+	// 宿主内嵌代理（fail-closed），受限 bash 经 HTTP(S)_PROXY 出网；代理监
+	// 听失败则整次 New 失败（不静默降级成无白名单直连）。
+	sandboxEnabled := settings == nil || settings.Sandbox == nil ||
+		settings.Sandbox.Enabled == nil || *settings.Sandbox.Enabled
+	allowDomains := settingsNetworkAllowDomains(settings)
+	if sandboxEnabled && len(allowDomains) > 0 {
+		netProxy, err := startSandboxNetworkProxy(allowDomains)
+		if err != nil {
+			return nil, err
+		}
+		opts.sandboxNetProxy = netProxy
+	}
 	// 票 05：快照相对路径解析基准默认与写入面同源（sandbox root），保证
 	// rewind 恢复到模型实际写的路径。注意：宿主显式配置 Sandbox.Root ≠
 	// ProjectRoot 时，快照相对路径按 Sandbox.Root 解析——与沙箱写入面一致
@@ -570,6 +583,9 @@ func (rt *Runtime) Close() error {
 		if rt.bash != nil {
 			rt.bash.ShutdownJobs()
 		}
+
+		// 停掉出网白名单代理（票 07）：生命周期与 Runtime 绑定。
+		rt.opts.sandboxNetProxy.stop()
 
 		// 停掉 auto memory 的后台工作（异步召回预取 + 抽取子代理）并等待退出。
 		rt.memory.shutdown()

@@ -458,6 +458,11 @@ type Options struct {
 	// 边界与 Manager.CheckPath 同源；Manager 未配置 FS 策略时为 nil（不接
 	// 线，旧行为）。仅 New() 内部设置，宿主不可见。
 	sandboxFS sandbox.FileSystemPolicy
+	// sandboxNetProxy 是受限会话的出网白名单代理（票 07）：settings 配置了
+	// 域名白名单且沙箱启用时由 New() 启动，registerTools 把它的地址注入受
+	// 限 bash 的 HTTP(S)_PROXY；nil = 未接线（沙箱关闭或无白名单）。仅
+	// New() 内部设置，Runtime.Close 时停止。
+	sandboxNetProxy *sandboxNetworkProxy
 	// checkpointStore 是宿主指定的快照库目录（票 05）：非空时启用写类工具
 	// 落盘前自动快照与 Runtime.Rewind/ListCheckpoints；空 = 禁用（行为与
 	// 历史版本一致）。仅 New() 内部消费，宿主经 WithCheckpointStore 或导出

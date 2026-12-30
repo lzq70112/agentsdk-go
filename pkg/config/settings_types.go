@@ -96,6 +96,10 @@ type SandboxNetworkConfig struct {
 	AllowLocalBinding *bool    `json:"allowLocalBinding,omitempty"` // Allow binding to localhost ports (macOS).
 	HTTPProxyPort     *int     `json:"httpProxyPort,omitempty"`     // Port for custom HTTP proxy if bringing your own.
 	SocksProxyPort    *int     `json:"socksProxyPort,omitempty"`    // Port for custom SOCKS5 proxy if bringing your own.
+	// AllowDomains 是出网域名白名单（票 07）：非空时受限会话 bash 出网经宿主
+	// 内嵌白名单代理，白名单外域名被拒绝（fail-closed）。支持 `*.example.com`
+	// 通配与裸域名隐式子域匹配。
+	AllowDomains []string `json:"allowDomains,omitempty"`
 }
 
 // BashOutputConfig configures when bash output is spooled to disk.
