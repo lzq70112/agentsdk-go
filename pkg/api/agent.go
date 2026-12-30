@@ -223,6 +223,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// 需要 server 级 Deferred 标志（票11）；工具的实际连接注册仍在其后的
 	// registerMCPServers 进行，此处只是纯配置合并，无 IO。
 	opts.mcpServers = collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins))
+	// webfetch 域名权限：把当前 sandbox 的网络策略交给工具（New 时已构造），
+	// 工具 Execute 时按目标 host 校验；Manager 为 nil 时工具侧自行放行。
+	opts.webFetchNetPolicy = sandboxNetworkPolicy(sbox)
 	subagent, bash, err := registerTools(registry, opts, settings, opts.skReg)
 	if err != nil {
 		return nil, err

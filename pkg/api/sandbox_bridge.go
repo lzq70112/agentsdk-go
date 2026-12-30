@@ -87,6 +87,14 @@ func buildSandboxManager(opts Options, settings *config.Settings) (*sandbox.Mana
 	return sandbox.NewManager(fs, nw, sandbox.NewResourceLimiter(opts.Sandbox.ResourceLimit)), root
 }
 
+// sandboxNetworkPolicy 提取 Manager 内的网络策略（无配置时为 nil）。
+func sandboxNetworkPolicy(m *sandbox.Manager) sandbox.NetworkPolicy {
+	if m == nil {
+		return nil
+	}
+	return m.NetworkPolicy()
+}
+
 func additionalSandboxPaths(settings *config.Settings) []string {
 	if settings == nil || settings.Permissions == nil {
 		return nil

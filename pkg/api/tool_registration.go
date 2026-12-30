@@ -74,6 +74,18 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				}
 				continue
 			}
+			// webfetch 域名权限：构造时注入当前 sandbox 的 NetworkPolicy
+			// （未配网络策略时为 nil，工具侧放行，由 deny 规则兜底）。
+			if canonicalToolName(name) == "webfetch" {
+				tools = append(tools, toolbuiltin.NewWebFetchToolWithPolicy(opts.webFetchNetPolicy))
+				continue
+			}
+			// websearch 同票03 接缝：出站请求固定发 Brave API，按目标 host
+			// 校验网络策略，被 deny 的 host 不发起请求（工具侧返回明确错误）。
+			if canonicalToolName(name) == "websearch" {
+				tools = append(tools, toolbuiltin.NewWebSearchToolWithPolicy(opts.webFetchNetPolicy))
+				continue
+			}
 			ctor := factories[name]
 			if ctor == nil {
 				continue
@@ -238,7 +250,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

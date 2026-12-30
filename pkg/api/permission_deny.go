@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
@@ -14,6 +15,7 @@ const (
 	denyPrefix                   // "Bash(ssh:*)"：命令前缀匹配
 	denyExact                    // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
 	denyWildcard                 // "Bash(docker * ps)"：* 为通配段
+	denyDomain                   // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com 通配）
 )
 
 // denyRule 是一条已编译的 deny 规则。selector 规则只对 bash 工具生效
@@ -51,13 +53,53 @@ func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []stri
 			unenforceable = append(unenforceable, rule)
 			continue
 		}
-		if tool != "bash" {
-			unenforceable = append(unenforceable, rule)
+		if tool == "bash" {
+			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyKindFor(target), pattern: shellmatch.Compile(target)})
 			continue
 		}
-		compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyKindFor(target), pattern: shellmatch.Compile(target)})
+		// webfetch selector 规则：target 为域名/域名通配（* 段或后缀通配），
+		// 匹配 params["url"] 的 host。其余工具的 selector 规则仍不可执行。
+		if tool == "webfetch" && webFetchDenyTargetValid(target) {
+			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyDomain})
+			continue
+		}
+		unenforceable = append(unenforceable, rule)
 	}
 	return compiled, unenforceable
+}
+
+// webFetchDenyTargetValid 校验 webfetch deny target 是域名形态：允许精确域
+// （example.com）与通配（*.example.com、example.* 后缀通配），拒绝空段与
+// 协议前缀（规则写 URL 全文是常见误用，宁可告警不静默放行）。
+func webFetchDenyTargetValid(target string) bool {
+	if target == "" || strings.Contains(target, "://") {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ToLower(target), ".") {
+		if seg == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// webFetchHostMatches 判断 URL host 是否命中域名 deny 规则：支持精确、
+// *.suffix 与 suffix.* 通配，均按后缀语义对齐 sandbox.DomainAllowList。
+func webFetchHostMatches(host, target string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	target = strings.ToLower(strings.TrimSpace(target))
+	if host == "" || target == "" {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(target, "*."):
+		return strings.HasSuffix(host, "."+strings.TrimPrefix(target, "*."))
+	case strings.HasSuffix(target, ".*"):
+		prefix := strings.TrimSuffix(target, ".*")
+		return host == prefix || strings.HasPrefix(host, prefix+".")
+	default:
+		return host == target || strings.HasSuffix(host, "."+target)
+	}
 }
 
 func denyKindFor(target string) denyKind {
@@ -87,6 +129,19 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any) (string
 		}
 		if rule.kind == denyBare {
 			return rule.raw, true
+		}
+		// webfetch 域名规则匹配 params["url"] 的 host；取不到 host 时不匹配
+		// （工具侧对非法 URL 自行报错）。
+		if canon == "webfetch" && rule.kind == denyDomain {
+			rawURL, _ := params["url"].(string)
+			u, err := url.Parse(strings.TrimSpace(rawURL))
+			if err != nil || u == nil || u.Hostname() == "" {
+				continue
+			}
+			if webFetchHostMatches(u.Hostname(), denySelectorTarget(rule.raw)) {
+				return rule.raw, true
+			}
+			continue
 		}
 		// selector 规则只对 bash 生效；命令取不到时按不匹配处理。
 		if canon != "bash" {

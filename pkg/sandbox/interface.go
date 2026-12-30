@@ -141,3 +141,11 @@ func (m *Manager) Limits() ResourceLimits {
 	}
 	return m.rp.Limits()
 }
+
+// NetworkPolicy exposes the configured network policy (nil when unset).
+func (m *Manager) NetworkPolicy() NetworkPolicy {
+	if m == nil {
+		return nil
+	}
+	return m.nw
+}
