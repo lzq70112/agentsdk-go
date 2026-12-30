@@ -164,6 +164,12 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		approvals:       rt.approvals,
 		approvalTimeout: rt.opts.ToolApprovalTimeout,
 		planModes:       rt.planModes,
+		// 票 08：worktree 出入口状态面与宿主建树回调、会话 workdir 覆盖层。
+		worktrees:        rt.worktrees,
+		worktreeCreateFn: rt.opts.WorktreeCreateFunc,
+		workdirOverrides: rt.workdirOverrides,
+		bashTool:         rt.bash,
+		sandboxPolicy:    rt.opts.sandboxFS,
 	}
 	// 票 09：settings 配置 plan 模式时每个 Run 以 plan 只读态起步；restoreMode
 	// 存空串 = 批准退出后回到未拦截的执行模式（EnterPlanMode 进入的会话则

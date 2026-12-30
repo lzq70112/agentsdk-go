@@ -1,6 +1,7 @@
 package toolbuiltin
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,17 +18,17 @@ func TestFileSandboxResolveReadWrite(t *testing.T) {
 		root = resolved
 	}
 	fs := newFileSandboxWithSandbox(root, sandbox.NewFileSystemAllowList(root))
-	if _, err := fs.resolvePath(nil); err == nil {
+	if _, err := fs.resolvePath(context.Background(), nil); err == nil {
 		t.Fatalf("expected nil path error")
 	}
-	if _, err := fs.resolvePath(1); err == nil {
+	if _, err := fs.resolvePath(context.Background(), 1); err == nil {
 		t.Fatalf("expected non-string error")
 	}
-	if _, err := fs.resolvePath(" "); err == nil {
+	if _, err := fs.resolvePath(context.Background(), " "); err == nil {
 		t.Fatalf("expected empty path error")
 	}
 
-	path, err := fs.resolvePath("file.txt")
+	path, err := fs.resolvePath(context.Background(), "file.txt")
 	if err != nil {
 		t.Fatalf("resolve failed: %v", err)
 	}
@@ -85,7 +86,7 @@ func TestFileSandboxWriteLimits(t *testing.T) {
 }
 
 func TestFileSandboxNilAndDirErrors(t *testing.T) {
-	if _, err := (*fileSandbox)(nil).resolvePath("x"); err == nil {
+	if _, err := (*fileSandbox)(nil).resolvePath(context.Background(), "x"); err == nil {
 		t.Fatalf("expected nil sandbox error")
 	}
 	if _, err := (*fileSandbox)(nil).readFile("x"); err == nil {

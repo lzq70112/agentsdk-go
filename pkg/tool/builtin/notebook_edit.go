@@ -97,7 +97,7 @@ func (n *NotebookEditTool) Execute(ctx context.Context, params map[string]interf
 	if n == nil || n.base == nil {
 		return nil, errors.New("notebook edit tool is not initialised")
 	}
-	path, err := n.resolveNotebookPath(params)
+	path, err := n.resolveNotebookPath(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +323,7 @@ func newCellID(cells []interface{}) string {
 	}
 }
 
-func (n *NotebookEditTool) resolveNotebookPath(params map[string]interface{}) (string, error) {
+func (n *NotebookEditTool) resolveNotebookPath(ctx context.Context, params map[string]interface{}) (string, error) {
 	if params == nil {
 		return "", errors.New("params is nil")
 	}
@@ -331,7 +331,7 @@ func (n *NotebookEditTool) resolveNotebookPath(params map[string]interface{}) (s
 	if !ok {
 		return "", errors.New("notebook_path is required")
 	}
-	return n.base.resolvePath(raw)
+	return n.base.resolvePath(ctx, raw)
 }
 
 func (n *NotebookEditTool) parseEditMode(params map[string]interface{}) (string, error) {

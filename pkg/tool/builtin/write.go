@@ -64,7 +64,7 @@ func (w *WriteTool) Execute(ctx context.Context, params map[string]interface{}) 
 	if w == nil || w.base == nil {
 		return nil, errors.New("write tool is not initialised")
 	}
-	path, err := w.resolveFilePath(params)
+	path, err := w.resolveFilePath(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*to
 	}, nil
 }
 
-func (w *WriteTool) resolveFilePath(params map[string]interface{}) (string, error) {
+func (w *WriteTool) resolveFilePath(ctx context.Context, params map[string]interface{}) (string, error) {
 	if params == nil {
 		return "", errors.New("params is nil")
 	}
@@ -135,7 +135,7 @@ func (w *WriteTool) resolveFilePath(params map[string]interface{}) (string, erro
 	if !ok {
 		return "", errors.New("file_path is required")
 	}
-	return w.base.resolvePath(raw)
+	return w.base.resolvePath(ctx, raw)
 }
 
 func (w *WriteTool) parseContent(params map[string]interface{}) (string, error) {

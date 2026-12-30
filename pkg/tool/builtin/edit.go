@@ -78,7 +78,7 @@ func (e *EditTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if e == nil || e.base == nil {
 		return nil, errors.New("edit tool is not initialised")
 	}
-	path, err := e.resolveFilePath(params)
+	path, err := e.resolveFilePath(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +360,7 @@ func (e *EditTool) fillEmptyFile(path string, info os.FileInfo, newString string
 	}, nil
 }
 
-func (e *EditTool) resolveFilePath(params map[string]interface{}) (string, error) {
+func (e *EditTool) resolveFilePath(ctx context.Context, params map[string]interface{}) (string, error) {
 	if params == nil {
 		return "", errors.New("params is nil")
 	}
@@ -368,7 +368,7 @@ func (e *EditTool) resolveFilePath(params map[string]interface{}) (string, error
 	if !ok {
 		return "", errors.New("file_path is required")
 	}
-	return e.base.resolvePath(raw)
+	return e.base.resolvePath(ctx, raw)
 }
 
 func (e *EditTool) parseRequiredString(params map[string]interface{}, key string) (string, error) {

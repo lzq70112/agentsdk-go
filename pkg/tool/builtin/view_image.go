@@ -100,7 +100,7 @@ func (v *ViewImageTool) Execute(ctx context.Context, params map[string]interface
 	if !ok {
 		return nil, errors.New("path is required")
 	}
-	path, err := v.base.resolvePath(raw)
+	path, err := v.base.resolvePath(ctx, raw)
 	if err != nil {
 		return nil, err
 	}

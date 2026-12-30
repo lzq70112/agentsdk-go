@@ -74,11 +74,11 @@ func TestGrepTool_ResolveSearchPath_SandboxAndStatBranches(t *testing.T) {
 
 	tool := NewGrepToolWithSandbox(dir, sandbox.NewFileSystemAllowList(dir))
 
-	if _, _, err := tool.resolveSearchPath(map[string]any{"path": other}); err == nil || !strings.Contains(err.Error(), "sandbox") {
+	if _, _, err := tool.resolveSearchPath(context.Background(), map[string]any{"path": other}); err == nil || !strings.Contains(err.Error(), "sandbox") {
 		t.Fatalf("expected sandbox error for other dir, got %v", err)
 	}
 
-	if _, _, err := tool.resolveSearchPath(map[string]any{"path": "missing.txt"}); err == nil || !strings.Contains(err.Error(), "stat path") {
+	if _, _, err := tool.resolveSearchPath(context.Background(), map[string]any{"path": "missing.txt"}); err == nil || !strings.Contains(err.Error(), "stat path") {
 		t.Fatalf("expected stat error, got %v", err)
 	}
 }

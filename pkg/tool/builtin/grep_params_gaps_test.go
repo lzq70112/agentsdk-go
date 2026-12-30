@@ -1,6 +1,7 @@
 package toolbuiltin
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 )
@@ -48,7 +49,7 @@ func TestResolveSearchPath_PathTypeError(t *testing.T) {
 		t.Fatalf("eval symlinks: %v", err)
 	}
 	tool := NewGrepToolWithRoot(resolvedRoot)
-	if _, _, err := tool.resolveSearchPath(map[string]any{"path": 1}); err == nil {
+	if _, _, err := tool.resolveSearchPath(context.Background(), map[string]any{"path": 1}); err == nil {
 		t.Fatalf("expected error")
 	}
 }

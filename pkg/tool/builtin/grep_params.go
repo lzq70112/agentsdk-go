@@ -1,6 +1,7 @@
 package toolbuiltin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -278,7 +279,7 @@ func parseContextParams(params map[string]interface{}, maxContext int) (int, int
 	return before, after, nil
 }
 
-func (g *GrepTool) resolveSearchPath(params map[string]interface{}) (string, fs.FileInfo, error) {
+func (g *GrepTool) resolveSearchPath(ctx context.Context, params map[string]interface{}) (string, fs.FileInfo, error) {
 	raw, ok := params["path"]
 	if !ok {
 		return "", nil, errors.New("path is required")
@@ -293,7 +294,8 @@ func (g *GrepTool) resolveSearchPath(params map[string]interface{}) (string, fs.
 	}
 	candidate := value
 	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(g.root, candidate)
+		// 票 08：会话进 worktree 后相对路径基准切到树根。
+		candidate = filepath.Join(g.workdirOverride.BaseDir(ctx, g.root), candidate)
 	}
 	candidate = filepath.Clean(candidate)
 	if g.policy != nil {

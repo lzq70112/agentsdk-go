@@ -22,6 +22,11 @@ type toolSessionIDKey string
 
 const toolSessionIDCtxKey toolSessionIDKey = "agentsdk.tool.sessionID"
 
+// ToolSessionIDCtxKey 是工具执行 ctx 上会话 ID 的键（票 08 导出给
+// toolbuiltin：SessionWorkdirOverrides.BaseDir 按 ctx 会话 ID 取覆盖基准）。
+// 与 toolSessionIDCtxKey 同 key 同型，builtin 侧经此读取。
+const ToolSessionIDCtxKey = toolSessionIDCtxKey
+
 // turnReasoningEffortKey 是回合推理力度档位的 ctx 键：runLoop 注入本回合档位，
 // 工具执行 ctx 由回合 ctx 派生，子代理派发据此继承父回合档位（父会话切换
 // 档位后，后续派发的子代理回合同档执行）。
@@ -73,11 +78,11 @@ func TurnModelNameFromContext(ctx context.Context) string {
 
 // WithToolSessionID injects the current session id into the context so that
 // custom tools (e.g. a subagent tool) can retrieve it via ToolSessionIDFromContext.
+// 票 08：底座换 tool.WithSessionID 的共享 key 类型——builtin 工具侧
+//（SessionWorkdirOverrides.BaseDir）经 tool.SessionIDFromContext 读同一值，
+// 两端 key 类型一致才能跨包取到。
 func WithToolSessionID(ctx context.Context, sessionID string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, toolSessionIDCtxKey, sessionID)
+	return tool.WithSessionID(ctx, sessionID)
 }
 
 // ToolSessionIDFromContext returns the session id that the runtime associated
@@ -139,6 +144,21 @@ type runtimeToolExecutor struct {
 	// 不在清单内即拒。executor 每 Run 新建 → skill 所在回合结束即恢复；nil =
 	// 无活跃收窄（不声明 allowed-tools 的 skill 行为与现状一致）。
 	skillAllowedTools map[string]struct{}
+	// worktrees 是会话 worktree 态登记表（票 08）：nil = 未接线（工具误调由
+	// 工具自身返回引导错误）。
+	worktrees *sessionWorktreeStates
+	// worktreeCreateFn 是宿主建树回调（Options.WorktreeCreateFunc，票 08）：
+	// nil = 宿主未配置（EnterWorktree 拒绝且可诊断）。
+	worktreeCreateFn toolbuiltin.WorktreeCreateFunc
+	// workdirOverrides 是会话工作目录覆盖层（票 08）：进树后 bash 持久 cwd
+	// 基准与文件工具相对路径基准切到树根；与 worktrees 同实例装配。
+	workdirOverrides *toolbuiltin.SessionWorkdirOverrides
+	// bashTool 是内置 bash 实例（tools 自定义时为 nil）：进树/退出时重置会话
+	// 持久 cwd，避免树切换后 bash 仍从旧目录起跑。
+	bashTool *toolbuiltin.BashTool
+	// sandboxPolicy 是会话 FS 策略（票 08）：进树时把树根 Allow 进放行面
+	//（树目录在项目工作区外的前提）。nil = 无边界（沙箱关闭）。
+	sandboxPolicy sandbox.FileSystemPolicy
 }
 
 // requestApproval 解析需审批调用的处置通道（票 02）：宿主 ToolApprovalBridge
@@ -174,6 +194,28 @@ func (t *runtimeToolExecutor) withoutHistory() *runtimeToolExecutor {
 	clone := *t
 	clone.history = nil
 	return &clone
+}
+
+// recordBatch 发布 PostToolBatch 事件（票 05）：一个（并行或顺序）工具批次
+// 全部落盘后调用，载荷汇总调用数与失败数。旁路事件，失败仅记日志。
+func (t *runtimeToolExecutor) recordBatch(calls []model.ToolCall, failed int) {
+	if t == nil || t.hooks == nil || len(calls) == 0 {
+		return
+	}
+	ids := make([]string, len(calls))
+	names := make([]string, len(calls))
+	for i, c := range calls {
+		ids[i] = c.ID
+		names[i] = c.Name
+	}
+	if err := t.hooks.publish(hooks.Event{Type: hooks.PostToolBatch, Payload: hooks.ToolBatchPayload{
+		ToolUseIDs: ids,
+		ToolNames:  names,
+		Count:      len(calls),
+		Failed:     failed,
+	}}); err != nil {
+		runtimeLogger.warnf("[api:toolExec] PostToolBatch hook failed: session=%s err=%v", t.sessionID, err)
+	}
 }
 
 // emitNotification 发布会话级 Notification 事件（票 12 遗留接线；旁路能力，
@@ -307,6 +349,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// plan 模式出入口（票 09）：EnterPlanMode/ExitPlanMode 在 mode 拦截之前
 	// 特判处理（它们是 plan 态自身的进出机制，不适用 plan 只读门）。
 	if handled, res, err := t.handlePlanModeTool(ctx, call, deniedCallResult,
+		func(content string) { appendToolResult(content) }); handled {
+		return res, err
+	}
+
+	// worktree 出入口（票 08）：EnterWorktree/ExitWorktree 在 mode 拦截之前
+	// 特判处理（目录切换语义，非读写操作；plan 只读态内部自行拒绝进入）。
+	if handled, res, err := t.handleWorktreeTool(ctx, call, deniedCallResult,
 		func(content string) { appendToolResult(content) }); handled {
 		return res, err
 	}
@@ -462,6 +511,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		if hookErr := t.hooks.PostToolUse(ctx, coreToolResultPayload(call, result, err)); hookErr != nil && err == nil {
 			appendToolResult(content)
 			return result, hookErr
+		}
+		// 票 05：工具执行失败分支发 PostToolUseFailure（旁路事件，失败仅记
+		// 日志）；成功调用不发。
+		if err != nil {
+			if hookErr := t.hooks.publish(hooks.Event{Type: hooks.PostToolUseFailure, Payload: coreToolResultPayload(call, result, err)}); hookErr != nil {
+				runtimeLogger.warnf("[api:toolExec] PostToolUseFailure hook failed: session=%s err=%v", t.sessionID, hookErr)
+			}
 		}
 	}
 

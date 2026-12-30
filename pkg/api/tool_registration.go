@@ -75,7 +75,7 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				}
 				tools = append(tools, bash,
 					toolbuiltin.NewBashJobOutputTool(bash),
-					toolbuiltin.NewBashJobStopTool(bash))
+					toolbuiltin.NewBashJobStopTool(bash),
 				continue
 			}
 			// memory_review/memory_save 依赖 Memory 配置（桶目录解析闭包由
@@ -110,6 +110,14 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				tools = append(tools, newEnterPlanModeTool(), newExitPlanModeTool())
 				continue
 			}
+			// worktree 出入口（票 08）：EnterWorktree/ExitWorktree 一对注册；
+			// 执行语义在拦截链特判（建树回调在 Runtime Options，工具壳无从
+			// 访问）。宿主未注入 WorktreeCreateFunc 时仍注册——EnterWorktree
+			// 拒绝且可诊断，ExitWorktree 报「未进入」引导。
+			if canonicalToolName(name) == "enterworktree" {
+				tools = append(tools, toolbuiltin.NewEnterWorktreeTool(), toolbuiltin.NewExitWorktreeTool())
+				continue
+			}
 			// Task 四件套（票 02 remaining-gaps）：宿主注入 SharedTaskStore 时
 			// 注册官方同名工具组，主/子 runtime 经同一 store 共享清单；未注入
 			// 时不注册（既有 task/TodoWrite 面不变）。
@@ -142,6 +150,9 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			tools = append(tools, opts.CustomTools...)
 		}
 	}
+	// 票 08：worktree 出入口的会话工作目录覆盖接线（bash 持久 cwd 基准与
+	// 文件工具相对路径基准）。覆盖层实例在 New() 构建并挂 Runtime；注册期
+	// 此处尚无实例，接线在 New() 内完成（applyWorktreeWorkdirOverride）。
 	tools = withToolSearch(registry, tools, opts.DisableDeferredTools, opts.mcpServers)
 
 	disallowed := toLowerSet(opts.DisallowedTools)
@@ -307,7 +318,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "NotebookEdit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "NotebookEdit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "EnterWorktree", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

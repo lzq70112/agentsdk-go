@@ -131,7 +131,7 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if r == nil || r.base == nil {
 		return nil, errors.New("read tool is not initialised")
 	}
-	path, err := r.resolveFilePath(params)
+	path, err := r.resolveFilePath(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +453,7 @@ func (r *ReadTool) reuseStubResult(path string, offset, limit int) *tool.ToolRes
 	}
 }
 
-func (r *ReadTool) resolveFilePath(params map[string]interface{}) (string, error) {
+func (r *ReadTool) resolveFilePath(ctx context.Context, params map[string]interface{}) (string, error) {
 	if params == nil {
 		return "", errors.New("params is nil")
 	}
@@ -461,7 +461,7 @@ func (r *ReadTool) resolveFilePath(params map[string]interface{}) (string, error
 	if !ok {
 		return "", errors.New("file_path is required")
 	}
-	return r.base.resolvePath(raw)
+	return r.base.resolvePath(ctx, raw)
 }
 
 func (r *ReadTool) parseOffset(params map[string]interface{}) (int, error) {

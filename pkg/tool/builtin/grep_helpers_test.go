@@ -77,10 +77,10 @@ func TestSearchDirectoryCancelled(t *testing.T) {
 
 func TestResolveSearchPathErrors(t *testing.T) {
 	tool := NewGrepToolWithRoot(".")
-	if _, _, err := tool.resolveSearchPath(map[string]any{}); err == nil {
+	if _, _, err := tool.resolveSearchPath(context.Background(), map[string]any{}); err == nil {
 		t.Fatalf("expected missing path error")
 	}
-	if _, _, err := tool.resolveSearchPath(map[string]any{"path": ""}); err == nil {
+	if _, _, err := tool.resolveSearchPath(context.Background(), map[string]any{"path": ""}); err == nil {
 		t.Fatalf("expected empty path error")
 	}
 }

@@ -63,6 +63,16 @@ type GlobTool struct {
 	maxResults       int
 	respectGitignore bool
 	gitignoreMatcher *gitignore.Matcher
+	// workdirOverride 会话工作目录覆盖层（票 08，nil = 未接线）：进树后默认
+	// 搜索目录与相对 path 基准切到树根。
+	workdirOverride *SessionWorkdirOverrides
+}
+
+// SetSessionWorkdirOverride 注入会话工作目录覆盖层（票 08）。
+func (g *GlobTool) SetSessionWorkdirOverride(o *SessionWorkdirOverrides) {
+	if g != nil {
+		g.workdirOverride = o
+	}
 }
 
 // NewGlobTool builds a GlobTool rooted at the current directory.
@@ -122,7 +132,7 @@ func (g *GlobTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if err != nil {
 		return nil, err
 	}
-	dir, err := g.resolveDir(params)
+	dir, err := g.resolveDir(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -327,8 +337,8 @@ func parseGlobPattern(params map[string]interface{}) (string, error) {
 	return pattern, nil
 }
 
-func (g *GlobTool) resolveDir(params map[string]interface{}) (string, error) {
-	dir := g.root
+func (g *GlobTool) resolveDir(ctx context.Context, params map[string]interface{}) (string, error) {
+	dir := g.workdirOverride.BaseDir(ctx, g.root)
 	if params != nil {
 		if raw, ok := params["path"]; ok && raw != nil {
 			value, err := coerceString(raw)
@@ -343,7 +353,7 @@ func (g *GlobTool) resolveDir(params map[string]interface{}) (string, error) {
 	}
 
 	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(g.root, dir)
+		dir = filepath.Join(g.workdirOverride.BaseDir(ctx, g.root), dir)
 	}
 	dir = filepath.Clean(dir)
 	if g.policy != nil {

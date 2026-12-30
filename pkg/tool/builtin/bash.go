@@ -121,7 +121,13 @@ type BashTool struct {
 	networkProxy string
 	// cwdStore per-session 持久工作目录（票 03）：cd 在同一会话的 bash 调用
 	// 间保留；不落盘，会话重启回落 root。
-	cwdStore *bashCwdStore
+	// workdirOverride 会话工作目录覆盖层（票 08，nil = 未接线）：EnterWorktree
+	// 进树后 bash 起始目录基准切到树根。
+	workdirOverride *SessionWorkdirOverrides
+	// cwdChanged 是会话持久 cwd 变化回调（票 05，nil = 未接线）：探测发现
+	// 目录变化时以 (sessionID, from, to) 通知 api 层发 CwdChanged 事件。
+	cwdChanged func(sessionID, from, to string)
+	cwdStore   *bashCwdStore
 }
 
 // SetCommandAllowlist 设置 bash 命令白名单。语义：
@@ -1040,6 +1046,13 @@ func copyFrom(out io.Writer, src *os.File, size int64) (int64, error) {
 func bashSessionID(ctx context.Context) string {
 	const fallback = "default"
 	var session string
+	// 票 08：api 层经 tool.WithSessionID 注入的会话 ID（与中间件态取值路径
+	// 不同、key 同源）优先——独立 Executor 直连调用方（如接线测试）依赖此值。
+	if ctx != nil {
+		if id := tool.SessionIDFromContext(ctx); id != "" {
+			return strings.TrimSpace(id)
+		}
+	}
 	if ctx != nil {
 		if st, ok := ctx.Value(model.MiddlewareStateKey).(*middleware.State); ok && st != nil {
 			if value, ok := st.Values["session_id"]; ok && value != nil {

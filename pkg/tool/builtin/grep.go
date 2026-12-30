@@ -113,6 +113,16 @@ type GrepTool struct {
 	maxContext       int
 	respectGitignore bool
 	gitignoreMatcher *gitignore.Matcher
+	// workdirOverride 会话工作目录覆盖层（票 08，nil = 未接线）：进树后默认
+	// 搜索目录与相对 path 基准切到树根。
+	workdirOverride *SessionWorkdirOverrides
+}
+
+// SetSessionWorkdirOverride 注入会话工作目录覆盖层（票 08）。
+func (g *GrepTool) SetSessionWorkdirOverride(o *SessionWorkdirOverrides) {
+	if g != nil {
+		g.workdirOverride = o
+	}
 }
 
 // NewGrepTool builds a GrepTool rooted at the current directory.
@@ -225,7 +235,7 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
-	targetPath, info, err := g.resolveSearchPath(params)
+	targetPath, info, err := g.resolveSearchPath(ctx, params)
 	if err != nil {
 		return nil, err
 	}

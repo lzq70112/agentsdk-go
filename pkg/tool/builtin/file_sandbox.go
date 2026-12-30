@@ -2,6 +2,7 @@ package toolbuiltin
 
 import (
 	"bytes"
+	"context"
 	crand "crypto/rand"
 	"errors"
 	"fmt"
@@ -21,6 +22,9 @@ type fileSandbox struct {
 	policy   sandbox.FileSystemPolicy
 	root     string
 	maxBytes int64
+	// workdirOverride 是会话工作目录覆盖层（票 08，nil = 未接线）：
+	// EnterWorktree 进树后相对路径基准切到树根（绝对路径不受影响）。
+	workdirOverride *SessionWorkdirOverrides
 }
 
 func newFileSandbox(root string) *fileSandbox {
@@ -36,7 +40,7 @@ func newFileSandboxWithSandbox(root string, policy sandbox.FileSystemPolicy) *fi
 	}
 }
 
-func (f *fileSandbox) resolvePath(raw interface{}) (string, error) {
+func (f *fileSandbox) resolvePath(ctx context.Context, raw interface{}) (string, error) {
 	if f == nil {
 		return "", errors.New("file sandbox is not initialised")
 	}
@@ -62,7 +66,9 @@ func (f *fileSandbox) resolvePath(raw interface{}) (string, error) {
 	}
 	candidate := trimmed
 	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(f.root, candidate)
+		// 票 08：会话进 worktree 后相对路径基准切到树根（ctx 无会话 ID 时
+		// BaseDir 恒回落 f.root，旧行为不变）。
+		candidate = filepath.Join(f.workdirOverride.BaseDir(ctx, f.root), candidate)
 	}
 	candidate = filepath.Clean(candidate)
 	if f.policy != nil {

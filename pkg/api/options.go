@@ -330,6 +330,14 @@ type Options struct {
 	// 注入后不改写既有消息，符合 KV cache 契约。
 	SessionWorkdir func(sessionID string) string
 
+	// WorktreeCreateFunc 是宿主建树回调（票 08 EnterWorktree/ExitWorktree）：
+	// 在项目仓 projDir 下为 agent 创建独立工作树，返回树根绝对路径与分支名；
+	// 失败（非 git 仓、git 不可用等）返回错误并原样透传给模型（可诊断，不回
+	// 落）。nil = 未配置，EnterWorktree 拒绝且可诊断；ExitWorktree 无条件可用
+	// （有进树态时切回原目录）。SDK 保持 git 无关——建树/分支命名/落位全部
+	// 由宿主决定（主仓 im/worktree.go 复用线程工作树的既有链）。
+	WorktreeCreateFunc toolbuiltin.WorktreeCreateFunc
+
 	Model        model.Model
 	ModelFactory ModelFactory
 
