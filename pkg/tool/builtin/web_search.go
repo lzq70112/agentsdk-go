@@ -3,7 +3,6 @@ package toolbuiltin
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,15 +123,15 @@ func (w *WebSearchTool) Metadata() tool.Metadata {
 
 func (w *WebSearchTool) Execute(ctx context.Context, params map[string]interface{}) (*tool.ToolResult, error) {
 	if ctx == nil {
-		return nil, errors.New("context is nil")
+		return webSearchFailure("websearch: context is nil")
 	}
 	if w == nil {
-		return nil, errors.New("websearch tool is not initialised")
+		return webSearchFailure("websearch tool is not initialised")
 	}
 	query, _ := params["query"].(string)
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, errors.New("websearch: query is required and must be non-empty")
+		return webSearchFailure("websearch: query is required and must be non-empty")
 	}
 	allowed := stringSliceParam(params["allowed_domains"])
 	blocked := stringSliceParam(params["blocked_domains"])

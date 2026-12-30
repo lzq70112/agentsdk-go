@@ -300,7 +300,11 @@ func filterBuiltinNames(enabled []string, order []string) []string {
 	}
 	var filtered []string
 	for _, name := range order {
-		if _, ok := set[name]; ok {
+		// 与 enabled 侧同规则归一后再比对：order 里含 "EnterPlanMode" 等
+		// 大写原名，若不归一，yaml 配任意大小写都匹配不上而被静默过滤。
+		key := strings.ToLower(strings.TrimSpace(name))
+		key = repl.Replace(key)
+		if _, ok := set[key]; ok {
 			filtered = append(filtered, name)
 		}
 	}

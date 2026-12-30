@@ -238,13 +238,25 @@ func TestWebSearchAPIErrorSurfaces(t *testing.T) {
 }
 
 func TestWebSearchInvalidParams(t *testing.T) {
+	// 空 query 等入参校验失败与其他失败路径契约一致：返回 Success:false 的
+	// ToolResult，不返回裸 error——直接调用方不判 err 时不会拿到 nil panic。
 	ws := NewWebSearchTool()
 	ws.SetAPIKey("test-key")
-	if _, err := ws.Execute(context.Background(), map[string]any{"query": "   "}); err == nil {
-		t.Error("empty query must fail validation")
-	}
-	if _, err := ws.Execute(context.Background(), map[string]any{}); err == nil {
-		t.Error("missing query must fail validation")
+	for _, params := range []map[string]any{
+		{"query": "   "},
+		{},
+	} {
+		res, err := ws.Execute(context.Background(), params)
+		if err != nil {
+			t.Errorf("params %v: empty query must fail as tool result, not exec error: %v", params, err)
+			continue
+		}
+		if res == nil || res.Success {
+			t.Errorf("params %v: expected failing result, got %+v", params, res)
+		}
+		if res != nil && !strings.Contains(res.Output, "query") {
+			t.Errorf("params %v: error should mention query, got: %s", params, res.Output)
+		}
 	}
 }
 

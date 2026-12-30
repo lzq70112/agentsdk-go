@@ -29,6 +29,20 @@ func TestEnabledBuiltinToolKeys(t *testing.T) {
 	}
 }
 
+func TestFilterBuiltinNamesCaseNormalization(t *testing.T) {
+	t.Parallel()
+
+	// enabled 与 order 两侧必须用同一套归一规则比较：order 侧含 "EnterPlanMode"
+	// 大写原名，若只归一 enabled 侧，yaml 里配 EnterPlanMode / enterplanmode
+	// 都会被静默过滤、工具无法启用。
+	for _, cfg := range []string{"EnterPlanMode", "enterplanmode"} {
+		got := filterBuiltinNames([]string{cfg}, builtinOrder(""))
+		if len(got) != 1 || got[0] != "EnterPlanMode" {
+			t.Fatalf("enabled %q: filtered=%v, want [EnterPlanMode]", cfg, got)
+		}
+	}
+}
+
 func TestRuntimeAvailableToolsFromRegistry(t *testing.T) {
 	t.Parallel()
 
