@@ -3711,3 +3711,66 @@ func TestSubagentTool_MaxTurnsNegativeRejected(t *testing.T) {
 		t.Fatal("rejected dispatch should not start a subagent")
 	}
 }
+
+// TestSubagentTool_ChildRuntimeInheritsDisallowedTools 验证子 runtime 权限继承
+// （full-parity TC-0108）：主会话禁用清单（DisallowedTools）必须同样约束子
+// agent。若子 runtime 重建工具注册表时不带父清单，admin 禁用的危险工具会在
+// 子 agent 里复活——模型只要学会派子 agent 就能绕过宿主的工具禁用策略，
+// 权限边界被整体击穿。断言两级：父请求工具面不含禁用项、子请求工具面同样
+// 不含，且非禁用工具照常继承（禁用是点名拦截，不是全量收缩）。
+func TestSubagentTool_ChildRuntimeInheritsDisallowedTools(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	mm := &recordingMockModel{}
+
+	sessionID := "test-session"
+	mainOpts := Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         root,
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read", "bash", "subagent"},
+		DisallowedTools:     []string{"Bash"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	}
+
+	mainRT, err := New(ctx, mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+	if _, err := mainRT.Run(ctx, Request{SessionID: sessionID, Prompt: "ping"}); err != nil {
+		t.Fatalf("main run: %v", err)
+	}
+
+	mainTools := toolNames(mm.calls[0].Tools)
+	if hasTool(mainTools, "bash") {
+		t.Fatalf("main runtime should not expose disallowed bash, got %v", mainTools)
+	}
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	if _, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":        "analyzer",
+		"instruction": "check tools",
+	}); err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+
+	childReq := childRequest(mm.calls, "analyzer")
+	if childReq == nil {
+		t.Fatal("subagent runtime was not invoked")
+	}
+	childTools := toolNames(childReq.Tools)
+	if hasTool(childTools, "bash") {
+		t.Fatalf("child runtime must inherit parent disallowed list, bash leaked: %v", childTools)
+	}
+	if !hasTool(childTools, "read") {
+		t.Fatalf("child runtime missing allowed read tool, got %v", childTools)
+	}
+}

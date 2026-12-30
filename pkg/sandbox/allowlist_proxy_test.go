@@ -80,8 +80,8 @@ func TestAllowlistProxyWildcardAndSubdomain(t *testing.T) {
 	}{
 		{"*.example.com", "api.example.com", true},
 		{"*.example.com", "a.b.example.com", true},
-		{"example.com", "api.example.com", true},  // 隐式子域
-		{"example.com", "notexample.com", false},  // 后缀陷阱不误放
+		{"example.com", "api.example.com", true}, // 隐式子域
+		{"example.com", "notexample.com", false}, // 后缀陷阱不误放
 		{"example.com", "example.org", false},
 	}
 	policy := NewDomainAllowList()
@@ -204,4 +204,55 @@ func httpProxyRequest(t *testing.T, proxyAddr string, req *http.Request) (*http.
 		return nil, err
 	}
 	return http.ReadResponse(bufio.NewReader(conn), rewritten)
+}
+
+// TestAllowlistProxyExplicitExceptionEntries 验证白名单显式例外条目（票 07
+// 决策「白名单支持显式例外条目」，full-parity TC-0705）：通配条目拒绝后的
+// 域，只要有一条显式例外条目点名，就必须放行。例外条目是精细放行的唯一
+// 手段——若显式点名不生效，运维只能放大通配面，白名单就失去最小授权意义。
+// 断言三条语义：显式条目自身生效、其隐式子域随行、未点名的邻居域仍被拒。
+func TestAllowlistProxyExplicitExceptionEntries(t *testing.T) {
+	policy := NewDomainAllowList()
+	proxy := NewAllowlistProxy(policy)
+	t.Cleanup(proxy.Close)
+	if _, err := proxy.Start(); err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+
+	policy.Allow("internal.example.com")
+	cases := []struct {
+		host   string
+		expect bool
+	}{
+		{"internal.example.com", true},     // 例外条目显式点名
+		{"api.internal.example.com", true}, // 例外条目的隐式子域
+		{"example.com", false},             // 未点名的父域不随行
+		{"external.example.com", false},    // 未点名的邻居域仍被拒
+		{"notinternal.example.com", false}, // 后缀陷阱不误放（notexample bug 回归同型）
+	}
+	for _, tc := range cases {
+		err := proxy.checkHost(tc.host)
+		if tc.expect && err != nil {
+			t.Fatalf("exception host %q must be allowed, got %v", tc.host, err)
+		}
+		if !tc.expect && !errors.Is(err, ErrDomainDenied) {
+			t.Fatalf("non-exception host %q must be denied, got %v", tc.host, err)
+		}
+	}
+
+	// 例外条目生效于真实转发路径：例外域经代理到达上游并返回 200。
+	upstream := startTestUpstream(t, "ok")
+	u, _ := url.Parse(upstream.URL)
+	hostOnly, _, _ := net.SplitHostPort(u.Host)
+	policy.Allow(hostOnly)
+	req, _ := http.NewRequest("GET", upstream.URL+"/path", nil)
+	resp, err := httpProxyRequest(t, proxy.Addr(), req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("exception host must reach upstream, got %d %q", resp.StatusCode, string(body))
+	}
 }
