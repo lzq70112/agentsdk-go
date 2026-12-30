@@ -97,6 +97,12 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				tools = append(tools, toolbuiltin.NewWebSearchToolWithPolicy(opts.webFetchNetPolicy))
 				continue
 			}
+			// plan 模式出入口（票 09）：启用 EnterPlanMode 时与 ExitPlanMode
+			// 一并注册（进出是一对）；执行语义在权限链特判，不走工具 Execute。
+			if canonicalToolName(name) == "enterplanmode" {
+				tools = append(tools, newEnterPlanModeTool(), newExitPlanModeTool())
+				continue
+			}
 			ctor := factories[name]
 			if ctor == nil {
 				continue
@@ -261,7 +267,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

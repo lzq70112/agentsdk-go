@@ -65,6 +65,8 @@ func validatePermissionsConfig(p *PermissionsConfig) []error {
 	mode := strings.TrimSpace(p.DefaultMode)
 	switch mode {
 	case "askBeforeRunningTools", "acceptReadOnly", "acceptEdits", "bypassPermissions":
+	case "plan":
+		// 票 09：plan 模式（只读研究态，进出经 EnterPlanMode/ExitPlanMode）。
 	case "":
 		// 未配置 = 运行期不按模式拦截（仅 deny/allow 规则生效）。历史版本
 		// defaultMode 必填校验会让 loader 合成默认值渗透进每次会话；票 01

@@ -131,6 +131,9 @@ type runtimeToolExecutor struct {
 	// approvalTimeout 是内建审批通道的决议超时（Options.ToolApprovalTimeout
 	// 解析后注入；0 = 未配置，由 effectiveApprovalTimeout 回落默认）。
 	approvalTimeout time.Duration
+	// planModes 是会话 plan 态登记表（票 09）：nil = 未接线（工具误调由
+	// 工具自身返回引导错误）。
+	planModes *planModeStates
 }
 
 // requestApproval 解析需审批调用的处置通道（票 02）：宿主 ToolApprovalBridge
@@ -263,9 +266,19 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
+	// plan 模式出入口（票 09）：EnterPlanMode/ExitPlanMode 在 mode 拦截之前
+	// 特判处理（它们是 plan 态自身的进出机制，不适用 plan 只读门）。
+	if handled, res, err := t.handlePlanModeTool(ctx, call, deniedCallResult,
+		func(content string) { appendToolResult(content) }); handled {
+		return res, err
+	}
+
 	// 权限模式拦截（票 01）：deny 之后、toolGate/PreToolUse 之前——deny >
 	// mode 的优先级在这里体现；需审批走 approval 桥（票 02 通道），无桥则拒。
-	if decision := modeDecisionFor(t.permMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
+	// 票 09：会话 plan 态经 effectivePermMode 覆盖配置模式。
+	// 票 09：拒绝文案同用生效模式（写死配置值会把 plan 态拒绝报成原模式）。
+	effectiveMode := t.effectivePermMode()
+	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
 		if request, ok := func() (func() (bool, error), bool) {
 			if decision == permissionNeedApproval {
 				return t.requestApproval(ctx, call.Name, call.Arguments)
@@ -275,14 +288,14 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			approved, err := request()
 			switch {
 			case err != nil:
-				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, t.permMode, err))
+				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, effectiveMode, err))
 			case approved:
 				// 宿主批准，放行执行。
 			default:
-				return deniedCallResult(fmt.Errorf("%w: tool %q rejected by user under permission mode %q", ErrToolUseDenied, call.Name, t.permMode))
+				return deniedCallResult(fmt.Errorf("%w: tool %q rejected by user under permission mode %q", ErrToolUseDenied, call.Name, effectiveMode))
 			}
 		} else {
-			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(t.permMode, call.Name)))
+			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(effectiveMode, call.Name)))
 		}
 	}
 

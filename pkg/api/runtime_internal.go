@@ -131,23 +131,30 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 
 	toolExec := &runtimeToolExecutor{
 		executor:        rt.executor,
-		hooks:       hookAdapter,
-		history:     prep.history,
-		allow:       prep.toolWhitelist,
-		root:        rt.sbRoot,
-		host:        "localhost",
+		hooks:           hookAdapter,
+		history:         prep.history,
+		allow:           prep.toolWhitelist,
+		root:            rt.sbRoot,
+		host:            "localhost",
 		sessionID:       prep.normalized.SessionID,
 		deferred:        rt.deferred,
 		questions:       rt.questions,
 		deny:            rt.opts.permissionDeny,
 		toolGate:        rt.opts.SessionToolGate,
-		fileState:   rt.fileStates.forSession(prep.normalized.SessionID),
+		fileState:       rt.fileStates.forSession(prep.normalized.SessionID),
 		checkpoints:     rt.checkpoints,
 		permMode:        rt.opts.permissionMode,
 		registry:        rt.registry,
 		approval:        rt.opts.ToolApprovalBridge,
 		approvals:       rt.approvals,
 		approvalTimeout: rt.opts.ToolApprovalTimeout,
+		planModes:       rt.planModes,
+	}
+	// 票 09：settings 配置 plan 模式时每个 Run 以 plan 只读态起步；restoreMode
+	// 存空串 = 批准退出后回到未拦截的执行模式（EnterPlanMode 进入的会话则
+	// 恢复进入前的配置模式）。
+	if rt.planModes != nil && rt.opts.permissionMode == "plan" {
+		rt.planModes.enter(prep.normalized.SessionID, "")
 	}
 	// 激活状态投影重建：权威状态在会话历史（激活消息），每轮 Run 首轮模型
 	// 调用前以历史投影重建内存集合（幂等）——重启/续跑经 HistoryLoader 重放

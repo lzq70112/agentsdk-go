@@ -22,13 +22,17 @@ const (
 //   - acceptReadOnly：只读直通，其余拒
 //   - acceptEdits：edit/write 直通，只读直通，其余转审批
 //   - bypassPermissions / 空串：全直通
-//
-// 需审批的处置通道见 runtimeToolExecutor.requestApproval（票 02）：宿主
-// ToolApprovalBridge 优先，其次内建登记表，皆无则拒绝。
+//   - plan（票 09）：只读直通，写类一律拒（进出经 EnterPlanMode/ExitPlanMode
+//     工具，在 handlePlanModeTool 特判，不走本矩阵）
 func modeDecisionFor(mode, toolName string, readOnly bool) permissionDecision {
 	switch mode {
 	case "", "bypassPermissions":
 		return permissionPass
+	case "plan":
+		if readOnly {
+			return permissionPass
+		}
+		return permissionDenyMode
 	case "acceptEdits":
 		canon := canonicalToolName(toolName)
 		if canon == "write" || canon == "edit" {

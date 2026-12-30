@@ -81,6 +81,9 @@ type Runtime struct {
 	// approvals 是内建交互式审批通道的登记表（票 02）：InteractiveToolApproval
 	// 开启时构建，nil = 未启用（审批走 ToolApprovalBridge 或拒绝）。
 	approvals *approvalRegistry
+	// planModes 是会话 → plan 态（票 09）：EnterPlanMode/ExitPlanMode 的
+	// 激活状态与恢复模式。
+	planModes *planModeStates
 	memory    *memoryRuntime
 	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
 	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
@@ -313,18 +316,18 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		opts:       opts,
-		sbRoot:     sbRoot,
-		registry:   registry,
-		executor:   executor,
-		hooks:      hooks,
-		histories:  histories,
-		compactor:  compactor,
-		deferred:   deferred,
-		subagent:   subagent,
-		bash:       bash,
-		reminders:  newReminderEngine(),
-		commands:   pluginCommands(plugins),
+		opts:        opts,
+		sbRoot:      sbRoot,
+		registry:    registry,
+		executor:    executor,
+		hooks:       hooks,
+		histories:   histories,
+		compactor:   compactor,
+		deferred:    deferred,
+		subagent:    subagent,
+		bash:        bash,
+		reminders:   newReminderEngine(),
+		commands:    pluginCommands(plugins),
 		fileStates:  fileStates,
 		prunes:      prunes,
 		checkpoints: checkpoints,
@@ -341,6 +344,8 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.crons.attachStore(newCronStore(opts.ProjectRoot))
 	}
 	rt.questions = newQuestionRegistry()
+	// 票 09：会话 plan 态登记表（EnterPlanMode/ExitPlanMode 的状态面）。
+	rt.planModes = newPlanModeStates()
 	// 票 02：内建交互式审批通道。仅 InteractiveToolApproval 开启且未配置
 	// ToolApprovalBridge 时构建（Bridge 优先，宿主自有同步通道时事件通道不生效）。
 	if opts.InteractiveToolApproval && opts.ToolApprovalBridge == nil {
