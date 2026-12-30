@@ -56,6 +56,28 @@ func ShouldDefer(tool Tool) bool {
 	return false
 }
 
+// toolSessionIDContextKey 是工具执行 ctx 上会话 ID 的键（票 08）：api 层
+// WithToolSessionID 注入，builtin 工具侧（SessionWorkdirOverrides 的会话
+// 维度覆盖等）经 SessionIDFromContext 读取。单一类型定义保证跨包 key 相等。
+type toolSessionIDContextKey struct{}
+
+// WithSessionID 在 ctx 上挂载当前工具执行会话 ID。
+func WithSessionID(ctx context.Context, sessionID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, toolSessionIDContextKey{}, sessionID)
+}
+
+// SessionIDFromContext 返回当前工具执行会话 ID；未注入返回空串。
+func SessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(toolSessionIDContextKey{}).(string)
+	return id
+}
+
 // HiddenFromDispatch 报告工具是否应从下发列表隐藏（未实现 DispatchHider 时为 false）。
 func HiddenFromDispatch(t Tool) bool {
 	h, ok := t.(DispatchHider)
