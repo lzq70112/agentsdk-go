@@ -453,6 +453,11 @@ type Options struct {
 	// 域名放行面；Manager 为 nil 或未配网络策略时为 nil（工具侧放行，deny
 	// 规则兜底）。仅 New() 内部设置，宿主不可见。
 	webFetchNetPolicy sandbox.NetworkPolicy
+	// sandboxFS 由 New() 在 registerTools 前从当前 sandbox Manager 提取的
+	// FS 策略（票 06）：registerTools 把它注入受限 bash 的写守卫，bash 写
+	// 边界与 Manager.CheckPath 同源；Manager 未配置 FS 策略时为 nil（不接
+	// 线，旧行为）。仅 New() 内部设置，宿主不可见。
+	sandboxFS sandbox.FileSystemPolicy
 	// checkpointStore 是宿主指定的快照库目录（票 05）：非空时启用写类工具
 	// 落盘前自动快照与 Runtime.Rewind/ListCheckpoints；空 = 禁用（行为与
 	// 历史版本一致）。仅 New() 内部消费，宿主经 WithCheckpointStore 或导出

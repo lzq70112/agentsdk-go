@@ -52,6 +52,17 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				}
 				bash.SetChildEnvAllowlist(opts.Sandbox.ChildEnvAllowlist)
 				bash.SetCommandAllowlist(opts.Sandbox.BashAllowlist)
+				// 沙箱 FS 边界 + 资源限流接线（票 06）：writeGuard 与并发命令
+				// 上限只在受沙箱会话注入——sandboxDisabled 时不设，普通会话
+				// 旧行为不受影响。writeGuard 用 opts.sandboxFS（New() 时与
+				// Manager 同源构造的 FileSystemAllowList，含 AllowedPaths 与
+				// memory 目录放行），非 nil 即接线。
+				if !sandboxDisabled && opts.sandboxFS != nil {
+					bash.SetWriteGuard(opts.sandboxFS)
+				}
+				if !sandboxDisabled && opts.Sandbox.ResourceLimit.MaxProcesses > 0 {
+					bash.SetProcessLimit(opts.Sandbox.ResourceLimit.MaxProcesses)
+				}
 				if entry == EntryPointCLI {
 					bash.AllowShellMetachars(true)
 				}

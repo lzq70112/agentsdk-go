@@ -245,18 +245,27 @@ func (b *BashTool) executeBackground(ctx context.Context, command, workdir strin
 // startBackgroundJob 启动后台 job；suppressNotify 置位时不发终态通知
 // （转前台语义：结果经 executeWithPromotion 同步给模型）。
 func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir string, timeout time.Duration, suppressNotify bool) (*bashJob, error) {
+	// 资源限流（票 06）：后台 job 与前台共用并发命令名额，启动前占坑——
+	// 超限即拒绝，不产生 job。job 终态（done 关闭）时释放。
+	releaseSlot, err := b.acquireCommandSlot()
+	if err != nil {
+		return nil, err
+	}
 	sessionDir := filepath.Join(bashOutputBaseDir(), sanitizePathComponent(bashSessionID(ctx)))
 	if err := ensureBashOutputDir(sessionDir); err != nil {
+		releaseSlot()
 		return nil, err
 	}
 	outputPath := filepath.Join(sessionDir, bashOutputFilename())
 	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
+		releaseSlot()
 		return nil, err
 	}
 
 	scriptPath, cleanupScript, err := bashMaterializeScript(command)
 	if err != nil {
+		releaseSlot()
 		_ = bashFileClose(file)
 		_ = os.Remove(outputPath)
 		return nil, err
@@ -310,6 +319,7 @@ func (b *BashTool) startBackgroundJob(ctx context.Context, command, workdir stri
 	limit := b.effectiveMaxDiskOutputBytes()
 	go func() {
 		defer close(job.done)
+		defer releaseSlot()
 		defer cleanupScript()
 		defer func() { _ = bashFileClose(file) }()
 

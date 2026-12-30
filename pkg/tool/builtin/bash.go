@@ -107,6 +107,15 @@ type BashTool struct {
 	openPipes func(cmd *exec.Cmd) (stdout, stderr io.ReadCloser, closeWriteEnds func(), err error)
 	// childEnvAllowlist 非空时 bash 子进程环境按名单过滤（nil/空 = 全量继承）。
 	childEnvAllowlist []string
+	// writeGuard 是 FS 边界守卫（票 06）：非 nil 时命令里的写目标路径逐个交
+	// FS 策略校验，出界写整条拒绝。nil = 未接线（旧行为，命令内容不做路径
+	// 校验）。三条执行路径共用。
+	writeGuard *bashWriteGuard
+	// processLimit 并发命令数上限（票 06 资源限流，0 = 不约束）：在跑命令
+	//（前台 + 流式 + 后台 job）达到上限即拒绝启动新命令。
+	processLimit int
+	// runningCommands 是当前在跑命令计数（Enter/Exit 成对维护）。
+	runningCommands atomic.Int64
 }
 
 // SetCommandAllowlist 设置 bash 命令白名单。语义：
@@ -255,6 +264,49 @@ func bashPromoteOnTimeoutFromEnv() bool {
 	return false
 }
 
+// SetWriteGuard 注入 FS 边界守卫（票 06）：非 nil 策略时，命令里的写目标
+// 路径（重定向/tee/mkdir/touch/cp/mv 目的地）逐个交策略校验，沙箱会话中
+// bash 写工作目录外即被拒；nil = 关闭（普通会话旧行为）。运行期设置对后续
+// 命令生效。
+func (b *BashTool) SetWriteGuard(policy sandbox.FileSystemPolicy) {
+	if b == nil {
+		return
+	}
+	if policy == nil {
+		b.writeGuard = nil
+		return
+	}
+	b.writeGuard = newBashWriteGuard(policy)
+}
+
+// SetProcessLimit 设置并发命令数上限（票 06 资源限流，>0 生效；0 = 不约束）：
+// 在跑命令（前台 + 流式 + 后台 job）达到上限时拒绝启动新命令，错误按
+// sandbox.ErrResourceExceeded 语义可诊断。
+func (b *BashTool) SetProcessLimit(limit int) {
+	if b == nil {
+		return
+	}
+	b.processLimit = limit
+}
+
+// acquireCommandSlot 尝试占一个并发命令名额：未配置限流恒通过；达到上限
+// 返回 ErrResourceExceeded。成功占坑返回释放函数（幂等）。
+func (b *BashTool) acquireCommandSlot() (func(), error) {
+	if b == nil || b.processLimit <= 0 {
+		return func() {}, nil
+	}
+	for {
+		current := b.runningCommands.Load()
+		if int(current) >= b.processLimit {
+			return nil, fmt.Errorf("%w: bash concurrent commands %d > limit %d",
+				sandbox.ErrResourceExceeded, current, b.processLimit)
+		}
+		if b.runningCommands.CompareAndSwap(current, current+1) {
+			return func() { b.runningCommands.Add(-1) }, nil
+		}
+	}
+}
+
 // SetCommandLimits overrides the maximum command length (bytes) and argument count
 // enforced by the security validator. Use this for code-generation scenarios where
 // agents write files via bash heredocs or long cat commands.
@@ -302,6 +354,10 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if err != nil {
 		return nil, err
 	}
+	// FS 边界守卫（票 06）：三条执行路径共用，命令里的写目标出界即拒。
+	if err := b.writeGuard.Check(command, b.root); err != nil {
+		return nil, err
+	}
 	timeout, err := b.resolveTimeout(params)
 	if err != nil {
 		return nil, err
@@ -312,6 +368,14 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if bashRunInBackground(params) {
 		return b.executeBackground(ctx, command, workdir, params)
 	}
+
+	// 资源限流（票 06）：占并发命令名额，超限拒绝（后台 job 路径在
+	// startBackgroundJob 内占坑）。
+	releaseSlot, err := b.acquireCommandSlot()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSlot()
 
 	// 超时转后台（默认关闭）：命令以后台 job 形态执行，同步等待到超时点——
 	// 超时不杀树而是转注册表继续跑，返回 jobId+已有输出。

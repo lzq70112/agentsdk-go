@@ -35,6 +35,8 @@ type ResourceUsage struct {
 	CPUPercent  float64
 	MemoryBytes uint64
 	DiskBytes   uint64
+	// Processes 是当前在跑的进程数（受限会话的 bash 并发命令数计入）。
+	Processes int
 }
 
 // ResourceLimits constrains runtime consumption.
@@ -42,6 +44,8 @@ type ResourceLimits struct {
 	MaxCPUPercent  float64
 	MaxMemoryBytes uint64
 	MaxDiskBytes   uint64
+	// MaxProcesses 是进程数上限（0 = 不约束）。
+	MaxProcesses int
 }
 
 // ResourcePolicy enforces resource ceilings.
@@ -83,6 +87,9 @@ func (r *ResourceLimiter) Validate(usage ResourceUsage) error {
 	}
 	if limits.MaxDiskBytes > 0 && usage.DiskBytes > limits.MaxDiskBytes {
 		return fmt.Errorf("%w: disk %d > %d", ErrResourceExceeded, usage.DiskBytes, limits.MaxDiskBytes)
+	}
+	if limits.MaxProcesses > 0 && usage.Processes > limits.MaxProcesses {
+		return fmt.Errorf("%w: processes %d > %d", ErrResourceExceeded, usage.Processes, limits.MaxProcesses)
 	}
 	return nil
 }
@@ -148,4 +155,12 @@ func (m *Manager) NetworkPolicy() NetworkPolicy {
 		return nil
 	}
 	return m.nw
+}
+
+// FileSystemPolicy exposes the configured filesystem policy (nil when unset).
+func (m *Manager) FileSystemPolicy() FileSystemPolicy {
+	if m == nil {
+		return nil
+	}
+	return m.fs
 }

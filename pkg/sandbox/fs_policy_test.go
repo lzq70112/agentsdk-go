@@ -276,3 +276,19 @@ func TestFileSystemAllowListValidateNonSymlinkResolverError(t *testing.T) {
 		t.Fatalf("expected max depth error to propagate, got %v", err)
 	}
 }
+
+// TestResourceLimiterMaxProcesses 票 06 验收②：进程数上限进资源限流语义，
+// 超限拒绝、未配置（0）不约束——受限会话的 bash 并发命令数由此在生产路径
+// 生效。
+func TestResourceLimiterMaxProcesses(t *testing.T) {
+	limiter := NewResourceLimiter(ResourceLimits{MaxProcesses: 2})
+	if err := limiter.Validate(ResourceUsage{Processes: 2}); err != nil {
+		t.Fatalf("at-limit should pass: %v", err)
+	}
+	if err := limiter.Validate(ResourceUsage{Processes: 3}); err == nil {
+		t.Fatal("over-limit should be rejected")
+	}
+	if err := NewResourceLimiter(ResourceLimits{}).Validate(ResourceUsage{Processes: 999}); err != nil {
+		t.Fatalf("unconfigured limit must not constrain: %v", err)
+	}
+}

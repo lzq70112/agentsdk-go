@@ -87,6 +87,16 @@ func buildSandboxManager(opts Options, settings *config.Settings) (*sandbox.Mana
 	return sandbox.NewManager(fs, nw, sandbox.NewResourceLimiter(opts.Sandbox.ResourceLimit)), root
 }
 
+// sandboxFileSystemPolicy 提取 Manager 内的 FS 策略（未配置时为 nil）。
+// 票 06：registerTools 经它把同一份放行面（root + AllowedPaths + memory
+// 目录）注入受限 bash 的写守卫，保证 bash 写边界与 Manager.CheckPath 同源。
+func sandboxFileSystemPolicy(m *sandbox.Manager) sandbox.FileSystemPolicy {
+	if m == nil {
+		return nil
+	}
+	return m.FileSystemPolicy()
+}
+
 // sandboxNetworkPolicy 提取 Manager 内的网络策略（无配置时为 nil）。
 func sandboxNetworkPolicy(m *sandbox.Manager) sandbox.NetworkPolicy {
 	if m == nil {

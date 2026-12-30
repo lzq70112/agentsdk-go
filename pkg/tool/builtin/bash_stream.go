@@ -94,6 +94,16 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	if err != nil {
 		return nil, err
 	}
+	// FS 边界守卫（票 06）：与 Execute 同口径，命令里的写目标出界即拒。
+	if err := b.writeGuard.Check(command, b.root); err != nil {
+		return nil, err
+	}
+	// 资源限流（票 06）：流式路径与前台共用并发命令名额。
+	releaseSlot, err := b.acquireCommandSlot()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSlot()
 	timeout, err := b.resolveTimeout(params)
 	if err != nil {
 		return nil, err

@@ -230,6 +230,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// webfetch 域名权限：把当前 sandbox 的网络策略交给工具（New 时已构造），
 	// 工具 Execute 时按目标 host 校验；Manager 为 nil 时工具侧自行放行。
 	opts.webFetchNetPolicy = sandboxNetworkPolicy(sbox)
+	// 票 06：受限 bash 的 FS 写守卫与 Manager 同源（root + AllowedPaths +
+	// memory 目录放行面），沙箱禁用时为 nil 不接线。
+	opts.sandboxFS = sandboxFileSystemPolicy(sbox)
 	// 票 05：快照相对路径解析基准默认与写入面同源（sandbox root），保证
 	// rewind 恢复到模型实际写的路径。注意：宿主显式配置 Sandbox.Root ≠
 	// ProjectRoot 时，快照相对路径按 Sandbox.Root 解析——与沙箱写入面一致
