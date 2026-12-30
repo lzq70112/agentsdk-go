@@ -1,0 +1,203 @@
+package api
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/lzq70112/agentsdk-go/pkg/config"
+	"github.com/lzq70112/agentsdk-go/pkg/model"
+)
+
+// checkpointTestRuntime 构造启用快照且权限模式全直通的 runtime（默认 settings
+// 的 askBeforeRunningTools 会把 write 转审批，无桥即拒，工具根本不会执行）。
+func checkpointTestRuntime(t *testing.T, root, store string, mdl model.Model) *Runtime {
+	t.Helper()
+	rt, err := New(nil, Options{
+		ProjectRoot:         root,
+		Model:               mdl,
+		EnabledBuiltinTools: []string{"read", "write", "edit"},
+		RulesEnabled:        boolPtr(false),
+		checkpointStore:     store,
+		SettingsOverrides: &config.Settings{
+			Permissions: &config.PermissionsConfig{DefaultMode: "bypassPermissions"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	return rt
+}
+
+// 票 05-①：每次 turn 的写类工具（write/edit）执行前自动快照。
+func TestWriteToolCreatesCheckpointBeforeExecution(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "write", Arguments: map[string]any{
+				"file_path": "a.txt", "content": "written",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "done"}},
+	}}
+	rt := checkpointTestRuntime(t, root, store, mdl)
+
+	if _, err := rt.Run(nil, Request{SessionID: "s-ckpt", Prompt: "write a file"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// 写前快照：a.txt 尚不存在 → 快照记录 deleted。
+	snaps, err := rt.ListCheckpoints("s-ckpt")
+	if err != nil {
+		t.Fatalf("ListCheckpoints: %v", err)
+	}
+	if len(snaps) != 1 {
+		t.Fatalf("checkpoints = %d, want 1", len(snaps))
+	}
+	if _, err := os.Stat(filepath.Join(root, "a.txt")); err != nil {
+		t.Fatalf("write tool did not create file: %v", err)
+	}
+}
+
+// 票 05-②：编辑→快照→再编辑→Rewind→文件内容恢复且后续转写连续。
+func TestRewindRestoresFilesAndKeepsTranscript(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	file := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(file, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t0", Name: "read", Arguments: map[string]any{"file_path": "a.txt"},
+		}}}},
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "write", Arguments: map[string]any{
+				"file_path": "a.txt", "content": "v2",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "turn done"}},
+	}}
+	rt := checkpointTestRuntime(t, root, store, mdl)
+
+	if _, err := rt.Run(nil, Request{SessionID: "s-rw", Prompt: "rewrite"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := mustRead(t, file); got != "v2" {
+		t.Fatalf("precondition: file = %q, want v2", got)
+	}
+
+	snap, err := rt.Rewind("s-rw", 1)
+	if err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	if snap == nil || snap.ID != 1 {
+		t.Fatalf("Rewind snapshot = %+v, want ID 1", snap)
+	}
+	if got := mustRead(t, file); got != "v1" {
+		t.Fatalf("after rewind file = %q, want v1", got)
+	}
+	// 后续转写连续：rewind 后历史仍可继续 Run。
+	mdl.responses = []*model.Response{{Message: model.Message{Role: "assistant", Content: "continued"}}}
+	if _, err := rt.Run(nil, Request{SessionID: "s-rw", Prompt: "continue"}); err != nil {
+		t.Fatalf("Run after rewind: %v", err)
+	}
+}
+
+// 未配置快照库时 Rewind 返回明确错误（行为开关缺失可诊断）。
+func TestRewindWithoutStoreFails(t *testing.T) {
+	rt := newTestRuntime(t, staticModel{content: "ok"}, CompactConfig{})
+	if _, err := rt.Rewind("s-x", 1); err == nil {
+		t.Fatal("Rewind without checkpoint store should fail")
+	}
+	if _, err := rt.ListCheckpoints("s-x"); err == nil {
+		t.Fatal("ListCheckpoints without checkpoint store should fail")
+	}
+}
+
+// 票 05-②：rewind 后 edit 不被 stale 指纹误拒——rewind 作废 FileState 条目，
+// 模型重新 read 后 edit 应成功（否则守卫按 write 后的旧指纹判"外部修改"拒绝）。
+func TestRewindThenEditSucceedsAfterReread(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	file := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(file, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t0", Name: "read", Arguments: map[string]any{"file_path": "a.txt"},
+		}}}},
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "write", Arguments: map[string]any{
+				"file_path": "a.txt", "content": "v2",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "turn done"}},
+		// rewind 后的续跑：重新 read 再 edit，edit 应正常落盘。
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t2", Name: "read", Arguments: map[string]any{"file_path": "a.txt"},
+		}}}},
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t3", Name: "edit", Arguments: map[string]any{
+				"file_path": "a.txt", "old_string": "v1", "new_string": "v3",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "edited"}},
+	}}
+	rt := checkpointTestRuntime(t, root, store, mdl)
+
+	if _, err := rt.Run(nil, Request{SessionID: "s-rw2", Prompt: "rewrite"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := rt.Rewind("s-rw2", 1); err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	if got := mustRead(t, file); got != "v1" {
+		t.Fatalf("after rewind file = %q, want v1", got)
+	}
+	if _, err := rt.Run(nil, Request{SessionID: "s-rw2", Prompt: "continue"}); err != nil {
+		t.Fatalf("Run after rewind: %v", err)
+	}
+	if got := mustRead(t, file); got != "v3" {
+		t.Fatalf("after post-rewind edit file = %q, want v3 (edit was wrongly rejected or misapplied)", got)
+	}
+}
+
+// 票 05-②：会话终止（ClearSession/容量淘汰）即清盘——磁盘上的会话快照目录
+// 一并删除，防快照库无限增长。
+func TestSessionReleaseCleansDiskSnapshots(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	rt := checkpointTestRuntime(t, root, store, &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "write", Arguments: map[string]any{
+				"file_path": "a.txt", "content": "x",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "done"}},
+	}})
+	if _, err := rt.Run(nil, Request{SessionID: "s-gc", Prompt: "write"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	sessDir := filepath.Join(store, "s-gc")
+	if _, err := os.Stat(sessDir); err != nil {
+		t.Fatalf("session snapshot dir should exist before release: %v", err)
+	}
+	if !rt.ClearSession("s-gc") {
+		t.Fatal("ClearSession = false")
+	}
+	if _, err := os.Stat(sessDir); !os.IsNotExist(err) {
+		t.Fatalf("session snapshot dir should be removed after ClearSession, stat err = %v", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}

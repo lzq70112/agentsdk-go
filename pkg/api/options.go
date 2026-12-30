@@ -341,7 +341,7 @@ type Options struct {
 	// （工具面跨会话一致，KV 前缀不分叉），仅执行层按会话拒调。
 	// 返回 nil 放行；缺省 nil 时零行为变化。
 	SessionToolGate func(sessionID, toolName string) error
-	MCPServers []string
+	MCPServers      []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时
 	// 跳过，并随 buildSubOptions 继承给子 runtime，保证宿主的禁用决定对主/子
@@ -448,6 +448,28 @@ type Options struct {
 	// 注册前感知 server 级 Deferred 标志，以决定是否附加 tool_search（票11）。
 	// 仅 New() 内部设置，宿主不可见。
 	mcpServers []mcpServer
+	// webFetchNetPolicy 由 New() 在 registerTools 前从当前 sandbox Manager
+	// 提取的网络策略：webfetch/websearch 工具 Execute 时按目标 host 校验
+	// 域名放行面；Manager 为 nil 或未配网络策略时为 nil（工具侧放行，deny
+	// 规则兜底）。仅 New() 内部设置，宿主不可见。
+	webFetchNetPolicy sandbox.NetworkPolicy
+	// checkpointStore 是宿主指定的快照库目录（票 05）：非空时启用写类工具
+	// 落盘前自动快照与 Runtime.Rewind/ListCheckpoints；空 = 禁用（行为与
+	// 历史版本一致）。仅 New() 内部消费，宿主经 WithCheckpointStore 设置。
+	checkpointStore string
+	// checkpointWorkdir 是快照相对路径解析基准（= sandbox root），New()
+	// 内部设置。
+	checkpointWorkdir string
+
+	// ToolApprovalBridge 是工具调用审批回调（票 01 接口，票 02 实现通道）：
+	// 权限模式判定"需要审批"时调用；返回 approved=true 放行，false 或错误
+	// 按拒绝落 tool result（回合不崩）。nil = 无审批通道，需审批一律拒绝。
+	ToolApprovalBridge func(sessionID, toolName string, params map[string]any) (approved bool, err error)
+
+	// permissionMode 是 New() 时从 settings.Permissions.DefaultMode 提取的
+	// 运行期权限模式（见 permission_mode.go），由 runtimeToolExecutor 在
+	// deny 之后、PreToolUse 之前拦截。仅 New() 内部设置，宿主不可见。
+	permissionMode string
 }
 
 func DefaultSubagentDefinitions() []subagents.Definition {
@@ -554,6 +576,14 @@ func WithCompactArchiver(fn CompactArchiver) func(*Options) {
 func WithLogDir(dir string) func(*Options) {
 	return func(o *Options) {
 		o.LogDir = dir
+	}
+}
+
+// WithCheckpointStore 启用票 05 的文件快照/回滚：dir 为快照库存储目录
+// （建议 <ProjectRoot>/.agents/checkpoints）。空串或不设置 = 禁用。
+func WithCheckpointStore(dir string) func(*Options) {
+	return func(o *Options) {
+		o.checkpointStore = dir
 	}
 }
 

@@ -85,6 +85,9 @@ type Runtime struct {
 	// prunes 是会话 → 修剪状态账本（ContextAssembler 的决策来源）：微压缩
 	// 记账（票 04）与宿主 sidecar 恢复（票 05）都写这里。
 	prunes *sessionPruneStates
+	// checkpoints 是会话 → 快照管理器（票 05）：写类工具落盘前自动快照与
+	// Rewind 的状态面；nil 表示未启用（WithCheckpointStore 未设置）。
+	checkpoints *sessionCheckpointManagers
 	// assembler 是请求组装层：runLoop 每次模型调用前经它把历史组装成模型
 	// 可见上下文（摘要段 + 水位线后按修剪状态过滤 + 增量）。
 	assembler *contextAssembler
@@ -162,6 +165,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts.settingsSnapshot = settings
 	opts = applyStreamStallFromSettings(opts, settings)
 	opts = applyPermissionDenyFromSettings(opts, settings)
+	opts = applyPermissionModeFromSettings(opts, settings)
 
 	mdl, err := resolveModel(ctx, opts)
 	if err != nil {
@@ -226,6 +230,12 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// webfetch 域名权限：把当前 sandbox 的网络策略交给工具（New 时已构造），
 	// 工具 Execute 时按目标 host 校验；Manager 为 nil 时工具侧自行放行。
 	opts.webFetchNetPolicy = sandboxNetworkPolicy(sbox)
+	// 票 05：快照相对路径解析基准默认与写入面同源（sandbox root），保证
+	// rewind 恢复到模型实际写的路径。注意：宿主显式配置 Sandbox.Root ≠
+	// ProjectRoot 时，快照相对路径按 Sandbox.Root 解析——与沙箱写入面一致
+	//（write/edit 同样以 sandbox root 为基准），属有意行为；见 checkpoint
+	// 包注释的同一限制说明。
+	opts.checkpointWorkdir = sbRoot
 	subagent, bash, err := registerTools(registry, opts, settings, opts.skReg)
 	if err != nil {
 		return nil, err
@@ -269,6 +279,10 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	histories := newHistoryStore(opts.MaxSessions, opts.HistoryLoader)
 	fileStates := newSessionFileStates()
 	prunes := newSessionPruneStates()
+	var checkpoints *sessionCheckpointManagers
+	if strings.TrimSpace(opts.checkpointStore) != "" {
+		checkpoints = newSessionCheckpointManagers(opts.checkpointStore, opts.checkpointWorkdir)
+	}
 	// 空闲修剪记账与组装层共用同一账本：compactor 记账（maybeIdlePrune）、
 	// ContextAssembler 过滤（assemble），修一处生效三处。
 	compactor.withPrunes(prunes)
@@ -276,6 +290,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	histories.onEvict = func(sessionID string) {
 		fileStates.release(sessionID)
 		prunes.release(sessionID)
+		checkpoints.release(sessionID)
 	}
 
 	// deferred 机制开关：宿主关闭时不构建激活状态，deferred 标记的工具按
@@ -298,9 +313,10 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		bash:       bash,
 		reminders:  newReminderEngine(),
 		commands:   pluginCommands(plugins),
-		fileStates: fileStates,
-		prunes:     prunes,
-		assembler:  newContextAssembler(prunes),
+		fileStates:  fileStates,
+		prunes:      prunes,
+		checkpoints: checkpoints,
+		assembler:   newContextAssembler(prunes),
 	}
 	if subagent != nil {
 		subagent.bindRuntime(rt)
@@ -976,9 +992,12 @@ func (rt *Runtime) ClearSession(sessionID string) bool {
 	if rt == nil || rt.histories == nil {
 		return false
 	}
-	// 历史清空即会话终止：文件状态表与修剪状态账本一并释放，新会话从干净状态开始。
+	// 历史清空即会话终止：文件状态表、修剪账本与快照管理器一并释放，新会话从干净状态开始。
 	rt.fileStates.release(sessionID)
 	rt.prunes.release(sessionID)
+	if rt.checkpoints != nil {
+		rt.checkpoints.release(sessionID)
+	}
 	return rt.histories.Clear(sessionID)
 }
 

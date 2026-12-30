@@ -316,6 +316,19 @@ func (s *FileState) InvalidateRanges(path string, fingerprint FileFingerprint, t
 	s.entries[path] = entry
 }
 
+// DeleteEntry 按路径作废状态条目（票 05 rewind）：文件被回滚到历史时点后，
+// 状态表缓存的指纹/已读视图已不可信（如 write 后 rewind 回写前），整条删除
+// 强制模型重新 read 后再 edit/write，避免 stale 指纹误拒或误放行。路径不在
+// 表中时为无操作。
+func (s *FileState) DeleteEntry(path string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.entries, path)
+	s.mu.Unlock()
+}
+
 // StaleFiles 返回状态表中已观察、但当前指纹与磁盘不一致的文件（被外部改
 // 动或已删除——模型缓存的视图过期）。供 runtime 在 bash 执行前后 diff 出
 // "本次命令改了哪些已读文件"。未观察文件不列入；stat 出错（非不存在）时

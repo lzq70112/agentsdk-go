@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -112,6 +113,18 @@ type runtimeToolExecutor struct {
 	// fileState 是本会话的文件状态表（read/edit/write 的先读后写前置与外部
 	// 修改检测），跨回合共享；nil 表示未启用守卫（直连 Executor 的调用方）。
 	fileState *tool.FileState
+	// checkpoints 是会话 → 快照管理器（票 05）：nil 表示未启用快照
+	//（WithCheckpointStore 未设置），写前快照挂点短路。
+	checkpoints *sessionCheckpointManagers
+	// permMode 是本 runtime 的运行期权限模式（票 01，空串 = 未配置）：
+	// deny 之后、PreToolUse 之前按模式拦截写类工具。
+	permMode string
+	// registry 用于查工具只读元数据（mode 判定的事实源）；直连 Executor 的
+	// 调用方可能为 nil（按非只读从严处理）。
+	registry *tool.Registry
+	// approval 是宿主审批回调（票 02 通道）：mode 判定需审批时调用；
+	// nil = 无审批通道，需审批一律拒绝。
+	approval func(sessionID, toolName string, params map[string]any) (approved bool, err error)
 }
 
 func (t *runtimeToolExecutor) withoutHistory() *runtimeToolExecutor {
@@ -158,6 +171,9 @@ func (t *runtimeToolExecutor) Execute(ctx context.Context, call model.ToolCall) 
 }
 
 func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, appendHistory bool) (*tool.CallResult, error) {
+	if os.Getenv("AGENTS_DEBUG_CKPT") != "" {
+		println("[api:ckpt-debug] execute called name=" + call.Name)
+	}
 	if t.executor == nil {
 		return nil, errors.New("tool executor not initialised")
 	}
@@ -221,6 +237,24 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
+	// 权限模式拦截（票 01）：deny 之后、toolGate/PreToolUse 之前——deny >
+	// mode 的优先级在这里体现；需审批走 approval 桥（票 02 通道），无桥则拒。
+	if decision := modeDecisionFor(t.permMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
+		if decision == permissionNeedApproval && t.approval != nil {
+			approved, err := t.approval(t.sessionID, call.Name, call.Arguments)
+			switch {
+			case err != nil:
+				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, t.permMode, err))
+			case approved:
+				// 宿主批准，放行执行。
+			default:
+				return deniedCallResult(fmt.Errorf("%w: tool %q rejected by user under permission mode %q", ErrToolUseDenied, call.Name, t.permMode))
+			}
+		} else {
+			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(t.permMode, call.Name)))
+		}
+	}
+
 	// 会话 ID 必须在 hooks 之前注入：memoryWriteGuard 的 origin_session_id
 	// 溯源补写在 PreToolUse 内从 ctx 解析当前会话，晚注入会让主对话自写记忆
 	// 时解析不到 ID、溯源键丢失。
@@ -245,6 +279,9 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	if params != nil {
 		call.Arguments = params
 	}
+
+	// 票 05：写类工具落盘前自动快照（旁路，失败仅记日志）。
+	t.snapshotBeforeWrite(call.Name, call.Arguments)
 
 	callSpec := tool.Call{
 		Name:      call.Name,
@@ -292,6 +329,9 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// stale 文件提示：bash 执行前后对比会话文件状态表，本次命令改动了
 	// 已读文件时在结果附加重读注记（状态表在 runtime 层，bash 工具不感知；
 	// before 集合排除 bash 之前就已 stale 的文件，避免把旧账算到本次头上）。
+	if os.Getenv("AGENTS_DEBUG_CKPT") != "" {
+		println("[api:ckpt-debug] reached final execute name=" + call.Name + " checkpoints=" + fmt.Sprint(t.checkpoints != nil))
+	}
 	watchStale := canonicalToolName(call.Name) == "bash" && t.fileState != nil
 	var staleBefore map[string]struct{}
 	if watchStale {
