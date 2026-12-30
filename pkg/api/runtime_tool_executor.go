@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -133,6 +134,11 @@ type runtimeToolExecutor struct {
 	// planModes 是会话 plan 态登记表（票 09）：nil = 未接线（工具误调由
 	// 工具自身返回引导错误）。
 	planModes *planModeStates
+	// skillAllowedTools 是 skill 执行期的工具面收窄窗口（票 01 剩余缺口）：
+	// skill 工具调用成功且其声明 allowed-tools 非空时置位，本回合内后续调用
+	// 不在清单内即拒。executor 每 Run 新建 → skill 所在回合结束即恢复；nil =
+	// 无活跃收窄（不声明 allowed-tools 的 skill 行为与现状一致）。
+	skillAllowedTools map[string]struct{}
 }
 
 // requestApproval 解析需审批调用的处置通道（票 02）：宿主 ToolApprovalBridge
@@ -286,6 +292,18 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
+	// skill 执行期工具面收窄（票 01 剩余缺口）：deny 之后、mode 之前评估。
+	// skill 调用本身永不被收窄窗口拒（清单内调用成功后才会置位窗口，skill
+	// 不在清单时窗口在置位前评估，恒放行）。语义基准=官方 skills 文档
+	// 「allowed-tools 限制 skill 执行期间可用的工具」。
+	if t.skillAllowedTools != nil {
+		canon := canonicalToolName(call.Name)
+		if _, ok := t.skillAllowedTools[canon]; !ok {
+			allowed := sortedKeys(t.skillAllowedTools)
+			return deniedCallResult(fmt.Errorf("%w: tool %q is not in the allowed-tools list of the active skill (allowed: %s); the restriction lasts for the skill's execution window", ErrToolUseDenied, call.Name, allowed))
+		}
+	}
+
 	// plan 模式出入口（票 09）：EnterPlanMode/ExitPlanMode 在 mode 拦截之前
 	// 特判处理（它们是 plan 态自身的进出机制，不适用 plan 只读门）。
 	if handled, res, err := t.handlePlanModeTool(ctx, call, deniedCallResult,
@@ -404,6 +422,14 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		staleBefore = stalePathSet(t.fileState.StaleFiles())
 	}
 	result, err := t.executor.Execute(ctx, callSpec)
+	// skill 执行期收窄窗口置位（票 01 剩余缺口）：skill 调用成功且结果声明
+	// allowed-tools 非空时，窗口在本 executor（=本回合）内生效——不在清单内
+	// 的后续调用被拒；回合结束 executor 丢弃，工具面自动恢复。
+	if err == nil && result != nil && result.Result != nil {
+		if data, ok := result.Result.Data.(map[string]any); ok {
+			t.noteSkillToolResult(canonicalToolName(call.Name), data)
+		}
+	}
 	if watchStale {
 		changed := staleChangedFiles(t.fileState.StaleFiles(), staleBefore)
 		if len(changed) > 0 {
@@ -609,4 +635,52 @@ func (t *runtimeToolExecutor) activateDeferredTools(call model.ToolCall, result 
 		return
 	}
 	t.history.Append(deferredActivationMessage(activated))
+}
+
+// noteSkillToolResult 依据 skill 工具执行结果置位/清空 allowed-tools 收窄窗口
+// （票 01 剩余缺口）。Data 携带 registry 写入的 metadata（allowed-tools 清单）；
+// 清单为空时不置位（不声明 = 不收窄，回归红线）。窗口声明在 skill 调用成功
+// 后生效，覆盖先前窗口（同回合先后调用多个 skill 时以最后者为准）。
+func (t *runtimeToolExecutor) noteSkillToolResult(toolName string, data map[string]any) {
+	if t == nil || toolName != "skill" {
+		return
+	}
+	meta, _ := data["metadata"].(map[string]any)
+	var names []string
+	if meta != nil {
+		if raw, ok := meta["allowed-tools"]; ok {
+			switch v := raw.(type) {
+			case []string:
+				names = v
+			case []any:
+				for _, item := range v {
+					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+						names = append(names, s)
+					}
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		t.skillAllowedTools = nil
+		return
+	}
+	set := make(map[string]struct{}, len(names)+1)
+	for _, name := range names {
+		if key := canonicalToolName(name); key != "" {
+			set[key] = struct{}{}
+		}
+	}
+	set["skill"] = struct{}{}
+	t.skillAllowedTools = set
+}
+
+// sortedKeys 返回集合键的字典序列表（拒绝文案列出当前允许面）。
+func sortedKeys(set map[string]struct{}) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }

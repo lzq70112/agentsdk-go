@@ -483,6 +483,10 @@ type Options struct {
 	// 退化为"调用即拒绝"的 no-op（Name/Description/Schema 不变以命中 prefix cache），
 	// 用于在子 runtime 中硬阻断孙 agent 派生。仅 buildSubOptions 会设置它。
 	subagentDisabled bool
+	// subagentToolWhitelist 是子请求的工具白名单（票 01 剩余缺口）：agent 类型
+	// 声明 AllowedTools 时由 buildSubOptions 设置，dispatch 写入子请求
+	// Request.ToolWhitelist，收窄子会话请求面；nil = 全量继承（空清单回归红线）。
+	subagentToolWhitelist []string
 	// memoryExtractGuard 是抽取子代理专用的严格写守卫（spec §7.1）：write/edit
 	// 只允许落记忆目录内的主题 .md。仅 memoryExtractor.buildSubOptions 会设置。
 	memoryExtractGuard *memoryWriteGuard

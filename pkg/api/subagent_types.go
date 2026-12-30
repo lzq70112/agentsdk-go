@@ -19,8 +19,9 @@ type AgentType struct {
 	Name string
 	// Description 说明该类型的用途，注入 tool 描述供主 agent 按任务性质匹配。
 	Description string
-	// AllowedTools 当前不收窄子 agent 的工具面：子 runtime 的工具集与主 runtime
-	// 一致，字段仅为兼容与规划保留，对子请求的工具集没有影响。
+	// AllowedTools 声明该类型子 agent 的工具白名单：派发时子会话请求面 = 清单
+	//（对照官方 sub-agents 文档 tools 字段语义），清单外工具不下发、不可调用。
+	// 空清单保持全量继承主 runtime 工具集。
 	AllowedTools []string
 	// SystemPrompt 是该类型子 agent 的身份 system prompt，用于替换子 runtime 的
 	// identity 段——子 agent 不继承主 agent 的 system prompt，只继承 rules/memory

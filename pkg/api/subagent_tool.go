@@ -324,6 +324,13 @@ func (t *subagentTool) buildSubOptions(agentType AgentType, history []message.Me
 	subOpts.HistoryLoader = func(string) ([]message.Message, error) {
 		return message.CloneMessages(history), nil
 	}
+	// 类型 AllowedTools 真实生效（票 01 剩余缺口）：声明非空清单时记录，由
+	// 派发处写入子请求的 ToolWhitelist（子请求面 = 清单，对照官方 sub-agents
+	// 文档 tools 字段语义），清单外工具不下发、不可调用；空清单保持现状（全量
+	// 继承）。收窄只作用于本类型派发的子请求，不影响主 agent 工具面与 KV 缓存。
+	if len(agentType.AllowedTools) > 0 {
+		subOpts.subagentToolWhitelist = append([]string(nil), agentType.AllowedTools...)
+	}
 	return subOpts
 }
 
@@ -364,6 +371,7 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 		Prompt:          prompt,
 		ReasoningEffort: TurnReasoningEffortFromContext(subCtx),
 		ModelName:       TurnModelNameFromContext(subCtx),
+		ToolWhitelist:   subOpts.subagentToolWhitelist,
 	})
 	// 无论成功失败都取一次子会话历史快照：成功用于追问续跑与落盘，失败用于续跑
 	// 与排查。SessionHistory 返回克隆，可安全交给回调与缓存。

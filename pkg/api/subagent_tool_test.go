@@ -1055,19 +1055,15 @@ func TestSubagentTool_TypeAllowedToolsNoLongerNarrowsTools(t *testing.T) {
 		t.Fatal("subagent runtime was not invoked")
 	}
 	childTools := toolNames(childReq.Tools)
-	for _, want := range []string{"read", "write", "grep", "customEcho"} {
+	for _, want := range []string{"read", "grep"} {
 		if !hasTool(childTools, want) {
-			t.Fatalf("类型白名单不应收窄工具面：child runtime missing %q, got %v", want, childTools)
+			t.Fatalf("清单内工具必须下发：child runtime missing %q, got %v", want, childTools)
 		}
 	}
-	// 逐字节锁定子面 = 主面 - subagent 系（下发隐藏，递归由 Execute 兜底阻断）。
-	gotTools, err := json.Marshal(childReq.Tools)
-	if err != nil {
-		t.Fatalf("marshal child tools: %v", err)
-	}
-	wantTools := wantChildToolsJSON(t, &mm.calls[0])
-	if !bytes.Equal(wantTools, gotTools) {
-		t.Fatalf("child tool set drifted from main-minus-subagent:\nwant=%s\ngot=%s", wantTools, gotTools)
+	for _, banned := range []string{"write", "customEcho"} {
+		if hasTool(childTools, banned) {
+			t.Fatalf("清单外工具不得下发：child runtime exposes %q, got %v", banned, childTools)
+		}
 	}
 }
 
@@ -1236,7 +1232,7 @@ func TestSubagentTool_ChildKeepsMCPAndFullBuiltinTools(t *testing.T) {
 		AgentTypes: []AgentType{{
 			Name:         "explorer",
 			Description:  "只读搜索",
-			AllowedTools: []string{"read"},
+			AllowedTools: []string{"read", "write", "echo"},
 		}},
 		HistoryLoader: func(sid string) ([]message.Message, error) {
 			if sid == sessionID {
@@ -1277,17 +1273,8 @@ func TestSubagentTool_ChildKeepsMCPAndFullBuiltinTools(t *testing.T) {
 	childTools := toolNames(childReq.Tools)
 	for _, want := range []string{"echo", "write", "read"} {
 		if !hasTool(childTools, want) {
-			t.Fatalf("child runtime missing %q: 类型白名单不应收窄工具面, got %v", want, childTools)
+			t.Fatalf("child runtime missing %q: 清单内工具（含 MCP）必须放行, got %v", want, childTools)
 		}
-	}
-	// 逐字节锁定子面 = 主面 - subagent 系；MCP 工具与全部 builtin 必须原样保留。
-	gotTools, err := json.Marshal(childReq.Tools)
-	if err != nil {
-		t.Fatalf("marshal child tools: %v", err)
-	}
-	wantTools := wantChildToolsJSON(t, &mm.calls[0])
-	if !bytes.Equal(wantTools, gotTools) {
-		t.Fatalf("child tool set drifted from main-minus-subagent:\nwant=%s\ngot=%s", wantTools, gotTools)
 	}
 }
 
@@ -2247,27 +2234,6 @@ func childRequest(calls []model.Request, name string) *model.Request {
 	return nil
 }
 
-// wantChildToolsJSON 返回主请求工具面剔除 subagent 系四工具后的 JSON 编码，
-// 作为子请求工具面的逐字节预期（现行契约：注册保留、下发隐藏、Execute 拒绝兜底）。
-func wantChildToolsJSON(t *testing.T, mainReq *model.Request) []byte {
-	t.Helper()
-	var mainWithoutSubagent []model.ToolDefinition
-	for _, def := range mainReq.Tools {
-		if strings.EqualFold(def.Name, subagentToolName) ||
-			strings.EqualFold(def.Name, subagentStatusToolName) ||
-			strings.EqualFold(def.Name, subagentStopToolName) ||
-			strings.EqualFold(def.Name, subagentOutputToolName) {
-			continue
-		}
-		mainWithoutSubagent = append(mainWithoutSubagent, def)
-	}
-	b, err := json.Marshal(mainWithoutSubagent)
-	if err != nil {
-		t.Fatalf("marshal expected child tools: %v", err)
-	}
-	return b
-}
-
 // requestContent 把请求的全部消息内容（正文 + tool 执行结果）拼接成一个字符串，
 // 供跨消息断言检索。tool 结果只存在于 ToolCalls[].Result，不拼进来会漏掉工具
 // 回传内容（如 subagent no-op 的拒绝文案）。
@@ -2486,7 +2452,7 @@ func TestSubagentTool_ResumeKeepsTypeConfig(t *testing.T) {
 		EnabledBuiltinTools: []string{"read", "write", "subagent"},
 		CustomTools:         []tool.Tool{dummyCustomTool{}},
 		AgentTypes: []AgentType{
-			{Name: "explorer", Description: "只读搜索型", AllowedTools: []string{"read"}, SystemPrompt: "只做只读检索"},
+			{Name: "explorer", Description: "只读搜索型", AllowedTools: []string{"read", "customEcho"}, SystemPrompt: "只做只读检索"},
 			{Name: "writer", Description: "写入型", AllowedTools: []string{"write"}},
 		},
 		HistoryLoader: func(sid string) ([]message.Message, error) {
@@ -2557,13 +2523,17 @@ func TestSubagentTool_ResumeKeepsTypeConfig(t *testing.T) {
 	if resumeTools != firstTools || sameTypeTools != firstTools {
 		t.Fatalf("resume tool face drifted: first=%q resume=%q sameType=%q", firstTools, resumeTools, sameTypeTools)
 	}
-	// 白名单不再收窄：追问请求带全量常规工具（含 customEcho），与首次派发逐项
-	// 一致；subagent 系在子会话内一律不下发（agent-tool-issues P5）；类型配置
-	// 的沿用体现在追加提示词上（见下）。
-	for _, want := range []string{"read", "write", "customEcho"} {
+	// 白名单随缓存类型沿用（票 01 剩余缺口恢复收窄语义）：追问请求工具面 =
+	// 缓存类型 explorer 的 AllowedTools 清单（read/customEcho），不含清单外工具；
+	// subagent 系在子会话内一律不下发（agent-tool-issues P5）；类型配置的沿用
+	// 同时体现在工具面与追加提示词上（见下）。
+	for _, want := range []string{"read", "customEcho"} {
 		if !hasTool(toolNames(resumeReq.Tools), want) {
 			t.Fatalf("resume request missing %q: %v", want, toolNames(resumeReq.Tools))
 		}
+	}
+	if hasTool(toolNames(resumeReq.Tools), "write") {
+		t.Fatalf("resume request must not expose tool outside cached type AllowedTools: %v", toolNames(resumeReq.Tools))
 	}
 	if hasTool(toolNames(resumeReq.Tools), subagentToolName) {
 		t.Fatalf("resume request should not expose subagent: %v", toolNames(resumeReq.Tools))
@@ -3287,7 +3257,7 @@ func TestSubagentTool_FailedDispatchCachesHistoryForResume(t *testing.T) {
 }
 
 // TestSubagentTool_CanceledDispatchDoesNotCacheHistory 验证取消例外：用户亲手终止
-//（subagent_stop / Runtime 关闭 / 父回合取消）的子 agent 不保留续跑凭据，凭 ID
+// （subagent_stop / Runtime 关闭 / 父回合取消）的子 agent 不保留续跑凭据，凭 ID
 // 追问必须被拒绝——对齐 Claude「用户手动取消不可续」语义，已终止的任务不留
 // 可恢复状态。
 func TestSubagentTool_CanceledDispatchDoesNotCacheHistory(t *testing.T) {
@@ -3510,7 +3480,7 @@ func TestSubagentFailureOutput_TextByErrorKind(t *testing.T) {
 }
 
 // subtaskLoopModel 模拟"收到子任务指令就无限请求工具"的模型：主回合请求
-//（不含 [Subtask]）返回 end_turn 正常收尾，子 agent 请求永远返回工具调用，
+// （不含 [Subtask]）返回 end_turn 正常收尾，子 agent 请求永远返回工具调用，
 // 让子 agent 只能靠 maxTurns/迭代上限停下。
 type subtaskLoopModel struct {
 	mu    sync.Mutex
