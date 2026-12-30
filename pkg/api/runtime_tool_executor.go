@@ -85,15 +85,11 @@ func WithToolSessionID(ctx context.Context, sessionID string) context.Context {
 	return tool.WithSessionID(ctx, sessionID)
 }
 
-// ToolSessionIDFromContext returns the session id that the runtime associated
-// with the current tool execution. It is intended for custom tools that need
-// to look up the calling session's history.
+// 票 08：WithToolSessionID 底座换 tool.WithSessionID 后，读取必须走同一
+// 共享 key（tool.SessionIDFromContext）——读旧 toolSessionIDCtxKey 恒取空。
 func ToolSessionIDFromContext(ctx context.Context) (string, bool) {
-	if ctx == nil {
-		return "", false
-	}
-	id, ok := ctx.Value(toolSessionIDCtxKey).(string)
-	return id, ok
+	id := tool.SessionIDFromContext(ctx)
+	return id, id != ""
 }
 
 type runtimeToolExecutor struct {
