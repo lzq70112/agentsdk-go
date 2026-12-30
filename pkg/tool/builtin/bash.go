@@ -38,7 +38,7 @@ const (
 	// defaultBashMaxDiskOutput 磁盘输出上限：输出累计超限时杀树止损、已产出
 	// 内容保留在盘（对齐 comate 的 100MB 防炸盘保护），env 可覆盖。
 	defaultBashMaxDiskOutput = 100 * 1024 * 1024
-	bashDescript = `
+	bashDescript             = `
 	Execute a bash command with a configurable timeout.
 	Prefer dedicated file tools (read/write/edit/glob/grep) over shell pipelines.
 	Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked.
@@ -99,7 +99,7 @@ type BashTool struct {
 	outputThresholdBytes int
 	diskLimitBytes       int64
 	promoteOnTimeout     bool
-	jobs *bashJobRegistry
+	jobs                 *bashJobRegistry
 	// jobDone 后台 job 终态回调（宿主经 SetJobDoneCallback 注册；nil = 不通知）。
 	jobDone atomic.Pointer[BashJobDoneFunc]
 	// openPipes 为 cmd 挂接输出管道并返回读端（测试注入点；默认手动 os.Pipe，
@@ -119,6 +119,9 @@ type BashTool struct {
 	// networkProxy 出网代理地址（票 07，空 = 不注入）：非空时子进程环境追
 	// 加 HTTP_PROXY/HTTPS_PROXY 指向宿主白名单代理（NO_PROXY 排除环回）。
 	networkProxy string
+	// cwdStore per-session 持久工作目录（票 03）：cd 在同一会话的 bash 调用
+	// 间保留；不落盘，会话重启回落 root。
+	cwdStore *bashCwdStore
 }
 
 // SetCommandAllowlist 设置 bash 命令白名单。语义：
@@ -233,6 +236,7 @@ func NewBashToolWithRoot(root string) *BashTool {
 		diskLimitBytes:       bashDiskLimitFromEnv(),
 		promoteOnTimeout:     bashPromoteOnTimeoutFromEnv(),
 		jobs:                 newBashJobRegistry(),
+		cwdStore:             newBashCwdStore(),
 	}
 }
 
@@ -251,6 +255,7 @@ func NewBashToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *BashT
 		diskLimitBytes:       bashDiskLimitFromEnv(),
 		promoteOnTimeout:     bashPromoteOnTimeoutFromEnv(),
 		jobs:                 newBashJobRegistry(),
+		cwdStore:             newBashCwdStore(),
 	}
 }
 
@@ -406,7 +411,20 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if err := b.validator.Validate(command); err != nil {
 		return nil, err
 	}
-	workdir, err := b.resolveWorkdir(params)
+	// 持久 cwd（票 03）：显式 workdir 一次性生效（不探测更新）；否则用会话
+	// 持久 cwd（首次回落 root）。后台 job 用持久 cwd 作起点但不更新。
+	var startDir string
+	var explicitWorkdir bool
+	startDir, explicitWorkdir, err = b.persistentWorkdir(ctx, params, b.root)
+	if err != nil {
+		return nil, err
+	}
+	var workdir string
+	if explicitWorkdir {
+		workdir, err = b.resolveWorkdir(params)
+	} else {
+		workdir, err = b.ensureDirectory(startDir)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +466,15 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 
 	// 命令物化为临时脚本执行：多行（heredoc/续行）与超长脚本不再受命令行
 	// 转义与 Windows CreateProcess 32K 上限限制；validator 已作用于原始命令。
-	scriptPath, cleanupScript, err := bashMaterializeScript(command)
+	// 前台路径附 pwd 探测（票 03）：探测行追加在脚本末尾，命令结束后提取
+	// 最终目录更新持久 cwd。
+	var scriptPath string
+	var cleanupScript func()
+	if explicitWorkdir {
+		scriptPath, cleanupScript, err = bashMaterializeScript(command)
+	} else {
+		scriptPath, cleanupScript, err = bashMaterializeScriptWithProbe(command)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -487,6 +513,14 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 
 	output, outputFile, spoolErr := spool.Finalize()
 
+	// 提取探测 pwd 更新持久 cwd（票 03）：越界/不存在拒绝更新并记 note。
+	var cwdNote string
+	if !explicitWorkdir {
+		var cleaned string
+		cleaned, cwdNote = b.updateSessionCwd(ctx, false, output)
+		output = cleaned
+	}
+
 	exitCode := bashExitCode(runErr)
 
 	data := map[string]interface{}{
@@ -500,6 +534,9 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	}
 	if spoolErr != nil {
 		data["spool_error"] = spoolErr.Error()
+	}
+	if cwdNote != "" {
+		data["cwd_note"] = cwdNote
 	}
 
 	result := &tool.ToolResult{
