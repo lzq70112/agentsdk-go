@@ -58,8 +58,12 @@ func modeDecisionFor(mode, toolName string, readOnly bool) permissionDecision {
 	}
 }
 
-// modeHoldError 构造 mode 分支的拒绝错误（bridge 缺席或拒绝时）。
+// modeHoldError 构造 mode 分支的拒绝错误（bridge 缺席或拒绝时）。plan 模式
+// 是只读研究态而非审批通道缺失，给专用文案说明拦截语义（票 09 / TC-0905）。
 func modeHoldError(mode, toolName string) error {
+	if mode == "plan" {
+		return fmt.Errorf("tool %q is not available in plan mode: plan mode allows read-only tools only; exit plan mode (via ExitPlanMode approval) before running write operations", toolName)
+	}
 	return fmt.Errorf("tool %q requires approval under permission mode %q: no approval channel connected (tool approval bridge is not configured)", toolName, mode)
 }
 

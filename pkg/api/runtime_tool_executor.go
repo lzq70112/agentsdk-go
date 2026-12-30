@@ -143,10 +143,16 @@ func (t *runtimeToolExecutor) requestApproval(ctx context.Context, toolName stri
 		return func() (bool, error) { return t.approval(t.sessionID, toolName, params) }, true
 	}
 	if t.approvals != nil {
+		// ExitPlanMode 的审批事件 reason 体现 plan 语义：报配置默认模式
+		// 会把计划审批误显为普通模式审批（TC-0905）。
+		reason := fmt.Sprintf("权限模式 %q 要求审批", t.permMode)
+		if toolName == ExitPlanModeToolName {
+			reason = "plan 模式计划待批准"
+		}
 		adapter := &approvalBridgeAdapter{
 			registry:  t.approvals,
 			sessionID: t.sessionID,
-			reason:    fmt.Sprintf("权限模式 %q 要求审批", t.permMode),
+			reason:    reason,
 			timeout:   effectiveApprovalTimeout(t.approvalTimeout),
 			emit:      streamEmitFromContext(ctx),
 		}
