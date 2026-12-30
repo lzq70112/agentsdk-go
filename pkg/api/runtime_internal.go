@@ -170,6 +170,9 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		worktrees:        rt.worktrees,
 		worktreeCreateFn: rt.opts.WorktreeCreateFunc,
 		workdirOverrides: rt.workdirOverrides,
+		// 多项目部署：EnterWorktree 建树基准落会话绑定的项目仓（非
+		// Runtime 沙箱根），见 worktree.go handleEnterWorktree。
+		sessionWorkdir:   rt.opts.SessionWorkdir,
 		bashTool:         rt.bash,
 		sandboxPolicy:    rt.opts.sandboxFS,
 	}
