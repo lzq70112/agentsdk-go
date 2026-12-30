@@ -2,6 +2,7 @@ package toolbuiltin
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +89,108 @@ func TestReadTextRegressionSmoke(t *testing.T) {
 	if !strings.Contains(res.Output, "line1") || !strings.Contains(res.Output, "line2") {
 		t.Fatalf("text regression broken: %q", res.Output)
 	}
+}
+
+// 票 04 遗留补齐：PDF 的 offset/limit 行分页生效——页头 [PDF page N] 行计入
+// 总行数参与分页，页头只在落入读取窗口时输出；越界范围给明确提示；默认
+// （不传 offset/limit）行为不变（整文档页头 + 全部文本一次返回）。
+func TestReadPDFOffsetLimitPaging(t *testing.T) {
+	dir := t.TempDir()
+	// 三页 PDF：第 1 页 1 行、第 2 页 2 行、第 3 页 1 行，共 3 页头 + 4 行文本。
+	var contents []string
+	for _, txt := range []string{"(p1line)", "(p2line1) Tj 0 -20 Td (p2line2)", "(p3line)"} {
+		contents = append(contents, "BT /F1 14 Tf 72 720 Td "+txt+" Tj ET")
+	}
+	pdf := buildMultiPagePDF(t, contents)
+	if err := os.WriteFile(filepath.Join(dir, "multi.pdf"), pdf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := NewReadToolWithRoot(dir)
+
+	// 默认读：整文档，页头与全部文本都在。
+	res, err := rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf"})
+	if err != nil {
+		t.Fatalf("default pdf read: %v", err)
+	}
+	for _, want := range []string{"[PDF page 1]", "[PDF page 2]", "[PDF page 3]", "p1line", "p3line"} {
+		if !strings.Contains(res.Output, want) {
+			t.Fatalf("default read missing %q in %q", want, res.Output)
+		}
+	}
+	if res.Data.(map[string]interface{})["truncated"] != false {
+		t.Fatalf("default read should not be truncated: %q", res.Output)
+	}
+
+	// offset=2 跳过第 1 页：页头 page 1 不应出现。
+	res, err = rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "offset": float64(2)})
+	if err != nil {
+		t.Fatalf("offset pdf read: %v", err)
+	}
+	if strings.Contains(res.Output, "[PDF page 1]") {
+		t.Fatalf("page-1 header should fall outside window: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "[PDF page 2]") || !strings.Contains(res.Output, "p3line") {
+		t.Fatalf("offset read should cover pages 2-3: %q", res.Output)
+	}
+
+	// limit=2：只取前两行（page 1 头 + p1line），并带部分读提示。
+	res, err = rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "limit": float64(2)})
+	if err != nil {
+		t.Fatalf("limited pdf read: %v", err)
+	}
+	if !strings.Contains(res.Output, "[PDF page 1]") || strings.Contains(res.Output, "p2line1") {
+		t.Fatalf("limit=2 should only return first page window: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "partial read") {
+		t.Fatalf("limited read should carry partial-read note: %q", res.Output)
+	}
+	data := res.Data.(map[string]interface{})
+	if data["truncated"] != true || data["returned_lines"] != float64(2) && data["returned_lines"] != 2 {
+		t.Fatalf("unexpected paging data: %v", data)
+	}
+
+	// 越界：offset 远超总行数，给明确空范围提示而非报错。
+	res, err = rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "offset": float64(999)})
+	if err != nil {
+		t.Fatalf("out-of-range pdf read should not error: %v", err)
+	}
+	if !strings.Contains(res.Output, "no content in requested range") {
+		t.Fatalf("unexpected out-of-range output: %q", res.Output)
+	}
+}
+
+// buildMultiPagePDF 构造指定页文本的多页 PDF（每页一行内容流）。
+func buildMultiPagePDF(t *testing.T, pageContents []string) []byte {
+	t.Helper()
+	const kidsFmt = "<< /Type /Pages /Kids [%s] /Count %d >>"
+	kids := make([]string, len(pageContents))
+	for i := range pageContents {
+		kids[i] = itoa(3 + i*2) + " 0 R"
+	}
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		fmt.Sprintf(kidsFmt, strings.Join(kids, " "), len(pageContents)),
+	}
+	for _, content := range pageContents {
+		objects = append(objects,
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents "+itoa(len(objects)+2)+" 0 R /Resources << /Font << /F1 "+itoa(len(pageContents)*2+3)+" 0 R >> >> >>",
+			"<< /Length "+itoa(len(content))+" >>\nstream\n"+content+"\nendstream")
+	}
+	objects = append(objects, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	var body strings.Builder
+	body.WriteString("%PDF-1.2\n")
+	offsets := make([]int, len(objects))
+	for i, obj := range objects {
+		offsets[i] = body.Len()
+		body.WriteString(itoa(i+1) + " 0 obj\n" + obj + "\nendobj\n")
+	}
+	xrefStart := body.Len()
+	body.WriteString("xref\n0 " + itoa(len(objects)+1) + "\n0000000000 65535 f \n")
+	for _, off := range offsets {
+		body.WriteString(pad10(itoa(off)) + " 00000 n \n")
+	}
+	body.WriteString("trailer\n<< /Size " + itoa(len(objects)+1) + " /Root 1 0 R >>\nstartxref\n" + itoa(xrefStart) + "\n%%EOF\n")
+	return []byte(body.String())
 }
 
 // buildTextLayerPDF 构造含一行文本的最小合法 PDF（单页、未压缩内容流）。

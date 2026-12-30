@@ -154,7 +154,7 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
 		return r.readImage(path)
 	case ".pdf":
-		return r.readPDF(path)
+		return r.readPDF(path, offset, limit, explicitLimit)
 	case ".ipynb":
 		return r.readNotebook(path, state)
 	}
@@ -288,9 +288,11 @@ func (r *ReadTool) readImage(path string) (*tool.ToolResult, error) {
 }
 
 // readPDF PDF 直读分支（票 04）：按页抽取文本层，页序号标注输出；扫描版
-// （无文本层）返回可诊断提示。offset/limit 行参数对 PDF 输出同样生效——
-// 抽出的文本按行分页，与文本文件同口径。
-func (r *ReadTool) readPDF(path string) (*tool.ToolResult, error) {
+// （无文本层）返回可诊断提示。offset/limit 行参数与文本文件同口径：页头
+// [PDF page N] 行计入总行数参与分页——页头只在落入读取窗口时输出，且显式
+// limit 超出 25K token 输出上限同样报错并给可照抄的续读参数（遗留补齐：
+// 票 04 原实现对 PDF 整文档一次返回、不分页）。
+func (r *ReadTool) readPDF(path string, offset, limit int, explicitLimit bool) (*tool.ToolResult, error) {
 	data, err := r.readRawFile(path, pdfMaxBytes)
 	if err != nil {
 		return nil, err
@@ -299,25 +301,55 @@ func (r *ReadTool) readPDF(path string) (*tool.ToolResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	var b strings.Builder
-	totalLines := 0
+	var allLines []string
 	for _, page := range pages {
-		b.WriteString(fmt.Sprintf("[PDF page %d]\n", page.Number))
-		for _, line := range page.Lines {
-			b.WriteString(line)
-			b.WriteByte('\n')
-			totalLines++
+		allLines = append(allLines, fmt.Sprintf("[PDF page %d]", page.Number))
+		allLines = append(allLines, page.Lines...)
+	}
+	totalLines := len(allLines)
+	if explicitLimit {
+		if err := r.enforceOutputTokenCap(allLines, offset, limit); err != nil {
+			return nil, err
 		}
+	}
+	maxLines := limit
+	if !explicitLimit {
+		maxLines = r.pageLineCount(allLines, offset, readDefaultPageTokens)
+	}
+	formatted, returned, truncatedLineCount, truncated := r.formatLines(allLines, offset, maxLines)
+	if returned == 0 {
+		message := fmt.Sprintf("no content in requested range (PDF has %d text lines)", totalLines)
+		return &tool.ToolResult{
+			Success: true,
+			Output:  message,
+			Data: map[string]interface{}{
+				"path":              displayPath(path, r.base.root),
+				"pdf_pages":         len(pages),
+				"total_lines":       totalLines,
+				"returned_lines":    0,
+				"range_out_of_file": true,
+				"content_kind":      "pdf_text",
+			},
+		}, nil
+	}
+	if truncated {
+		formatted += "\n" + r.partialReadNote(allLines, offset, returned, totalLines)
 	}
 	return &tool.ToolResult{
 		Success: true,
-		Output:  strings.TrimRight(b.String(), "\n"),
+		Output:  formatted,
 		Data: map[string]interface{}{
-			"path":            displayPath(path, r.base.root),
-			"pdf_pages":       len(pages),
-			"total_lines":     totalLines,
-			"content_kind":    "pdf_text",
-			"pages_with_text": len(pages) - countEmptyPages(pages),
+			"path":                   displayPath(path, r.base.root),
+			"pdf_pages":              len(pages),
+			"total_lines":            totalLines,
+			"returned_lines":         returned,
+			"line_truncations":       truncatedLineCount,
+			"truncated":              truncated,
+			"offset":                 offset,
+			"limit":                  maxLines,
+			"output_tokens_estimate": estimateTokens(formatted),
+			"content_kind":           "pdf_text",
+			"pages_with_text":        len(pages) - countEmptyPages(pages),
 		},
 	}, nil
 }
