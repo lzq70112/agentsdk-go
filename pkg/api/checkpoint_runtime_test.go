@@ -201,3 +201,57 @@ func mustRead(t *testing.T, path string) string {
 	}
 	return string(data)
 }
+
+// 票 14 遗留修复：宿主用结构体字面量装配 New（本项目宿主 im-robot 的装配
+// 方式）时，必须能经导出字段 CheckpointStore 启用快照库——WithCheckpointStore
+// 是 func(*Options)，对字面量装配无应用通道。断言：传目录即产快照，不传
+// （空串）则 ListCheckpoints 报「未启用」可诊断错误，行为与未接线时一致。
+func TestCheckpointStoreExportedField(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "write", Arguments: map[string]any{
+				"file_path": "a.txt", "content": "x",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "done"}},
+	}}
+	rt, err := New(nil, Options{
+		ProjectRoot:     root,
+		Model:           mdl,
+		EnabledBuiltinTools: []string{"write"},
+		CheckpointStore: store,
+		SettingsOverrides: &config.Settings{
+			Permissions: &config.PermissionsConfig{DefaultMode: "bypassPermissions"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Run(nil, Request{SessionID: "s-exp", Prompt: "write"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	snaps, err := rt.ListCheckpoints("s-exp")
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("ListCheckpoints with exported CheckpointStore = %v, %v; want 1 snapshot", snaps, err)
+	}
+
+	// 未传（空串）：不启用，ListCheckpoints 报可诊断错误。
+	rtOff, err := New(nil, Options{
+		ProjectRoot:     root,
+		Model:           mdl,
+		EnabledBuiltinTools: []string{"write"},
+		SettingsOverrides: &config.Settings{
+			Permissions: &config.PermissionsConfig{DefaultMode: "bypassPermissions"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(off): %v", err)
+	}
+	t.Cleanup(func() { _ = rtOff.Close() })
+	if _, err := rtOff.ListCheckpoints("s-exp"); err == nil {
+		t.Fatal("ListCheckpoints without CheckpointStore should fail (diagnosable)")
+	}
+}

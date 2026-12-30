@@ -280,8 +280,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	fileStates := newSessionFileStates()
 	prunes := newSessionPruneStates()
 	var checkpoints *sessionCheckpointManagers
-	if strings.TrimSpace(opts.checkpointStore) != "" {
-		checkpoints = newSessionCheckpointManagers(opts.checkpointStore, opts.checkpointWorkdir)
+	// 快照库目录双通道（票 14 遗留修复）：非导出字段（WithCheckpointStore）
+	// 优先，回落导出字段 CheckpointStore（结构体字面量装配）。
+	ckptStore := opts.checkpointStore
+	if strings.TrimSpace(ckptStore) == "" {
+		ckptStore = opts.CheckpointStore
+	}
+	if strings.TrimSpace(ckptStore) != "" {
+		checkpoints = newSessionCheckpointManagers(ckptStore, opts.checkpointWorkdir)
 	}
 	// 空闲修剪记账与组装层共用同一账本：compactor 记账（maybeIdlePrune）、
 	// ContextAssembler 过滤（assemble），修一处生效三处。

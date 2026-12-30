@@ -455,8 +455,15 @@ type Options struct {
 	webFetchNetPolicy sandbox.NetworkPolicy
 	// checkpointStore 是宿主指定的快照库目录（票 05）：非空时启用写类工具
 	// 落盘前自动快照与 Runtime.Rewind/ListCheckpoints；空 = 禁用（行为与
-	// 历史版本一致）。仅 New() 内部消费，宿主经 WithCheckpointStore 设置。
+	// 历史版本一致）。仅 New() 内部消费，宿主经 WithCheckpointStore 或导出
+	// 字段 CheckpointStore 设置。
 	checkpointStore string
+	// CheckpointStore 是快照库目录的导出通道（票 14 遗留修复）：宿主用
+	// 结构体字面量装配 New（im-robot 装配方式）时无法应用 func(*Options)
+	// 选项函数，导出字段与 Options 其他宿主字段（HistoryLoader 等）同型。
+	// 非空时启用；checkpointStore 非导出字段优先（WithCheckpointStore 语义
+	// 不变），两者都空 = 禁用。
+	CheckpointStore string
 	// checkpointWorkdir 是快照相对路径解析基准（= sandbox root），New()
 	// 内部设置。
 	checkpointWorkdir string
