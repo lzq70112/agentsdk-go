@@ -47,6 +47,24 @@ type (
 	InitializeParams            = mcpsdk.InitializeParams
 	InitializeResult            = mcpsdk.InitializeResult
 	ServerCapabilities          = mcpsdk.ServerCapabilities
+	PromptListChangedRequest    = mcpsdk.PromptListChangedRequest
+	ResourceListChangedRequest  = mcpsdk.ResourceListChangedRequest
+	PromptCapabilities          = mcpsdk.PromptCapabilities
+	ResourceCapabilities        = mcpsdk.ResourceCapabilities
+	Prompt                      = mcpsdk.Prompt
+	PromptArgument              = mcpsdk.PromptArgument
+	PromptMessage               = mcpsdk.PromptMessage
+	GetPromptParams             = mcpsdk.GetPromptParams
+	GetPromptResult             = mcpsdk.GetPromptResult
+	ListPromptsParams           = mcpsdk.ListPromptsParams
+	ListPromptsResult           = mcpsdk.ListPromptsResult
+	Resource                    = mcpsdk.Resource
+	ResourceTemplate            = mcpsdk.ResourceTemplate
+	ResourceContents            = mcpsdk.ResourceContents
+	ReadResourceParams          = mcpsdk.ReadResourceParams
+	ReadResourceResult          = mcpsdk.ReadResourceResult
+	ListResourcesParams         = mcpsdk.ListResourcesParams
+	ListResourcesResult         = mcpsdk.ListResourcesResult
 )
 
 var (

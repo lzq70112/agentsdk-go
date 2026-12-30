@@ -27,6 +27,11 @@ type Registry struct {
 
 type mcpListChangedHandler = func(context.Context, *mcp.ClientSession)
 
+// defaultMCPServerConnectTimeout 是未显式配置 Timeout 时的初始化握手超时。
+// 语义参考 gocode handshakeTimeout（mcpclient.go:294）：npx 冷启动（首次
+// 下载依赖）可能远超 10s，30s 是官方同类客户端的保守缺省。
+const defaultMCPServerConnectTimeout = 30 * time.Second
+
 // 默认实现走进程级会话池：同一 (spec, options) 全进程只建一条连接，主
 // Runtime 与子 Runtime 的 spawn 共享（见 mcp_pool.go）。测试经替换本变量
 // 注入 stub——stub 会话不入池，池化语义对其透明（release 兜底直关）。
@@ -156,7 +161,7 @@ func (r *Registry) RegisterMCPServer(ctx context.Context, serverPath, serverName
 		return fmt.Errorf("server path is empty")
 	}
 	serverName = strings.TrimSpace(serverName)
-	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	connectCtx, cancel := context.WithTimeout(ctx, defaultMCPServerConnectTimeout)
 	defer cancel()
 
 	session, err := newMCPClient(connectCtx, serverPath, r.mcpToolsChangedHandler(serverPath))
@@ -205,6 +210,9 @@ func (r *Registry) RegisterMCPServer(ctx context.Context, serverPath, serverName
 	if err := r.registerMCPSession(serverPath, serverName, session, wrappers, names, MCPServerOptions{}); err != nil {
 		return err
 	}
+	if err := r.registerMCPCapabilityToolsFor(serverPath, serverName, session, MCPServerOptions{}); err != nil {
+		return err
+	}
 
 	success = true
 	return nil
@@ -219,7 +227,7 @@ func (r *Registry) RegisterMCPServerWithOptions(ctx context.Context, serverPath,
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 10 * time.Second
+		timeout = defaultMCPServerConnectTimeout
 	}
 
 	connectCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -271,8 +279,53 @@ func (r *Registry) RegisterMCPServerWithOptions(ctx context.Context, serverPath,
 	if err := r.registerMCPSession(serverPath, serverName, session, wrappers, names, opts); err != nil {
 		return err
 	}
+	if err := r.registerMCPCapabilityToolsFor(serverPath, serverName, session, opts); err != nil {
+		return err
+	}
 
 	success = true
+	return nil
+}
+
+// registerMCPCapabilityToolsFor 在常规工具注册完成后按能力协商注册
+// prompts/resources 工具面；失败仅告警（能力面缺失不应让 server 注册失败，
+// 对齐 registerMCPServers 的单点降级语义），常规工具面不受影响。
+func (r *Registry) registerMCPCapabilityToolsFor(serverID, serverName string, session *mcp.ClientSession, opts MCPServerOptions) error {
+	capWrappers, capNames, err := registerMCPCapabilityTools(session, serverName, opts)
+	if err != nil {
+		log.Printf("tool registry: register MCP capability tools (server=%s): %v", serverName, err)
+		return nil
+	}
+	if len(capWrappers) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	for _, name := range capNames {
+		if _, exists := r.tools[name]; exists {
+			// 常规工具或跨 server 撞名：跳过该能力工具，不让注册失败。
+			continue
+		}
+	}
+	var info *mcpSessionInfo
+	for _, it := range r.mcpSessions {
+		if it != nil && it.serverID == strings.TrimSpace(serverID) && it.session == session {
+			info = it
+			break
+		}
+	}
+	if info != nil {
+		if info.capToolNames == nil {
+			info.capToolNames = map[string]struct{}{}
+		}
+		for i, name := range capNames {
+			if _, exists := r.tools[name]; exists && r.tools[name] != nil {
+				continue
+			}
+			r.tools[name] = capWrappers[i]
+			info.capToolNames[name] = struct{}{}
+		}
+	}
+	r.mu.Unlock()
 	return nil
 }
 
@@ -401,7 +454,9 @@ func connectMCPClientWithOptions(ctx context.Context, spec string, opts MCPServe
 	var clientOpts *mcp.ClientOptions
 	if handler != nil {
 		clientOpts = &mcp.ClientOptions{
-			ToolListChangedHandler: toolListChangedHandler(handler),
+			ToolListChangedHandler:     toolListChangedHandler(handler),
+			PromptListChangedHandler:   promptListChangedHandler(handler),
+			ResourceListChangedHandler: resourceListChangedHandler(handler),
 		}
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "agentsdk-go", Version: "dev"}, clientOpts)
@@ -434,16 +489,48 @@ func toolListChangedHandler(handler mcpListChangedHandler) func(context.Context,
 	}
 }
 
+// promptListChangedHandler / resourceListChangedHandler 把 prompts|resources 的
+// list_changed 通知归一到同一个刷新入口：通知到达后按 serverID 重列 prompts
+// 与 resources 并替换对应工具面。req.Session 缺失时退化为按 serverID 匹配。
+func promptListChangedHandler(handler mcpListChangedHandler) func(context.Context, *mcp.PromptListChangedRequest) {
+	return func(ctx context.Context, req *mcp.PromptListChangedRequest) {
+		if handler == nil || req == nil || req.Session == nil {
+			return
+		}
+		handler(ctx, req.Session)
+	}
+}
+
+func resourceListChangedHandler(handler mcpListChangedHandler) func(context.Context, *mcp.ResourceListChangedRequest) {
+	return func(ctx context.Context, req *mcp.ResourceListChangedRequest) {
+		if handler == nil || req == nil || req.Session == nil {
+			return
+		}
+		handler(ctx, req.Session)
+	}
+}
+
 type mcpSessionInfo struct {
 	serverID   string
 	serverName string
 	sessionID  string
 	session    *mcp.ClientSession
 	toolNames  map[string]struct{}
-	opts       MCPServerOptions
+	// capToolNames 是能力面工具（prompt__* / list_resources / read_resource）
+	// 的名字集合：list_changed 刷新时按它替换，不与常规工具混排。
+	capToolNames map[string]struct{}
+	opts         MCPServerOptions
 	// poolKey 非空表示会话来自进程级会话池，关闭时按引用归还而非直关
 	// （测试注入的 stub 等非池化会话保持空串 → 直关语义）。
 	poolKey string
+}
+
+// capToolName 计算能力面工具的注册名（server 前缀语义与常规工具一致）。
+func (info *mcpSessionInfo) capToolName(base string) string {
+	if info.serverName == "" {
+		return base
+	}
+	return fmt.Sprintf("%s__%s", info.serverName, base)
 }
 
 // closeMCPSessionInfo 释放一条已登记的 MCP 会话：池化会话走引用计数归还，
@@ -486,6 +573,162 @@ func (r *Registry) registerMCPSession(serverID, serverName string, session *mcp.
 		poolKey:    poolKeyIfPooled(serverID, opts, session),
 	}
 	r.mcpSessions = append(r.mcpSessions, info)
+	return nil
+}
+
+// registerMCPCapabilityTools 按 server 能力协商结果注册 prompts/resources
+// 工具面（票11）：
+//   - prompts 能力声明且 server 确有 prompts → 每个注册 prompt__<name> 工具
+//     （官方语义：MCP prompts 可作为命令消费，此处以工具形态暴露）+ 一只
+//     list_prompts 发现工具（仅当存在未注册成独立工具的动态入口需要时；无
+//     prompts 时两者皆不注册）。
+//   - resources 能力声明且 server 确有资源 → 注册 list_resources /
+//     read_resource 两只发现与读取工具（资源 URI 动态，无法逐一预注册）。
+//   - 能力未声明时什么都不注册（优雅降级，现状行为不回退）。
+//
+// 返回新增工具名集合，供 mcpSessionInfo.toolNames 一并跟踪、刷新时替换。
+func registerMCPCapabilityTools(session *mcp.ClientSession, serverName string, opts MCPServerOptions) ([]Tool, []string, error) {
+	caps := session.InitializeResult().Capabilities
+	var (
+		wrappers []Tool
+		names    []string
+	)
+	prefix := serverName
+	prefixed := func(base string) string {
+		if prefix == "" {
+			return base
+		}
+		return fmt.Sprintf("%s__%s", prefix, base)
+	}
+
+	if caps.Prompts != nil {
+		var prompts []*mcp.Prompt
+		for p, iterErr := range session.Prompts(context.Background(), nil) {
+			if iterErr != nil {
+				return nil, nil, fmt.Errorf("list MCP prompts: %w", iterErr)
+			}
+			prompts = append(prompts, p)
+		}
+		for _, p := range prompts {
+			if p == nil || strings.TrimSpace(p.Name) == "" {
+				continue
+			}
+			wrappers = append(wrappers, newMCPPromptTool(session, prefixed("prompt__"+p.Name), p))
+			names = append(names, prefixed("prompt__"+p.Name))
+		}
+	}
+
+	if caps.Resources != nil {
+		var resources []*mcp.Resource
+		for res, iterErr := range session.Resources(context.Background(), nil) {
+			if iterErr != nil {
+				return nil, nil, fmt.Errorf("list MCP resources: %w", iterErr)
+			}
+			resources = append(resources, res)
+		}
+		if len(resources) > 0 {
+			wrappers = append(wrappers, newMCPListResourcesTool(session, prefixed("list_resources"), resources))
+			names = append(names, prefixed("list_resources"))
+			wrappers = append(wrappers, newMCPReadResourceTool(session, prefixed("read_resource"), opts.ToolTimeout))
+			names = append(names, prefixed("read_resource"))
+		}
+	}
+	return wrappers, names, nil
+}
+
+// refreshMCPCapabilityTools 是 list_changed 通知驱动的能力面刷新：按当前
+// prompts/resources 清单重建工具面并替换注册表条目。列表为空时移除对应工具
+// （增删均生效）。
+func (r *Registry) refreshMCPCapabilityTools(ctx context.Context, info *mcpSessionInfo) error {
+	if info == nil || info.session == nil {
+		return fmt.Errorf("mcp session is nil")
+	}
+	caps := info.session.InitializeResult().Capabilities
+	want := map[string]struct{}{}
+
+	if caps.Prompts != nil {
+		for p, iterErr := range info.session.Prompts(ctx, nil) {
+			if iterErr != nil {
+				return fmt.Errorf("list MCP prompts: %w", iterErr)
+			}
+			if p == nil || strings.TrimSpace(p.Name) == "" {
+				continue
+			}
+			want[info.capToolName("prompt__"+p.Name)] = struct{}{}
+		}
+	}
+	if caps.Resources != nil {
+		var count int
+		for _, iterErr := range info.session.Resources(ctx, nil) {
+			if iterErr != nil {
+				return fmt.Errorf("list MCP resources: %w", iterErr)
+			}
+			count++
+		}
+		if count > 0 {
+			want[info.capToolName("list_resources")] = struct{}{}
+			want[info.capToolName("read_resource")] = struct{}{}
+		}
+	}
+
+	// 旧能力面工具：本次清单中已消失的先删除。
+	stale := map[string]struct{}{}
+	for name := range info.capToolNames {
+		if _, ok := want[name]; !ok {
+			stale[name] = struct{}{}
+		}
+	}
+
+	// 新能力面工具：逐个构建 wrapper。
+	built := map[string]Tool{}
+	if caps.Prompts != nil {
+		for p, iterErr := range info.session.Prompts(ctx, nil) {
+			if iterErr != nil {
+				return fmt.Errorf("list MCP prompts: %w", iterErr)
+			}
+			if p == nil || strings.TrimSpace(p.Name) == "" {
+				continue
+			}
+			name := info.capToolName("prompt__" + p.Name)
+			if _, ok := stale[name]; ok {
+				continue
+			}
+			built[name] = newMCPPromptTool(info.session, name, p)
+		}
+	}
+	if caps.Resources != nil {
+		var count int
+		for _, iterErr := range info.session.Resources(ctx, nil) {
+			if iterErr != nil {
+				return fmt.Errorf("list MCP resources: %w", iterErr)
+			}
+			count++
+		}
+		if count > 0 {
+			name := info.capToolName("list_resources")
+			if _, ok := stale[name]; !ok {
+				built[name] = newMCPListResourcesTool(info.session, name, nil)
+			}
+			name = info.capToolName("read_resource")
+			if _, ok := stale[name]; !ok {
+				built[name] = newMCPReadResourceTool(info.session, name, info.opts.ToolTimeout)
+			}
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name := range stale {
+		delete(r.tools, name)
+	}
+	for name, tool := range built {
+		if _, exists := r.tools[name]; exists {
+			// 常规工具重名（如 server 恰有同名工具）：跳过能力工具，避免冲突。
+			continue
+		}
+		r.tools[name] = tool
+	}
+	info.capToolNames = want
 	return nil
 }
 
@@ -604,18 +847,20 @@ func (r *Registry) refreshMCPTools(ctx context.Context, serverID, sessionID stri
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	info := r.findMCPSessionLocked(serverID, sessionID)
 	if info == nil {
+		r.mu.Unlock()
 		return fmt.Errorf("mcp session not tracked")
 	}
 	for _, name := range names {
 		if _, exists := r.tools[name]; exists {
 			if info.toolNames == nil {
+				r.mu.Unlock()
 				return fmt.Errorf("tool %s already registered", name)
 			}
 			if _, ok := info.toolNames[name]; !ok {
+				r.mu.Unlock()
 				return fmt.Errorf("tool %s already registered", name)
 			}
 		}
@@ -635,6 +880,14 @@ func (r *Registry) refreshMCPTools(ctx context.Context, serverID, sessionID stri
 	}
 	if info.serverName == "" {
 		info.serverName = serverName
+	}
+	r.mu.Unlock()
+
+	// 能力面（prompts/resources）随同一次通知刷新：tools/list_changed 常与
+	// prompts|resources 变更伴发，且 prompts 的 list_changed 也归一到本入口。
+	// 刷新失败仅告警——能力面是增量增强，不应让常规工具刷新报错。
+	if err := r.refreshMCPCapabilityTools(ctx, info); err != nil {
+		log.Printf("tool registry: refresh MCP capability tools (server=%s): %v", serverID, err)
 	}
 	return nil
 }

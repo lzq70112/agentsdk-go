@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/lzq70112/agentsdk-go/pkg/mcp"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
 func TestNonNilContext(t *testing.T) {
@@ -90,8 +90,10 @@ func TestRegisterMCPServerUsesTimeoutContext(t *testing.T) {
 	if !ok {
 		t.Fatalf("connect context missing deadline")
 	}
-	if remaining := time.Until(deadline); remaining > 10*time.Second || remaining < 9*time.Second {
-		t.Fatalf("deadline not ~10s, remaining %v", remaining)
+	// 票11：缺省握手超时从 10s 提到 30s（gocode handshakeTimeout 语义，覆盖
+	// npx 冷启动），断言随实现更新为 ~30s。
+	if remaining := time.Until(deadline); remaining > 30*time.Second || remaining < 29*time.Second {
+		t.Fatalf("deadline not ~30s, remaining %v", remaining)
 	}
 	select {
 	case <-captured.Done():
@@ -667,8 +669,21 @@ type stubMCPServer struct {
 	initializeErr error
 	callFn        func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
 
+	// 票11：能力协商与 prompts/resources 面。caps 为 nil 时 stub 声明无能力，
+	// 走优雅降级路径。notifyBeforeList 模拟通知先于响应到达。
+	caps             *mcp.ServerCapabilities
+	prompts          []*mcp.Prompt
+	resources        []*mcp.Resource
+	promptGetFn      func(context.Context, *mcp.GetPromptParams) (*mcp.GetPromptResult, error)
+	resourceReadFn   func(context.Context, *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error)
+	notifyBeforeList bool
+
 	mu     sync.Mutex
 	closed bool
+
+	// serve 循环的出站通道句柄（通知异步推送用），newStubConnection 时绑定。
+	connOut    chan<- jsonrpc.Message
+	connClosed <-chan struct{}
 }
 
 func (s *stubMCPServer) newSession() (*mcp.ClientSession, error) {
@@ -713,6 +728,10 @@ func newStubConnection(server *stubMCPServer) *stubConnection {
 		closed:   make(chan struct{}),
 	}
 	go server.serve(conn.incoming, conn.outgoing, conn.closed)
+	server.mu.Lock()
+	server.connOut = conn.outgoing
+	server.connClosed = conn.closed
+	server.mu.Unlock()
 	return conn
 }
 
@@ -787,15 +806,56 @@ func (s *stubMCPServer) handleCall(req *jsonrpc.Request) jsonrpc.Message {
 		result := &mcp.InitializeResult{
 			ProtocolVersion: "2025-06-18",
 			ServerInfo:      &mcp.Implementation{Name: "stub", Version: "test"},
-			Capabilities:    &mcp.ServerCapabilities{},
+			Capabilities:    s.caps,
+		}
+		if result.Capabilities == nil {
+			result.Capabilities = &mcp.ServerCapabilities{}
 		}
 		return toResponse(req.ID, result, nil)
 	case "tools/list":
+		if s.notifyBeforeList && s.connOut != nil {
+			go func() {
+				select {
+				case s.connOut <- &jsonrpc.Request{Method: "notifications/tools/list_changed"}:
+				case <-s.connClosed:
+				}
+			}()
+		}
 		if s.listErr != nil {
 			return toResponse(req.ID, nil, s.listErr)
 		}
 		res := &mcp.ListToolsResult{Tools: append([]*mcp.Tool(nil), s.tools...)}
 		return toResponse(req.ID, res, nil)
+	case "prompts/list":
+		res := &mcp.ListPromptsResult{Prompts: append([]*mcp.Prompt(nil), s.prompts...)}
+		return toResponse(req.ID, res, nil)
+	case "prompts/get":
+		var params mcp.GetPromptParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return toResponse(req.ID, nil, fmt.Errorf("decode prompt params: %w", err))
+			}
+		}
+		if s.promptGetFn == nil {
+			return toResponse(req.ID, nil, fmt.Errorf("prompt get not configured"))
+		}
+		result, err := s.promptGetFn(context.Background(), &params)
+		return toResponse(req.ID, result, err)
+	case "resources/list":
+		res := &mcp.ListResourcesResult{Resources: append([]*mcp.Resource(nil), s.resources...)}
+		return toResponse(req.ID, res, nil)
+	case "resources/read":
+		var params mcp.ReadResourceParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return toResponse(req.ID, nil, fmt.Errorf("decode resource params: %w", err))
+			}
+		}
+		if s.resourceReadFn == nil {
+			return toResponse(req.ID, nil, fmt.Errorf("resource read not configured"))
+		}
+		result, err := s.resourceReadFn(context.Background(), &params)
+		return toResponse(req.ID, result, err)
 	case "tools/call":
 		if s.callFn == nil {
 			return toResponse(req.ID, nil, fmt.Errorf("call not configured"))
