@@ -35,7 +35,7 @@ func modeDecisionFor(mode, toolName string, readOnly bool) permissionDecision {
 		return permissionDenyMode
 	case "acceptEdits":
 		canon := canonicalToolName(toolName)
-		if canon == "write" || canon == "edit" {
+		if canon == "write" || canon == "edit" || canon == "notebookedit" {
 			return permissionPass
 		}
 		if readOnly {

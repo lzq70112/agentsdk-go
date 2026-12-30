@@ -3,6 +3,7 @@ package api
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
@@ -13,10 +14,17 @@ import (
 // 的 askBeforeRunningTools 会把 write 转审批，无桥即拒，工具根本不会执行）。
 func checkpointTestRuntime(t *testing.T, root, store string, mdl model.Model) *Runtime {
 	t.Helper()
+	return checkpointTestRuntimeNamed(t, root, store, mdl, []string{"read", "write", "edit"})
+}
+
+// checkpointTestRuntimeNamed 同上但允许指定内置工具清单（票 07：NotebookEdit
+// 验收需把新工具加入启用面）。
+func checkpointTestRuntimeNamed(t *testing.T, root, store string, mdl model.Model, tools []string) *Runtime {
+	t.Helper()
 	rt, err := New(nil, Options{
 		ProjectRoot:         root,
 		Model:               mdl,
-		EnabledBuiltinTools: []string{"read", "write", "edit"},
+		EnabledBuiltinTools: tools,
 		RulesEnabled:        boolPtr(false),
 		checkpointStore:     store,
 		SettingsOverrides: &config.Settings{
@@ -253,5 +261,53 @@ func TestCheckpointStoreExportedField(t *testing.T) {
 	t.Cleanup(func() { _ = rtOff.Close() })
 	if _, err := rtOff.ListCheckpoints("s-exp"); err == nil {
 		t.Fatal("ListCheckpoints without CheckpointStore should fail (diagnosable)")
+	}
+}
+
+// 票 07：NotebookEdit 落盘前自动快照、Rewind 恢复 notebook 原文（写入面
+// full-parity checkpoint 语义覆盖新工具）。
+func TestNotebookEditCheckpointAndRewind(t *testing.T) {
+	root := t.TempDir()
+	store := t.TempDir()
+	const nbOriginal = "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"source\":[\"print(1)\\n\"]}],\"nbformat\":4}"
+	nbPath := filepath.Join(root, "nb.ipynb")
+	if err := os.WriteFile(nbPath, []byte(nbOriginal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mdl := &stubModel{responses: []*model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t0", Name: "read", Arguments: map[string]any{"file_path": "nb.ipynb"},
+		}}}},
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "t1", Name: "NotebookEdit", Arguments: map[string]any{
+				"notebook_path": "nb.ipynb", "cell_id": "c1", "new_source": "print(2)",
+			},
+		}}}},
+		{Message: model.Message{Role: "assistant", Content: "turn done"}},
+	}}
+	rt := checkpointTestRuntimeNamed(t, root, store, mdl, []string{"read", "write", "edit", "NotebookEdit"})
+	if _, err := rt.Run(nil, Request{SessionID: "s-nb", Prompt: "edit notebook"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	snaps, err := rt.ListCheckpoints("s-nb")
+	if err != nil {
+		t.Fatalf("ListCheckpoints: %v", err)
+	}
+	if len(snaps) != 1 {
+		t.Fatalf("checkpoints = %d, want 1", len(snaps))
+	}
+	data, err := os.ReadFile(nbPath)
+	if err != nil || !strings.Contains(string(data), "print(2)") {
+		t.Fatalf("notebook edit not applied: %v %s", err, data)
+	}
+	if _, err := rt.Rewind("s-nb", snaps[0].ID); err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	data, err = os.ReadFile(nbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != nbOriginal {
+		t.Fatalf("rewind did not restore notebook: %s", data)
 	}
 }

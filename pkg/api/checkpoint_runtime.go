@@ -14,17 +14,23 @@ import (
 // checkpoint 语义重写；存储为内容拷贝 + meta.json）。配置 WithCheckpointStore
 // 即启用，未配置时全部挂点短路、行为与历史版本一致。
 
-// checkpointToolNames 是需要写前快照的工具（写入面）。
+// checkpointToolNames 是需要写前快照的工具（写入面）。NotebookEdit 为票 07
+// 新增写入面：notebook 落盘前同样自动快照（full-parity checkpoint 语义覆盖）。
 var checkpointToolNames = map[string]struct{}{
-	"write": {},
-	"edit":  {},
+	"write":        {},
+	"edit":         {},
+	"notebookedit": {},
 }
 
-// checkpointParamsPath 提取写类工具的目标文件参数（file_path）。
+// checkpointParamsPath 提取写类工具的目标文件参数（file_path / notebook_path）。
 func checkpointParamsPath(params map[string]any) (string, bool) {
 	raw, ok := params["file_path"]
 	if !ok {
-		return "", false
+		// NotebookEdit（票 07）以 notebook_path 指向目标文件。
+		raw, ok = params["notebook_path"]
+		if !ok {
+			return "", false
+		}
 	}
 	switch v := raw.(type) {
 	case string:

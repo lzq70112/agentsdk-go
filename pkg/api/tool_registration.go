@@ -253,6 +253,14 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 		}
 		return toolbuiltin.NewEditToolWithRoot(root)
 	}
+	// 票 07：NotebookEdit 与 edit 同构（沙箱 FS 边界 + FileState 守卫；快照
+	// 链经 runtime 写类挂点自动覆盖）。
+	notebookEditCtor := func() tool.Tool {
+		if sandboxDisabled {
+			return toolbuiltin.NewNotebookEditToolWithSandbox(root, nil)
+		}
+		return toolbuiltin.NewNotebookEditToolWithRoot(root)
+	}
 
 	// glob 对齐 Claude Code 文件发现语义：默认不尊重 gitignore（Data 带
 	// ignore_files=bypassed）；grep 对齐 ripgrep：默认尊重。settings 显式
@@ -284,6 +292,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 	factories["read"] = readCtor
 	factories["write"] = writeCtor
 	factories["edit"] = editCtor
+	factories["NotebookEdit"] = notebookEditCtor
 	factories["grep"] = grepCtor
 	factories["glob"] = globCtor
 	factories["view_image"] = func() tool.Tool {
@@ -298,7 +307,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "NotebookEdit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

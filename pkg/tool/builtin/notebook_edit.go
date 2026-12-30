@@ -1,0 +1,555 @@
+package toolbuiltin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	crand "crypto/rand"
+
+	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
+)
+
+// NotebookEditTool（票 07）：对 .ipynb 的 cell 级 replace/insert/delete，
+// 语义对齐官方 NotebookEdit（cell_id 定位；.ipynb 即 nbformat JSON，直接按
+// JSON 结构处理，不引入 notebook 专用库）。写回用保序 JSON 编解码：除目标
+// cell 的 source（insert 时另附新 cell）外，其余键序、metadata、outputs
+// 字节级不变。不做 kernel 执行——官方 NotebookEdit 也不执行。
+const notebookEditDescription = `Edits a cell of a Jupyter notebook (.ipynb) within the configured sandbox.
+Usage:
+- edit_mode: replace (default), insert, or delete.
+- replace: replaces the source of the cell identified by cell_id with new_source.
+- insert: inserts a new cell (cell_type + new_source required) AFTER the cell identified by cell_id; if cell_id is omitted the new cell is appended.
+- delete: removes the cell identified by cell_id.
+- cell_id must match an existing cell id; the error lists available ids when it does not.
+- The notebook JSON structure (key order, metadata, outputs of other cells) is preserved byte-for-byte.`
+
+var notebookEditSchema = &tool.JSONSchema{
+	Type: "object",
+	Properties: map[string]interface{}{
+		"notebook_path": map[string]interface{}{
+			"type":        "string",
+			"description": "Path to the .ipynb file to edit (absolute or relative to the sandbox root).",
+		},
+		"cell_id": map[string]interface{}{
+			"type":        "string",
+			"description": "The id of the cell to edit (insert: inserts after this cell; omitted on insert appends at the end).",
+		},
+		"new_source": map[string]interface{}{
+			"type":        "string",
+			"description": "The new source for the cell (replace/insert).",
+		},
+		"cell_type": map[string]interface{}{
+			"type":        "string",
+			"enum":        []interface{}{"code", "markdown"},
+			"description": "The type of the cell (insert only).",
+		},
+		"edit_mode": map[string]interface{}{
+			"type":        "string",
+			"enum":        []interface{}{"replace", "insert", "delete"},
+			"default":     "replace",
+			"description": "The edit operation (default replace).",
+		},
+	},
+	Required: []string{"notebook_path", "new_source"},
+}
+
+// NotebookEditTool applies cell-level edits to .ipynb notebooks.
+type NotebookEditTool struct {
+	base *fileSandbox
+}
+
+// NewNotebookEditTool builds a NotebookEditTool rooted at the current directory.
+func NewNotebookEditTool() *NotebookEditTool {
+	return NewNotebookEditToolWithRoot("")
+}
+
+// NewNotebookEditToolWithRoot builds a NotebookEditTool rooted at the provided directory.
+func NewNotebookEditToolWithRoot(root string) *NotebookEditTool {
+	return &NotebookEditTool{base: newFileSandbox(root)}
+}
+
+// NewNotebookEditToolWithSandbox builds a NotebookEditTool using a custom sandbox.
+func NewNotebookEditToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *NotebookEditTool {
+	return &NotebookEditTool{base: newFileSandboxWithSandbox(root, policy)}
+}
+
+func (n *NotebookEditTool) Name() string { return "NotebookEdit" }
+
+func (n *NotebookEditTool) Description() string { return notebookEditDescription }
+
+func (n *NotebookEditTool) Schema() *tool.JSONSchema { return notebookEditSchema }
+
+func (n *NotebookEditTool) Metadata() tool.Metadata {
+	return tool.Metadata{}
+}
+
+func (n *NotebookEditTool) Execute(ctx context.Context, params map[string]interface{}) (*tool.ToolResult, error) {
+	if ctx == nil {
+		return nil, errors.New("context is nil")
+	}
+	if n == nil || n.base == nil {
+		return nil, errors.New("notebook edit tool is not initialised")
+	}
+	path, err := n.resolveNotebookPath(params)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(filepath.Ext(path), ".ipynb") {
+		return nil, fmt.Errorf("%s is not a .ipynb notebook", displayPath(path, n.base.root))
+	}
+	editMode, err := n.parseEditMode(params)
+	if err != nil {
+		return nil, err
+	}
+	cellID := paramStringOrEmpty(params, "cell_id")
+	newSource, err := n.parseRequiredString(params, "new_source")
+	if err != nil {
+		return nil, err
+	}
+	cellType := ""
+	if editMode == notebookEditInsert {
+		cellType, err = n.parseCellType(params)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	state := tool.FileStateFromContext(ctx)
+	var result *tool.ToolResult
+	apply := func() error {
+		var applyErr error
+		result, applyErr = n.applyEdit(path, editMode, cellID, cellType, newSource, state)
+		return applyErr
+	}
+	if state != nil {
+		if err := state.WithLock(path, apply); err != nil {
+			return nil, err
+		}
+	} else if err := apply(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+const (
+	notebookEditReplace = "replace"
+	notebookEditInsert  = "insert"
+	notebookEditDelete  = "delete"
+)
+
+// applyEdit 在 per-path 锁内完成一次 cell 编辑：读原文 → 解析（保序）→ 定位
+// 目标 cell → 应用操作 → 原子写回 → 提交写后状态。整文件覆盖写复用 write 的
+// 守卫语义（读过即可，票 03）。
+func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource string, state *tool.FileState) (*tool.ToolResult, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read file: %w", err)
+	}
+	root, derr := decodeJSONOrdered(raw)
+	if derr != nil {
+		return nil, fmt.Errorf("%s is not a valid notebook (invalid JSON): %v", displayPath(path, n.base.root), derr)
+	}
+	nb, ok := root.(*jsonObject)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a valid notebook: top level must be an object", displayPath(path, n.base.root))
+	}
+	cellsVal, ok := nb.get("cells")
+	if !ok {
+		return nil, fmt.Errorf("%s is not a valid notebook: missing cells array", displayPath(path, n.base.root))
+	}
+	cells, ok := cellsVal.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%s is not a valid notebook: cells is not an array", displayPath(path, n.base.root))
+	}
+
+	if state != nil {
+		if err := state.GuardWrite(path); err != nil {
+			return nil, err
+		}
+	}
+
+	switch editMode {
+	case notebookEditReplace:
+		idx, err := findCellIndex(cells, cellID)
+		if err != nil {
+			return nil, err
+		}
+		cell := cells[idx].(*jsonObject)
+		cell.set("source", sourceLines(newSource))
+	case notebookEditInsert:
+		newCell := &jsonObject{
+			keys: []string{"cell_type", "id", "metadata", "source"},
+			vals: map[string]interface{}{
+				"cell_type": cellType,
+				"id":        newCellID(cells),
+				"metadata":  &jsonObject{vals: map[string]interface{}{}},
+				"source":    sourceLines(newSource),
+			},
+		}
+		if cellID == "" {
+			cells = append(cells, newCell)
+		} else {
+			idx, err := findCellIndex(cells, cellID)
+			if err != nil {
+				return nil, err
+			}
+			cells = append(cells[:idx+1], append([]interface{}{newCell}, cells[idx+1:]...)...)
+		}
+		nb.set("cells", cells)
+	case notebookEditDelete:
+		idx, err := findCellIndex(cells, cellID)
+		if err != nil {
+			return nil, err
+		}
+		cells = append(cells[:idx], cells[idx+1:]...)
+		nb.set("cells", cells)
+	default:
+		return nil, fmt.Errorf("unsupported edit_mode %q", editMode)
+	}
+
+	var buf bytes.Buffer
+	if err := encodeValue(nb, &buf); err != nil {
+		return nil, fmt.Errorf("encode notebook: %w", err)
+	}
+	updated := buf.String()
+	if n.base.maxBytes > 0 && int64(len(updated)) > n.base.maxBytes {
+		return nil, fmt.Errorf("edited content exceeds %d bytes limit", n.base.maxBytes)
+	}
+	if err := n.base.writeFile(path, updated, info.Mode()); err != nil {
+		return nil, err
+	}
+	if state != nil {
+		if newInfo, statErr := os.Stat(path); statErr == nil {
+			state.CommitWrite(path, tool.FingerprintFromFileInfo(newInfo), lineCountLF(updated))
+		}
+	}
+	return &tool.ToolResult{
+		Success: true,
+		Output:  fmt.Sprintf("applied %s to notebook cell", editMode),
+		Data: map[string]interface{}{
+			"path":      displayPath(path, n.base.root),
+			"edit_mode": editMode,
+			"cell_id":   cellID,
+			"bytes":     len(updated),
+		},
+	}, nil
+}
+
+// findCellIndex 按 id 定位 cell；未命中时报错并列出全部可用 cell id（票 07）。
+func findCellIndex(cells []interface{}, cellID string) (int, error) {
+	if strings.TrimSpace(cellID) == "" {
+		return 0, fmt.Errorf("cell_id is required; available cell ids: %s", listCellIDs(cells))
+	}
+	var available []string
+	for i, c := range cells {
+		cell, ok := c.(*jsonObject)
+		if !ok {
+			continue
+		}
+		if id, ok := cell.getString("id"); ok && id == cellID {
+			return i, nil
+		}
+		if id, ok := cell.getString("id"); ok {
+			available = append(available, id)
+		}
+	}
+	return 0, fmt.Errorf("cell_id %q not found in notebook; available cell ids: %s", cellID, strings.Join(available, ", "))
+}
+
+func listCellIDs(cells []interface{}) string {
+	var ids []string
+	for _, c := range cells {
+		if cell, ok := c.(*jsonObject); ok {
+			if id, ok := cell.getString("id"); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return "(none)"
+	}
+	return strings.Join(ids, ", ")
+}
+
+// sourceLines 把 new_source 拆为 nbformat source 数组：每行带尾部 \n（末行除外）。
+func sourceLines(source string) []interface{} {
+	lines := strings.SplitAfter(source, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	out := make([]interface{}, len(lines))
+	for i, l := range lines {
+		out[i] = l
+	}
+	return out
+}
+
+// newCellID 生成不与既有 cell 冲突的 8 位 hex id。
+func newCellID(cells []interface{}) string {
+	taken := map[string]struct{}{}
+	for _, c := range cells {
+		if cell, ok := c.(*jsonObject); ok {
+			if id, ok := cell.getString("id"); ok {
+				taken[id] = struct{}{}
+			}
+		}
+	}
+	for {
+		var rnd [4]byte
+		if _, err := crand.Read(rnd[:]); err != nil {
+			return "cell"
+		}
+		id := fmt.Sprintf("%x", rnd)
+		if _, clash := taken[id]; !clash {
+			return id
+		}
+	}
+}
+
+func (n *NotebookEditTool) resolveNotebookPath(params map[string]interface{}) (string, error) {
+	if params == nil {
+		return "", errors.New("params is nil")
+	}
+	raw, ok := params["notebook_path"]
+	if !ok {
+		return "", errors.New("notebook_path is required")
+	}
+	return n.base.resolvePath(raw)
+}
+
+func (n *NotebookEditTool) parseEditMode(params map[string]interface{}) (string, error) {
+	raw, ok := params["edit_mode"]
+	if !ok || raw == nil {
+		return notebookEditReplace, nil
+	}
+	value, err := coerceString(raw)
+	if err != nil {
+		return "", fmt.Errorf("edit_mode must be string: %w", err)
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case notebookEditReplace, notebookEditInsert, notebookEditDelete:
+		return value, nil
+	case "":
+		return notebookEditReplace, nil
+	default:
+		return "", fmt.Errorf("edit_mode must be one of replace/insert/delete, got %q", value)
+	}
+}
+
+func (n *NotebookEditTool) parseCellType(params map[string]interface{}) (string, error) {
+	raw, ok := params["cell_type"]
+	if !ok || raw == nil {
+		return "", errors.New("cell_type is required for insert")
+	}
+	value, err := coerceString(raw)
+	if err != nil {
+		return "", fmt.Errorf("cell_type must be string: %w", err)
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value != "code" && value != "markdown" {
+		return "", fmt.Errorf("cell_type must be code or markdown, got %q", value)
+	}
+	return value, nil
+}
+
+func (n *NotebookEditTool) parseRequiredString(params map[string]interface{}, key string) (string, error) {
+	if params == nil {
+		return "", errors.New("params is nil")
+	}
+	raw, ok := params[key]
+	if !ok {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	value, err := coerceString(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s must be string: %w", key, err)
+	}
+	return value, nil
+}
+
+func paramStringOrEmpty(params map[string]interface{}, key string) string {
+	raw, ok := params[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	value, err := coerceString(raw)
+	if err != nil {
+		return ""
+	}
+	return value
+}
+
+// jsonObject 是保序 JSON 对象：decode 保留键序，encode 按原序写出——notebook
+// 写回只动目标 cell，其余键（含 metadata 内层）字节级不变（票 07）。
+type jsonObject struct {
+	keys []string
+	vals map[string]interface{}
+}
+
+func (o *jsonObject) get(key string) (interface{}, bool) {
+	if o == nil {
+		return nil, false
+	}
+	v, ok := o.vals[key]
+	return v, ok
+}
+
+func (o *jsonObject) set(key string, value interface{}) {
+	if _, exists := o.vals[key]; !exists {
+		o.keys = append(o.keys, key)
+	}
+	o.vals[key] = value
+}
+
+func (o *jsonObject) getString(key string) (string, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+// decodeJSONOrdered 把 JSON 文本解析为保序结构（对象 *jsonObject、数组
+// []interface{}、标量原样，数字 json.Number）。
+func decodeJSONOrdered(data []byte) (interface{}, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	value, err := decodeOrderedValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	// 尾部只允许空白（json.Decoder 首值后残留 token 视为非法 notebook）。
+	if _, err := dec.Token(); err == nil {
+		return nil, errors.New("unexpected trailing content")
+	}
+	return value, nil
+}
+
+func decodeOrderedValue(dec *json.Decoder) (interface{}, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := &jsonObject{vals: map[string]interface{}{}}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, errors.New("invalid object key")
+			}
+			value, err := decodeOrderedValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj.set(key, value)
+		}
+		if _, err := dec.Token(); err != nil { // consume '}'
+			return nil, err
+		}
+		return obj, nil
+	case '[':
+		var arr []interface{}
+		for dec.More() {
+			value, err := decodeOrderedValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, value)
+		}
+		if _, err := dec.Token(); err != nil { // consume ']'
+			return nil, err
+		}
+		if arr == nil {
+			arr = []interface{}{}
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected delimiter %v", delim)
+	}
+}
+
+// encodeValue 把 decodeJSONOrdered 的产物写回 JSON 文本（键序保持、json.Number
+// 原样输出、字符串经 encoding/json 转义）。
+func encodeValue(value interface{}, buf *bytes.Buffer) error {
+	switch v := value.(type) {
+	case *jsonObject:
+		buf.WriteByte('{')
+		for i, key := range v.keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			keyJSON, err := json.Marshal(key)
+			if err != nil {
+				return err
+			}
+			buf.Write(keyJSON)
+			buf.WriteByte(':')
+			if err := encodeValue(v.vals[key], buf); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	case []interface{}:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := encodeValue(item, buf); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case string:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(encoded)
+		return nil
+	case json.Number, bool, nil:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(encoded)
+		return nil
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(encoded)
+		return nil
+	}
+}
