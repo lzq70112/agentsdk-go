@@ -84,6 +84,13 @@ type Runtime struct {
 	// planModes 是会话 → plan 态（票 09）：EnterPlanMode/ExitPlanMode 的
 	// 激活状态与恢复模式。
 	planModes *planModeStates
+	// worktrees 是会话 → worktree 态（票 08）：EnterWorktree/ExitWorktree 的
+	// 进出状态与树元数据；workdirOverrides 是配套的会话工作目录覆盖层。
+	worktrees        *sessionWorktreeStates
+	workdirOverrides *toolbuiltin.SessionWorktreeOverrides_placeholder
+	// setupEmitted 是 Setup hook 已发记账（票 05 hooks batch2）：会话 ID →
+	// 已发。同一 Runtime 复跑多回合时 Setup 仅首回合发一次。
+	setupEmitted map[string]bool
 	memory    *memoryRuntime
 	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
 	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
@@ -366,6 +373,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	rt.questions = newQuestionRegistry()
 	// 票 09：会话 plan 态登记表（EnterPlanMode/ExitPlanMode 的状态面）。
 	rt.planModes = newPlanModeStates()
+	// 票 08：会话 worktree 态与工作目录覆盖层（EnterWorktree/ExitWorktree 的
+	// 状态面；同一实例同步切换工具基准目录）。宿主未注入 WorktreeCreateFunc
+	// 时登记表仍构建——EnterWorktree 拒绝且可诊断。
+	rt.worktrees = newSessionWorktreeStates()
+	rt.workdirOverrides = toolbuiltin.NewSessionWorkdirOverrides()
+	// 覆盖层接线到既有工具（bash/read/write/edit/view_image/glob/grep）：
+	// EnabledBuiltinTools 裁剪面内不存在的工具自动跳过。
+	toolbuiltin.ApplyWorkdirOverride(registry, rt.workdirOverrides)
 	// 票 02：内建交互式审批通道。仅 InteractiveToolApproval 开启且未配置
 	// ToolApprovalBridge 时构建（Bridge 优先，宿主自有同步通道时事件通道不生效）。
 	if opts.InteractiveToolApproval && opts.ToolApprovalBridge == nil {
