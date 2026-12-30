@@ -3508,3 +3508,206 @@ func TestSubagentFailureOutput_TextByErrorKind(t *testing.T) {
 		t.Fatalf("generic failure output should carry reason and id: %s", generic)
 	}
 }
+
+// subtaskLoopModel 模拟"收到子任务指令就无限请求工具"的模型：主回合请求
+//（不含 [Subtask]）返回 end_turn 正常收尾，子 agent 请求永远返回工具调用，
+// 让子 agent 只能靠 maxTurns/迭代上限停下。
+type subtaskLoopModel struct {
+	mu    sync.Mutex
+	calls []model.Request
+}
+
+func (m *subtaskLoopModel) Complete(_ context.Context, req model.Request) (*model.Response, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, req)
+	for _, msg := range req.Messages {
+		if strings.Contains(msg.Content, "[Subtask] ") {
+			return &model.Response{
+				Message: model.Message{
+					Role: "assistant",
+					ToolCalls: []model.ToolCall{{
+						ID:        fmt.Sprintf("call-%d", len(m.calls)),
+						Name:      "read",
+						Arguments: map[string]any{"file_path": "x.txt"},
+					}},
+				},
+				StopReason: "tool_use",
+			}, nil
+		}
+	}
+	return &model.Response{
+		Message:    model.Message{Role: "assistant", Content: "main done"},
+		StopReason: "end_turn",
+	}, nil
+}
+
+func (m *subtaskLoopModel) CompleteStream(ctx context.Context, req model.Request, cb model.StreamHandler) error {
+	resp, err := m.Complete(ctx, req)
+	if err != nil {
+		return err
+	}
+	if cb != nil {
+		return cb(model.StreamResult{Final: true, Response: resp})
+	}
+	return nil
+}
+
+func (m *subtaskLoopModel) subtaskCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for i := range m.calls {
+		if subtaskMessage(&m.calls[i], "analyzer") != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSubagentTool_MaxTurnsPartialAndResumable 验证 max_turns 参数的到限语义：
+// 子 agent 消耗完 maxTurns 轮后以 partial（未完成但可续）收尾而非静默假成功——
+// 派发结果必须带 partial 标记与 sub_session_id，模型凭它追问即可带完整工作
+// 记忆续跑（对齐 Claude Code maxTurns→partial 语义）；且实际模型调用次数
+// 不得超过 maxTurns，超限值才是真预算而不是摆设。
+func TestSubagentTool_MaxTurnsPartialAndResumable(t *testing.T) {
+	ctx := context.Background()
+	mdl := &subtaskLoopModel{}
+
+	sessionID := "test-session"
+	mainOpts := Options{
+		Model: mdl,
+		// 主 agent 迭代上限 2：续跑派发不传 max_turns 时继承它，无限循环模型
+		// 也会在 2 轮被截断成 partial（MaxIterations=0 是不限次，mock 死循环
+		// 会喂爆内存）。
+		MaxIterations:       2,
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	}
+
+	mainRT, err := New(ctx, mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+
+	if _, err := mainRT.Run(ctx, Request{SessionID: sessionID, Prompt: "ping"}); err != nil {
+		t.Fatalf("main run: %v", err)
+	}
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	res, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":        "analyzer",
+		"instruction": "long running task",
+		"max_turns":   2,
+	})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if res.Success {
+		t.Fatalf("max_turns reached should be partial failure, got success: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "partial") || !strings.Contains(res.Output, "sub_session_id") {
+		t.Fatalf("max_turns output should carry partial marker and resume id: %s", res.Output)
+	}
+	if got := mdl.subtaskCallCount(); got != 2 {
+		t.Fatalf("subagent model calls = %d, want exactly maxTurns=2", got)
+	}
+
+	// 到限子会话可凭 sub_session_id 续跑（宽容语义闭环）：从 Output 解析 ID，
+	// 与真实回传口径一致。
+	idx := strings.Index(res.Output, "[sub_session_id: ")
+	if idx < 0 {
+		t.Fatalf("output missing sub_session_id: %s", res.Output)
+	}
+	rest := res.Output[idx+len("[sub_session_id: "):]
+	end := strings.Index(rest, "]")
+	if end < 0 {
+		t.Fatalf("unterminated sub_session_id marker: %s", res.Output)
+	}
+	resumeID := rest[:end]
+
+	res2, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":           "analyzer",
+		"instruction":    "继续",
+		"sub_session_id": resumeID,
+	})
+	if err != nil {
+		t.Fatalf("resume Execute returned error: %v", err)
+	}
+	if res2.Success {
+		t.Fatalf("resume without max_turns runs unlimited until main MaxIterations; expected partial again: %s", res2.Output)
+	}
+	if got := mdl.subtaskCallCount(); got != 4 {
+		t.Fatalf("subagent model calls after resume = %d, want 4 (2+2)", got)
+	}
+	// 续跑请求带着第一轮的子任务指令（完整工作记忆），而不是从零开始。
+	last := mdl.calls[len(mdl.calls)-1]
+	joined := requestContent(&last)
+	if !strings.Contains(joined, "long running task") {
+		t.Fatalf("resume request should carry prior subtask instruction, got:\n%s", joined)
+	}
+}
+
+// TestSubagentTool_MaxTurnsNegativeRejected 验证非法 max_turns（负数）在参数
+// 校验层被拒绝且不派发任何子 agent：预算参数错误静默吞掉会让"无限制"成为
+// 默认事实，与调用方意图相反。
+func TestSubagentTool_MaxTurnsNegativeRejected(t *testing.T) {
+	ctx := context.Background()
+	mdl := &subtaskLoopModel{}
+
+	sessionID := "test-session"
+	mainOpts := Options{
+		Model:               mdl,
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"read"},
+		HistoryLoader: func(sid string) ([]message.Message, error) {
+			if sid == sessionID {
+				return []message.Message{{Role: "user", Content: "hello"}}, nil
+			}
+			return nil, nil
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	}
+
+	mainRT, err := New(ctx, mainOpts)
+	if err != nil {
+		t.Fatalf("create main runtime: %v", err)
+	}
+	defer mainRT.Close()
+
+	if _, err := mainRT.Run(ctx, Request{SessionID: sessionID, Prompt: "ping"}); err != nil {
+		t.Fatalf("main run: %v", err)
+	}
+
+	st := newSubagentTool(mainOpts)
+	st.bindRuntime(mainRT)
+	before := mdl.subtaskCallCount()
+	res, err := st.Execute(WithToolSessionID(ctx, sessionID), map[string]any{
+		"name":        "analyzer",
+		"instruction": "task",
+		"max_turns":   -1,
+	})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if res.Success {
+		t.Fatal("negative max_turns should be rejected")
+	}
+	if !strings.Contains(res.Output, "max_turns") {
+		t.Fatalf("rejection should name the offending parameter: %s", res.Output)
+	}
+	if mdl.subtaskCallCount() != before {
+		t.Fatal("rejected dispatch should not start a subagent")
+	}
+}

@@ -282,6 +282,24 @@ func loadAgentsMDCached(opts *Options, fsLayer *config.FS) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// CLAUDE.md 家族（票 08）并入同一段落：managed/用户级/父目录/项目根/local
+	// 拼接（@import 已展开），家族无文件时零附加。祖先链上界取 ProjectRoot 的
+	// 上一级——官方语义父目录层即项目根之外的一层；家族解析失败仅 warn 不阻断
+	// AGENTS.md 内容——家族缺失属常态，不应让既有指令加载失败。
+	familyRoot := strings.TrimSpace(opts.ProjectRoot)
+	familyStop := ""
+	if familyRoot != "" {
+		if abs, err := filepath.Abs(familyRoot); err == nil {
+			familyStop = filepath.Dir(abs)
+		} else {
+			familyStop = filepath.Dir(filepath.Clean(familyRoot))
+		}
+	}
+	if claude, cerr := config.LoadClaudeMdFamilyRooted(familyRoot, familyStop); cerr != nil {
+		runtimeLogger.warnf("claude.md family loader warning: %v", cerr)
+	} else if strings.TrimSpace(claude) != "" {
+		memory = strings.TrimSpace(claude + "\n\n" + memory)
+	}
 	cached := memory
 	opts.agentsMD = &cached
 	return memory, nil
@@ -567,6 +585,56 @@ func (s *historyStore) Clear(id string) bool {
 	delete(s.data, id)
 	delete(s.lastUsed, id)
 	return true
+}
+
+// Fork 把源会话历史的前缀（keep<=0 表示全部）克隆为 newID 的新会话历史并放入
+// 缓存。克隆保留消息 UID（Replace 不重分配），修剪账本才能按同一 UID 衔接。
+// 源会话经 Get 惰性加载（已被 LRU 逐出/仅存在于宿主持久化的会话也能 fork）；
+// 源不存在时返回 ok=false。与 Get 同样处理容量淘汰，保证注册后缓存不超限。
+func (s *historyStore) Fork(source, newID string, keep int) (n int, ok bool, err error) {
+	if s == nil || strings.TrimSpace(source) == "" || strings.TrimSpace(newID) == "" {
+		return 0, false, nil
+	}
+	// Get 对未知会话会惰性创建空历史，无法区分"真的不存在"与"存在但为空"；
+	// 先记录 fork 前是否已在缓存，未缓存且 loader 也拿不到内容 → 源会话不存在。
+	s.mu.Lock()
+	_, cachedBefore := s.data[source]
+	s.mu.Unlock()
+	if !cachedBefore && s.loader == nil {
+		return 0, false, nil
+	}
+	src, getErr := s.Get(source)
+	if getErr != nil {
+		return 0, false, getErr
+	}
+	msgs := src.All()
+	if !cachedBefore && len(msgs) == 0 {
+		s.Clear(source) // Get 刚为未知会话创建的空历史，清掉避免污染缓存
+		return 0, false, nil
+	}
+	if keep > 0 && keep < len(msgs) {
+		msgs = msgs[:keep]
+	}
+	hist := message.NewHistory()
+	hist.Replace(msgs)
+
+	s.mu.Lock()
+	now := time.Now()
+	s.data[newID] = hist
+	s.lastUsed[newID] = now
+	onEvict := s.onEvict
+	evicted := ""
+	if len(s.data) > s.maxSize {
+		evicted = s.evictOldest()
+	}
+	s.mu.Unlock()
+	if evicted != "" {
+		cleanupToolOutputSessionDir(evicted) //nolint:errcheck
+		if onEvict != nil {
+			onEvict(evicted)
+		}
+	}
+	return len(msgs), true, nil
 }
 
 func bashOutputSessionDir(sessionID string) string {

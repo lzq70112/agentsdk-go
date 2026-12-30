@@ -193,6 +193,10 @@ func (t *subagentTool) Schema() *tool.JSONSchema {
 				"type":        "boolean",
 				"description": "是否后台执行：true 时立即返回任务标识，子 agent 在后台运行，完成后通过 hooks 事件通知；默认 false 同步执行并等待结果",
 			},
+			"max_turns": map[string]any{
+				"type":        "integer",
+				"description": "子 agent 的最大轮次预算（1-200）：到限时子 agent 以 partial（未完成但可续）收尾，凭 sub_session_id 追问即可带完整工作记忆续跑；不传则沿用主 agent 的迭代上限配置",
+			},
 			"sub_session_id": map[string]any{
 				"type":        "string",
 				"description": "要追问的既有子会话标识（即派发结果中的 sub_session_id）；携带该标识时子 agent 带着此前完整工作记忆在原上下文续跑，无需重述背景，类型配置沿用首次派发",
@@ -200,6 +204,35 @@ func (t *subagentTool) Schema() *tool.JSONSchema {
 		},
 		Required: []string{"name", "instruction"},
 	}
+}
+
+// subagentMaxTurnsCeiling 是 max_turns 参数的硬上限（对齐 claude-code-go 的
+// 200 轮封顶语义）：到限按宽容语义 partial 收尾，封顶防止调用方把无界预算伪装
+// 成有限值。
+const subagentMaxTurnsCeiling = 200
+
+// parseSubagentMaxTurns 解析并校验 max_turns 参数：未传返回 0（沿用主 agent
+// 迭代上限）；负数报错；超过上限封顶到 subagentMaxTurnsCeiling。
+func parseSubagentMaxTurns(params map[string]any) (int, error) {
+	raw, ok := params["max_turns"]
+	if !ok || raw == nil {
+		return 0, nil
+	}
+	n, ok := raw.(int)
+	if !ok {
+		if f, isFloat := raw.(float64); isFloat && f == float64(int(f)) {
+			n = int(f)
+		} else {
+			return 0, errors.New("max_turns 必须是整数")
+		}
+	}
+	if n < 0 {
+		return 0, errors.New("max_turns 必须是非负整数（0 = 沿用主 agent 迭代上限）")
+	}
+	if n > subagentMaxTurnsCeiling {
+		n = subagentMaxTurnsCeiling
+	}
+	return n, nil
 }
 
 // parseSubagentParams 解析并校验 tool 入参，返回去空白后的 name、instruction、
@@ -473,6 +506,14 @@ func (t *subagentTool) Execute(ctx context.Context, params map[string]any) (*too
 		}, nil
 	}
 
+	maxTurns, err := parseSubagentMaxTurns(params)
+	if err != nil {
+		return &tool.ToolResult{
+			Success: false,
+			Output:  err.Error(),
+		}, nil
+	}
+
 	var agentType AgentType
 	var history []message.Message
 	var subSessionID string
@@ -508,6 +549,12 @@ func (t *subagentTool) Execute(ctx context.Context, params map[string]any) (*too
 	})
 
 	subOpts := t.buildSubOptions(agentType, history)
+	// max_turns 显式传入时覆盖继承的主 agent 迭代上限（0 = 不覆盖）。到限
+	// 语义由 dispatch 的 ErrMaxIterations 路径承接：partial 标记 + 历史缓存，
+	// 凭 sub_session_id 可续跑（对齐 Claude Code maxTurns→partial）。
+	if maxTurns > 0 {
+		subOpts.MaxIterations = maxTurns
+	}
 	if background {
 		return t.dispatchAsync(sessionID, subSessionID, name, instruction, prompt, agentType, start, subOpts), nil
 	}

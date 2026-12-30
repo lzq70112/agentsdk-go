@@ -47,6 +47,35 @@ func (s *sessionPruneStates) release(sessionID string) {
 	s.mu.Unlock()
 }
 
+// fork 把源会话的修剪账本复制到 fork 出的新会话：修剪决策按消息 UID 记账，
+// fork 克隆历史保留 UID，账本同步复制才能保证新会话的模型可见上下文与源会话
+// 一致（否则被裁剪过的工具结果会在新会话里复活）。源无账本时跳过（新会话
+// 惰性建空账本即可）。复制经 Snapshot/RestorePruneState 序列化往返，天然隔离。
+func (s *sessionPruneStates) fork(source, newID string) {
+	source = strings.TrimSpace(source)
+	newID = strings.TrimSpace(newID)
+	if s == nil || source == "" || newID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[source]
+	if !ok {
+		return
+	}
+	data, err := st.Snapshot()
+	if err != nil {
+		runtimeLogger.warnf("[api:fork] prune state snapshot failed: session=%s err=%v", source, err)
+		return
+	}
+	restored, err := RestorePruneState(data)
+	if err != nil {
+		runtimeLogger.warnf("[api:fork] prune state restore failed: session=%s err=%v", source, err)
+		return
+	}
+	s.states[newID] = restored
+}
+
 // contextAssembler 是请求组装层：runLoop 每次模型调用前经它把会话历史组装成
 // 模型可见上下文，公式 = [压缩摘要消息] + [全量压缩水位线后的消息按修剪状态
 // 过滤] + [自上次组装后的增量]。阈值压缩/反应式压缩/微压缩三条路径的产物都
