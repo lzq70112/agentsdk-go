@@ -359,6 +359,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(sbErr)
 	}
 
+	// 会话环境白名单落地（长线票子票 B 遗留补接）：会话沙箱策略的
+	// ChildEnvAllowlist 段按会话落到 bash 实例的 per-session 覆盖（nil 段
+	// 清覆盖回落全局名单）；策略未绑定会话恒清覆盖，零行为变化。
+	if canonicalToolName(call.Name) == "bash" {
+		t.applySessionChildEnvAllowlist()
+	}
+
 	// 会话 skill 清单（长线票子票 A）：skill 工具调用的 command 参数命中
 	// 会话绑定的 agent 资源 pin 版本放行清单才放行（deny 之后、mode 之前，
 	// 与会话沙箱门卫同落点；被拒的调用不触发 hook 副作用）。清单为 nil =

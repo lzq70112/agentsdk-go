@@ -90,7 +90,19 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	if err := b.validator.Validate(command); err != nil {
 		return nil, err
 	}
-	workdir, err := b.resolveWorkdir(params)
+	// 持久 cwd（票 03 遗留补接）：流式路径与前台 Execute 同口径——显式
+	// workdir 一次性生效（不探测更新）；否则用会话持久 cwd 起步，结束时
+	// 探测更新。
+	startDir, explicitWorkdir, err := b.persistentWorkdir(ctx, params, b.root)
+	if err != nil {
+		return nil, err
+	}
+	var workdir string
+	if explicitWorkdir {
+		workdir, err = b.resolveWorkdir(params)
+	} else {
+		workdir, err = b.ensureDirectory(startDir)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +129,15 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	}
 
 	// 命令物化为临时脚本执行，与 Execute 共用同一通道（多行/超长脚本支持）。
-	scriptPath, cleanupScript, err := bashMaterializeScript(command)
+	// 非显式 workdir 的调用前置安装 EXIT trap pwd 探测（票 03 遗留补接），
+	// 结束后提取最终目录更新持久 cwd。
+	var scriptPath string
+	var cleanupScript func()
+	if explicitWorkdir {
+		scriptPath, cleanupScript, err = bashMaterializeScript(command)
+	} else {
+		scriptPath, cleanupScript, err = bashMaterializeScriptWithProbe(command)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +145,7 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 
 	bashPath, _ := ResolveBashExecutable()
 	cmd := exec.CommandContext(execCtx, bashPath, scriptPath)
-	cmd.Env = b.childEnv(os.Environ())
+	cmd.Env = b.childEnv(ctx, os.Environ())
 	cmd.Dir = workdir
 
 	// 超时/取消整树终止 + WaitDelay 兜底，与 Execute 同一套语义（bash.go）。
@@ -282,6 +302,15 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 
 	output, outputFile, spoolErr := spool.Finalize()
 
+	// 提取探测 pwd 更新持久 cwd（票 03 遗留补接）：越界/不存在拒绝更新并
+	// 记 note；非显式 workdir 才探测（与 Execute 同口径）。
+	var cwdNote string
+	if !explicitWorkdir {
+		var cleaned string
+		cleaned, cwdNote = b.updateSessionCwd(ctx, false, output)
+		output = cleaned
+	}
+
 	exitCode := bashExitCode(runErr)
 
 	data := map[string]interface{}{
@@ -295,6 +324,9 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 	}
 	if spoolErr != nil {
 		data["spool_error"] = spoolErr.Error()
+	}
+	if cwdNote != "" {
+		data["cwd_note"] = cwdNote
 	}
 
 	result := &tool.ToolResult{

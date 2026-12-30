@@ -285,11 +285,11 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		WithOutputPersister(tool.NewOutputPersister()).
 		WithMaxOutputSize(opts.MaxToolOutputSize)
 
-	hooks := newHookExecutor(opts, settings)
+	hookExec := newHookExecutor(opts, settings)
 	compactor := newCompactor(opts.AutoCompact, opts.TokenLimit).withArchiver(opts.CompactArchiver)
 	// 票 12 P2：Pre/PostCompact 事件出口——compactor 生命周期先于回合级
 	// runtimeHookAdapter，专用实例仅指 hooks executor（无录制、无安全钩）。
-	compactor = compactor.withCompactHooks(&runtimeHookAdapter{executor: hooks})
+	compactor = compactor.withCompactHooks(&runtimeHookAdapter{executor: hookExec})
 
 	tracer, err := newTracer(opts.OTEL)
 	if err != nil {
@@ -346,7 +346,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		sbRoot:        sbRoot,
 		registry:      registry,
 		executor:      executor,
-		hooks:         hooks,
+		hooks:         hookExec,
 		histories:     histories,
 		compactor:     compactor,
 		deferred:      deferred,
@@ -381,6 +381,17 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// 覆盖层接线到既有工具（bash/read/write/edit/view_image/glob/grep）：
 	// EnabledBuiltinTools 裁剪面内不存在的工具自动跳过。
 	toolbuiltin.ApplyWorkdirOverride(registry, rt.workdirOverrides)
+	// 票 05 CwdChanged 真接线：bash 持久 cwd 变化回调 → 发布事件（旁路）。
+	// 票 05 首轮只接了 hooks 测试面，生产 Runtime 装配点遗漏，此处补齐。
+	if rt.bash != nil {
+		rt.bash.SetCwdChanged(func(sessionID, from, to string) {
+			rt.hooks.Publish(hooks.Event{Type: hooks.CwdChanged, Payload: hooks.CwdChangedPayload{
+				From:   from,
+				To:     to,
+				Source: "bash_cd",
+			}})
+		})
+	}
 	// 票 02：内建交互式审批通道。仅 InteractiveToolApproval 开启且未配置
 	// ToolApprovalBridge 时构建（Bridge 优先，宿主自有同步通道时事件通道不生效）。
 	if opts.InteractiveToolApproval && opts.ToolApprovalBridge == nil {
@@ -750,6 +761,16 @@ func (rt *Runtime) UpdateSettings(s *config.Settings) {
 	defer rt.mu.Unlock()
 	// Defensive clone: align with Settings() which clones on read.
 	rt.opts.settingsSnapshot = config.MergeSettings(nil, s)
+	// 票 05 遗留复核：settings 快照变更点发 ConfigChange（旁路，失败仅记日志）。
+	// 键级 diff 由调用方按需消费；此处发事件面不比对快照内容（快照为整体替换
+	// 语义，本就代表一次配置变更意图）。
+	if rt.hooks != nil {
+		if err := rt.hooks.Publish(hooks.Event{Type: hooks.ConfigChange, Payload: hooks.ConfigChangePayload{
+			Source: "update_settings",
+		}}); err != nil {
+			runtimeLogger.warnf("agentsdk: ConfigChange hook failed: err=%v", err)
+		}
+	}
 }
 
 // AddMCPServer dynamically registers an MCP server at runtime.

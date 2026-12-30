@@ -107,6 +107,12 @@ type BashTool struct {
 	openPipes func(cmd *exec.Cmd) (stdout, stderr io.ReadCloser, closeWriteEnds func(), err error)
 	// childEnvAllowlist 非空时 bash 子进程环境按名单过滤（nil/空 = 全量继承）。
 	childEnvAllowlist []string
+	// childEnvSessionAllowlists 是会话级环境白名单覆盖（长线票子票 B 遗留
+	// 补接）：key 为会话 ID，非 nil 覆盖优先于全局 childEnvAllowlist；
+	// nil = 该会话用全局名单。childEnvMu 保护并发读写（bash 实例多会话
+	// 共用，名单设置与命令执行并发）。
+	childEnvMu                sync.Mutex
+	childEnvSessionAllowlists map[string][]string
 	// writeGuard 是 FS 边界守卫（票 06）：非 nil 时命令里的写目标路径逐个交
 	// FS 策略校验，出界写整条拒绝。nil = 未接线（旧行为，命令内容不做路径
 	// 校验）。三条执行路径共用。
@@ -162,13 +168,68 @@ func (b *BashTool) SetChildEnvAllowlist(names []string) {
 	b.childEnvAllowlist = filtered
 }
 
+// SetChildEnvAllowlistForSession 设置指定会话的子进程环境白名单覆盖（长线
+// 票子票 B 遗留补接）：会话 ID 取执行 ctx（tool.WithSessionID 注入），非 nil
+// 名单优先于全局 SetChildEnvAllowlist 名单——宿主按会话绑定环境资源下发
+// per-session 收窄面。nil = 清除该会话覆盖（回落全局名单）。
+func (b *BashTool) SetChildEnvAllowlistForSession(sessionID string, names []string) {
+	if b == nil || sessionID == "" {
+		return
+	}
+	filtered := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.ToUpper(strings.TrimSpace(n))
+		if n != "" {
+			filtered = append(filtered, n)
+		}
+	}
+	b.childEnvMu.Lock()
+	defer b.childEnvMu.Unlock()
+	if b.childEnvSessionAllowlists == nil {
+		b.childEnvSessionAllowlists = map[string][]string{}
+	}
+	if names == nil {
+		delete(b.childEnvSessionAllowlists, sessionID)
+		return
+	}
+	b.childEnvSessionAllowlists[sessionID] = filtered
+}
+
+// sessionChildEnvAllowlist 返回会话级白名单覆盖（无覆盖返回 nil）。
+func (b *BashTool) sessionChildEnvAllowlist(sessionID string) []string {
+	if b == nil {
+		return nil
+	}
+	b.childEnvMu.Lock()
+	defer b.childEnvMu.Unlock()
+	return b.childEnvSessionAllowlists[sessionID]
+}
+
+// SessionChildEnvAllowlist 导出会话级白名单覆盖快照（宿主观测/测试面）：
+// 返回副本防外改；无覆盖返回 nil。
+func (b *BashTool) SessionChildEnvAllowlist(sessionID string) []string {
+	names := b.sessionChildEnvAllowlist(sessionID)
+	if names == nil {
+		return nil
+	}
+	out := make([]string, len(names))
+	copy(out, names)
+	return out
+}
+
 // childEnv 按白名单配置构造子进程环境：未配置时全量继承，配置时过滤。
 // networkProxy 非空时追加 HTTP(S)_PROXY/NO_PROXY（票 07 出网白名单接线）。
-func (b *BashTool) childEnv(env []string) []string {
+func (b *BashTool) childEnv(ctx context.Context, env []string) []string {
 	if b == nil {
 		return bashChildEnv(env, nil)
 	}
-	out := bashChildEnv(env, b.childEnvAllowlist)
+	allowlist := b.childEnvAllowlist
+	if sessionID := bashSessionID(ctx); sessionID != "" {
+		if override := b.sessionChildEnvAllowlist(sessionID); override != nil {
+			allowlist = override
+		}
+	}
+	out := bashChildEnv(env, allowlist)
 	if b.networkProxy != "" {
 		out = bashAppendEnv(out,
 			"HTTP_PROXY="+b.networkProxy,
@@ -490,7 +551,7 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	// 搜 bash（WSL stub 陷阱）。解析结果进程级缓存，此处调用零成本。
 	bashPath, _ := ResolveBashExecutable()
 	cmd := exec.CommandContext(execCtx, bashPath, scriptPath)
-	cmd.Env = b.childEnv(os.Environ())
+	cmd.Env = b.childEnv(ctx, os.Environ())
 	cmd.Dir = workdir
 
 	// 超时/取消整树终止：Cancel 钩子对整组（Unix 进程组）或整树（Windows

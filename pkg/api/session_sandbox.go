@@ -41,6 +41,11 @@ type SessionSandboxPolicy struct {
 	// 命令所有段必须命中至少一条模式——模式语法与 permissions.deny 的
 	// Bash selector 一致（与 bash SetCommandAllowlist 同一 shellmatch 匹配器）。
 	BashAllowlist []string
+	// ChildEnvAllowlist 是 bash 子进程环境白名单（长线票子票 B 遗留补接，
+	// per-session）：非 nil 时该会话 bash 子进程环境仅保留名单内变量（外加
+	// 系统必需项）——优先于全局 SandboxOptions.ChildEnvAllowlist 名单生效；
+	// nil = 该会话沿用全局名单（零行为变化）。
+	ChildEnvAllowlist []string
 }
 
 // SessionSandboxPolicyResolver 按会话返回会话级沙箱策略：nil 函数或返回 nil
@@ -175,6 +180,23 @@ func joinSandboxPath(root, candidate string) string {
 		candidate = filepath.Join(root, candidate)
 	}
 	return filepath.Clean(candidate)
+}
+
+// applySessionChildEnvAllowlist 把会话沙箱策略的 ChildEnvAllowlist 段落到
+// bash 实例的会话级覆盖（长线票子票 B 遗留补接，per-session）：宿主按会话
+// 绑定 environment 资源 pin 版本下发名单，bash 子进程环境按执行 ctx 的会话
+// ID 应用。策略未绑定或未配置该段（nil）时清覆盖回落全局名单——pin 版本
+// 漂移/解绑后覆盖不留残留。bashTool 为 nil（tools 自定义）时无操作。
+func (t *runtimeToolExecutor) applySessionChildEnvAllowlist() {
+	if t.bashTool == nil || t.sessionSandbox == nil {
+		return
+	}
+	p := t.sessionSandbox(t.sessionID)
+	if p == nil || p.ChildEnvAllowlist == nil {
+		t.bashTool.SetChildEnvAllowlistForSession(t.sessionID, nil)
+		return
+	}
+	t.bashTool.SetChildEnvAllowlistForSession(t.sessionID, p.ChildEnvAllowlist)
 }
 
 // firstLine 取命令首行（拒绝文案里的命令原文截断）。
