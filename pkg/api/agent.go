@@ -277,6 +277,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 
 	hooks := newHookExecutor(opts, settings)
 	compactor := newCompactor(opts.AutoCompact, opts.TokenLimit).withArchiver(opts.CompactArchiver)
+	// 票 12 P2：Pre/PostCompact 事件出口——compactor 生命周期先于回合级
+	// runtimeHookAdapter，专用实例仅指 hooks executor（无录制、无安全钩）。
+	compactor = compactor.withCompactHooks(&runtimeHookAdapter{executor: hooks})
 
 	tracer, err := newTracer(opts.OTEL)
 	if err != nil {

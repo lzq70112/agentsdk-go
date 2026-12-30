@@ -44,8 +44,6 @@ func ValidateSettings(s *Settings) error {
 	// mcp
 	errs = append(errs, validateMCPConfig(s.MCP, s.LegacyMCPServers)...)
 
-	// status line
-	errs = append(errs, validateStatusLineConfig(s.StatusLine)...)
 
 	// force login options
 	errs = append(errs, validateForceLoginConfig(s.ForceLoginMethod, s.ForceLoginOrgUUID)...)
@@ -380,35 +378,6 @@ func validatePortRange(port int) error {
 		return fmt.Errorf("port %d out of range (1-65535)", port)
 	}
 	return nil
-}
-
-func validateStatusLineConfig(cfg *StatusLineConfig) []error {
-	if cfg == nil {
-		return nil
-	}
-	var errs []error
-	typ := strings.TrimSpace(cfg.Type)
-	switch typ {
-	case "command":
-		if strings.TrimSpace(cfg.Command) == "" {
-			errs = append(errs, errors.New("statusLine.command is required when type=command"))
-		}
-	case "template":
-		if strings.TrimSpace(cfg.Template) == "" {
-			errs = append(errs, errors.New("statusLine.template is required when type=template"))
-		}
-	case "":
-		errs = append(errs, errors.New("statusLine.type is required"))
-	default:
-		errs = append(errs, fmt.Errorf("statusLine.type %q is not supported", cfg.Type))
-	}
-	if cfg.IntervalSeconds < 0 {
-		errs = append(errs, errors.New("statusLine.intervalSeconds cannot be negative"))
-	}
-	if cfg.TimeoutSeconds < 0 {
-		errs = append(errs, errors.New("statusLine.timeoutSeconds cannot be negative"))
-	}
-	return errs
 }
 
 func validateForceLoginConfig(method, org string) []error {

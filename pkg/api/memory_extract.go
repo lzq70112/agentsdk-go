@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	_ "embed"
 
@@ -52,8 +53,11 @@ const (
 
 // memoryStateFile 是 .memory_state.json 的落盘形态：游标记录已抽取处理过的
 // 会话历史条数（SDK 消息无稳定 ID，用条数游标；压缩导致历史变短时游标收敛）。
+// LastExtractAt 是上次成功抽取的时刻（票 12 频率上限的冷却起算点；零值 =
+// 从未抽取过，不受冷却门约束）。
 type memoryStateFile struct {
-	LastCursorMessageID int `json:"last_cursor_message_id"`
+	LastCursorMessageID int       `json:"last_cursor_message_id"`
+	LastExtractAt       time.Time `json:"last_extract_at,omitempty"`
 }
 
 // memoryExtractToolWhitelist 返回抽取子代理的工具白名单切片。
@@ -143,6 +147,23 @@ func (e *memoryExtractor) loadCursor(sessionID string) int {
 	return state.LastCursorMessageID
 }
 
+// loadLastExtractAt 读上次成功抽取时刻（文件缺失/损坏按零值=从未抽取）。
+func (e *memoryExtractor) loadLastExtractAt(sessionID string) time.Time {
+	statePath := e.statePathFor(sessionID)
+	data, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = os.ReadFile(e.legacyStatePathFor(sessionID))
+	}
+	if err != nil {
+		return time.Time{}
+	}
+	var state memoryStateFile
+	if err := json.Unmarshal(data, &state); err != nil {
+		return time.Time{}
+	}
+	return state.LastExtractAt
+}
+
 // saveCursor 原子落盘游标（tmp+rename，对齐 cron_store 模式）。
 func (e *memoryExtractor) saveCursor(sessionID string, count int) {
 	if err := e.saveCursorErr(sessionID, count); err != nil {
@@ -151,8 +172,17 @@ func (e *memoryExtractor) saveCursor(sessionID string, count int) {
 }
 
 func (e *memoryExtractor) saveCursorErr(sessionID string, count int) error {
+	return e.saveCursorErrWithTime(sessionID, count, time.Time{})
+}
+
+// saveCursorErrWithTime 落盘游标并记录抽取时刻（票 12 冷却门状态源；t 零值
+// 表示本次不是成功抽取，保留文件里已有的时刻——游标推进与冷却起算解耦）。
+func (e *memoryExtractor) saveCursorErrWithTime(sessionID string, count int, t time.Time) error {
 	statePath := e.statePathFor(sessionID)
-	data, err := json.MarshalIndent(memoryStateFile{LastCursorMessageID: count}, "", "  ")
+	if t.IsZero() {
+		t = e.loadLastExtractAt(sessionID)
+	}
+	data, err := json.MarshalIndent(memoryStateFile{LastCursorMessageID: count, LastExtractAt: t}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("api: memory state marshal: %w", err)
 	}
@@ -259,6 +289,20 @@ func (e *memoryExtractor) extractOnce(sessionID string) bool {
 		return false
 	}
 
+	// 票 12 频率上限（双门槛）：① 冷却门——上次成功抽取距今不足冷却时长则
+	// 跳过本轮，游标保留（消息与下一批合并抽取，不丢）；② 噪声门——新增消
+	// 息不足最小门槛同样跳过。首次抽取（last_extract_at 零值）不受冷却约束。
+	if cooldown := rt.memory.cfg.extractCooldown(); cooldown > 0 {
+		if last := e.loadLastExtractAt(sessionID); !last.IsZero() && time.Since(last) < cooldown {
+			runtimeLogger.printf("[api:memory-extract] session=%s skip: cooldown %s/%s", sessionID, time.Since(last).Round(time.Second), cooldown)
+			return false
+		}
+	}
+	if minNew := rt.memory.cfg.extractMinNewMessages(); minNew > 0 && newCount < minNew {
+		runtimeLogger.printf("[api:memory-extract] session=%s skip: new messages %d below threshold %d", sessionID, newCount, minNew)
+		return false
+	}
+
 	// 抽取目标桶：PerSession 时为会话子桶（写前确保存在——extract 提示词
 	// 承诺"目录已存在，直接写入"），否则为桶根（现状行为）。
 	bucket := rt.memory.store.sessionBucketDir(sessionID)
@@ -298,7 +342,8 @@ func (e *memoryExtractor) extractOnce(sessionID string) bool {
 		// 抽取失败只 warn（游标照常推进，不重试，绝不影响主回合）。
 		runtimeLogger.warnf("[api:memory-extract] subagent run failed session=%s: %v", sessionID, err)
 	}
-	e.saveCursor(sessionID, histLen)
+	// 成功抽取记录时刻（冷却起算点，票 12）。
+	e.saveCursorErrWithTime(sessionID, histLen, time.Now())
 	return true
 }
 
@@ -369,6 +414,9 @@ func (e *memoryExtractor) buildSubOptions(sessionID string, history []message.Me
 		sandboxRoot:     e.rt.sbRoot,
 		strict:          true,
 		originSessionID: sessionID,
+		// 票 12 置信门槛：抽取写入须带 frontmatter confidence 且达门槛
+		//（门槛 off 时守卫侧自动放行）。
+		minConfidence: e.rt.memory.cfg.extractMinConfidence(),
 	}
 	// Memory 禁用时 buildSandboxManager 不放行记忆目录，显式加入允许路径，
 	// 抽取写入才能落盘。

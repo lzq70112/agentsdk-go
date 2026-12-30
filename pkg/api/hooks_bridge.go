@@ -90,6 +90,13 @@ func buildSettingsHooks(settings *config.Settings, projectRoot string) []hooks.S
 	addEntries(hooks.SubagentStart, settings.Hooks.SubagentStart, "subagent_start")
 	addEntries(hooks.SubagentStop, settings.Hooks.SubagentStop, "subagent_stop")
 	addEntries(hooks.Stop, settings.Hooks.Stop, "stop")
+	// 票 12 P2：hooks 高频事件族接入 settings 配置面。
+	addEntries(hooks.PreCompact, settings.Hooks.PreCompact, "pre_compact")
+	addEntries(hooks.PostCompact, settings.Hooks.PostCompact, "post_compact")
+	addEntries(hooks.PreModelSwitch, settings.Hooks.PreModelSwitch, "pre_model_switch")
+	addEntries(hooks.PostModelSwitch, settings.Hooks.PostModelSwitch, "post_model_switch")
+	addEntries(hooks.FileChanged, settings.Hooks.FileChanged, "file_changed")
+	addEntries(hooks.Notification, settings.Hooks.Notification, "notification")
 
 	return out
 }

@@ -30,7 +30,7 @@ func TestSettingsMergeCoverageMore(t *testing.T) {
 	higher := &Settings{
 		IncludeCoAuthoredBy: boolPtr(true),
 		DisableAllHooks:     boolPtr(true),
-		OutputStyle:         "json",
+		ModelPicker:         []string{"mp-high"},
 		ForceLoginMethod:    "oidc",
 		ForceLoginOrgUUID:   "org-uuid",
 		AWSAuthRefresh:      "refresh",
@@ -57,7 +57,7 @@ func TestSettingsMergeCoverageMore(t *testing.T) {
 	out := MergeSettings(lower, higher)
 	require.True(t, *out.IncludeCoAuthoredBy)
 	require.True(t, *out.DisableAllHooks)
-	require.Equal(t, "json", out.OutputStyle)
+	require.Equal(t, []string{"mp-high"}, out.ModelPicker)
 	require.Equal(t, "oidc", out.ForceLoginMethod)
 	require.Equal(t, "org-uuid", out.ForceLoginOrgUUID)
 	require.Equal(t, "refresh", out.AWSAuthRefresh)
@@ -94,8 +94,6 @@ func TestSettingsMergeCoverageMore(t *testing.T) {
 	// Exercise duplicate handling branches.
 	require.Equal(t, []string{"x", "y"}, mergeStringSlices([]string{"x", "x"}, []string{"x", "y", "y"}))
 
-	// Cover mergeStatusLine lower==nil and Command override.
-	require.Equal(t, "echo hi", mergeStatusLine(nil, &StatusLineConfig{Command: "echo hi"}).Command)
 
 	// Cover mergeMCPConfig lower==nil and higher==nil.
 	require.Nil(t, mergeMCPConfig(nil, nil))
@@ -105,6 +103,5 @@ func TestSettingsMergeCoverageMore(t *testing.T) {
 	// Cover clone helpers nil branches.
 	require.Nil(t, cloneSettings(nil))
 	require.Nil(t, cloneMCPConfig(nil))
-	require.Nil(t, cloneStatusLine(nil))
 	require.Nil(t, cloneBoolPtr(nil))
 }

@@ -165,3 +165,41 @@ func TestMemorySaveToolExecute(t *testing.T) {
 		}
 	})
 }
+
+// 票 12：memory_save 写域并入密钥扫描——密钥样本不落盘（与 write/edit 的
+// 记忆写守卫同一共享规则集 pkg/tool.SecretPatterns，两域口径一致）。
+func TestMemorySaveToolRejectsSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		rule    string
+	}{
+		{"aws key", "our key AKIAIOSFODNN7EXAMPLE rotate monthly", "aws_access_key_id"},
+		{"github token", "token ghp_0123456789abcdefghijklmnopqrstuvwxyz in ci", "github_token"},
+		{"credential assignment", `password = "AbCdEf0123456789AbCdEf0123456789AbCdEf01"`, "credential_assignment"},
+		{"private key", "-----BEGIN RSA PRIVATE KEY-----", "private_key_block"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, dir := newTestMemorySaveTool(t)
+			res, err := tool.Execute(context.Background(), map[string]interface{}{
+				"name":        "leaky note",
+				"description": "should never land",
+				"content":     tc.content,
+			})
+			if err == nil {
+				t.Fatalf("secret content must be rejected")
+			}
+			if res != nil && res.Success {
+				t.Fatalf("result must not report success")
+			}
+			if !strings.Contains(err.Error(), tc.rule) {
+				t.Fatalf("error should name rule %q, got %q", tc.rule, err.Error())
+			}
+			entries, _ := os.ReadDir(dir)
+			if len(entries) != 0 {
+				t.Fatalf("nothing must be written to the bucket, found %d entries", len(entries))
+			}
+		})
+	}
+}

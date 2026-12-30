@@ -1,38 +1,46 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestMergeStatusLineOverrides(t *testing.T) {
-	lower := &StatusLineConfig{
-		Type:            "command",
-		Command:         "echo low",
-		Template:        "",
-		IntervalSeconds: 10,
-		TimeoutSeconds:  5,
-	}
-	higher := &StatusLineConfig{
-		Type:           "template",
-		Template:       "{{.User}}",
-		TimeoutSeconds: 15,
-	}
+// 票 12：官方例外键整替——四键不合并，整值取最高层。
+func TestMergeExceptionKeysReplace(t *testing.T) {
+	lower := &Settings{ModelPicker: []string{"a"}, AvailableModels: []string{"x"}, FallbackModel: "f1",
+		ModelSettings: map[string]ModelSettingsConfig{"m1": {MaxEffortLevel: "low"}}}
+	higher := &Settings{ModelPicker: []string{"b"}, AvailableModels: []string{"y"}, FallbackModel: "f2",
+		ModelSettings: map[string]ModelSettingsConfig{"m2": {MaxEffortLevel: "high"}}}
+	out := MergeSettings(lower, higher)
+	require.Equal(t, []string{"b"}, out.ModelPicker)
+	require.Equal(t, []string{"y"}, out.AvailableModels)
+	require.Equal(t, "f2", out.FallbackModel)
+	require.Equal(t, map[string]ModelSettingsConfig{"m2": {MaxEffortLevel: "high"}}, out.ModelSettings)
 
-	out := mergeStatusLine(lower, higher)
-	require.NotSame(t, lower, out)
-	require.NotSame(t, higher, out)
-	require.Equal(t, "template", out.Type)
-	require.Equal(t, "echo low", out.Command) // higher empty should not clobber
-	require.Equal(t, "{{.User}}", out.Template)
-	require.Equal(t, 10, out.IntervalSeconds)
-	require.Equal(t, 15, out.TimeoutSeconds)
+	// 高层未定义时保留低层整值。
+	kept := MergeSettings(lower, &Settings{})
+	require.Equal(t, []string{"a"}, kept.ModelPicker)
+	require.Equal(t, []string{"x"}, kept.AvailableModels)
+	require.Equal(t, "f1", kept.FallbackModel)
+	require.NotNil(t, kept.ModelSettings)
 
-	require.Nil(t, mergeStatusLine(nil, nil))
-	copied := mergeStatusLine(lower, nil)
-	require.Equal(t, lower.Command, copied.Command)
-	require.NotSame(t, lower, copied)
+	// 票 12：StatusLine/OutputStyle 删键——SDK 形态无终端 UI，字段已移除。
+	require.NotContains(t, settingsJSONKeys(t, lower), "statusLine")
+}
+
+func settingsJSONKeys(t *testing.T, s *Settings) []string {
+	t.Helper()
+	data, err := json.Marshal(s)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(data, &m))
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func TestMergeMCPServerRules(t *testing.T) {

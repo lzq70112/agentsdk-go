@@ -75,30 +75,3 @@ func TestMCPServerRuleValidate(t *testing.T) {
 
 	require.NoError(t, MCPServerRule{ServerName: "ok"}.Validate())
 }
-
-func TestStatusLineValidate(t *testing.T) {
-	err := (&StatusLineConfig{Type: "command"}).Validate()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "statusLine.command")
-
-	err = (&StatusLineConfig{Type: "template"}).Validate()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "statusLine.template")
-
-	err = (&StatusLineConfig{Type: "unknown"}).Validate()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "not supported")
-
-	cfg := &StatusLineConfig{
-		Type:            "template",
-		Template:        "ok",
-		IntervalSeconds: -1,
-		TimeoutSeconds:  -2,
-	}
-	err = cfg.Validate()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "intervalSeconds")
-	require.Contains(t, err.Error(), "timeoutSeconds")
-
-	require.NoError(t, (&StatusLineConfig{Type: "template", Template: "ok"}).Validate())
-}

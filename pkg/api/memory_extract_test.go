@@ -350,7 +350,7 @@ func TestMemoryExtractEndToEnd(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -395,7 +395,7 @@ func TestMemoryExtractErrorAndScheduledTurns(t *testing.T) {
 		rt, err := New(context.Background(), Options{
 			ProjectRoot: root,
 			Model:       mdl,
-			Memory:      &MemoryOptions{Dir: memDir},
+			Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 		})
 		if err != nil {
 			t.Fatalf("runtime: %v", err)
@@ -420,7 +420,7 @@ func TestMemoryExtractErrorAndScheduledTurns(t *testing.T) {
 		rt, err := New(context.Background(), Options{
 			ProjectRoot: root,
 			Model:       mdl,
-			Memory:      &MemoryOptions{Dir: memDir},
+			Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 		})
 		if err != nil {
 			t.Fatalf("runtime: %v", err)
@@ -453,7 +453,7 @@ func TestMemoryExtractSkipsWhenMainWroteMemory(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -504,7 +504,7 @@ func TestMemoryExtractSkipFlagPerSession(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -556,7 +556,7 @@ func TestMemoryExtractSubagentNoRecursionAndNoRecall(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -595,7 +595,7 @@ func TestMemoryExtractOutsideWriteDenied(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -626,7 +626,7 @@ func TestMemoryCloseStopsExtractor(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       gated,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -674,7 +674,7 @@ func TestMemoryExtractFeedsOnlyNewMessages(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory:      &MemoryOptions{Dir: memDir},
+		Memory:      &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off"},
 	})
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
@@ -795,7 +795,7 @@ func TestMemoryExtractEndToEndBucketKey(t *testing.T) {
 	rt, err := New(context.Background(), Options{
 		ProjectRoot: root,
 		Model:       mdl,
-		Memory: &MemoryOptions{Dir: memDir, PerSession: true,
+		Memory: &MemoryOptions{Dir: memDir, ExtractCooldownMinutes: -1, ExtractMinNewMessages: -1, ExtractMinConfidence: "off", PerSession: true,
 			BucketKey: func(string) string { return "project:p_1" }},
 	})
 	if err != nil {

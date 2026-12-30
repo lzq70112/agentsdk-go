@@ -42,12 +42,16 @@ func MergeSettings(lower, higher *Settings) *Settings {
 	if higher.Model != "" {
 		result.Model = higher.Model
 	}
+	// 官方「列表合并例外键」（票 12）：四键不参与深合并，整值取最高层
+	//（settings-reference #lists-merge-instead-of-overriding）。
+	if higher.FallbackModel != "" {
+		result.FallbackModel = higher.FallbackModel
+	}
+	result.ModelPicker = replaceIfSet(lower.ModelPicker, higher.ModelPicker)
+	result.AvailableModels = replaceIfSet(lower.AvailableModels, higher.AvailableModels)
+	result.ModelSettings = replaceMapIfSet(lower.ModelSettings, higher.ModelSettings)
 	result.MCP = mergeMCPConfig(lower.MCP, higher.MCP)
 	result.LegacyMCPServers = mergeStringSlices(lower.LegacyMCPServers, higher.LegacyMCPServers)
-	result.StatusLine = mergeStatusLine(lower.StatusLine, higher.StatusLine)
-	if higher.OutputStyle != "" {
-		result.OutputStyle = higher.OutputStyle
-	}
 	if higher.ForceLoginMethod != "" {
 		result.ForceLoginMethod = higher.ForceLoginMethod
 	}
@@ -113,6 +117,12 @@ func mergeHooks(lower, higher *HooksConfig) *HooksConfig {
 	out.SessionEnd = mergeHookEntries(lower.SessionEnd, higher.SessionEnd)
 	out.SubagentStart = mergeHookEntries(lower.SubagentStart, higher.SubagentStart)
 	out.SubagentStop = mergeHookEntries(lower.SubagentStop, higher.SubagentStop)
+	out.PreCompact = mergeHookEntries(lower.PreCompact, higher.PreCompact)
+	out.PostCompact = mergeHookEntries(lower.PostCompact, higher.PostCompact)
+	out.PreModelSwitch = mergeHookEntries(lower.PreModelSwitch, higher.PreModelSwitch)
+	out.PostModelSwitch = mergeHookEntries(lower.PostModelSwitch, higher.PostModelSwitch)
+	out.FileChanged = mergeHookEntries(lower.FileChanged, higher.FileChanged)
+	out.Notification = mergeHookEntries(lower.Notification, higher.Notification)
 	out.Stop = mergeHookEntries(lower.Stop, higher.Stop)
 	return out
 }
@@ -294,31 +304,34 @@ func mergeStringSlices(lower, higher []string) []string {
 	return out
 }
 
-func mergeStatusLine(lower, higher *StatusLineConfig) *StatusLineConfig {
-	if lower == nil && higher == nil {
+// replaceIfSet 是官方「列表合并例外键」的整替原语：高层非空整值替换，低层
+// 非空且高层为空时保留低层（票 12）。
+func replaceIfSet(lower, higher []string) []string {
+	if len(higher) > 0 {
+		return append([]string(nil), higher...)
+	}
+	if len(lower) == 0 {
 		return nil
 	}
-	if lower == nil {
-		return cloneStatusLine(higher)
+	return append([]string(nil), lower...)
+}
+
+// replaceMapIfSet 是例外键 map 版整替原语：语义同 replaceIfSet（整值取最高
+// 定义者，不逐键合并，票 12）。
+func replaceMapIfSet[K comparable, V any](lower, higher map[K]V) map[K]V {
+	if len(higher) > 0 {
+		out := make(map[K]V, len(higher))
+		for k, v := range higher {
+			out[k] = v
+		}
+		return out
 	}
-	if higher == nil {
-		return cloneStatusLine(lower)
+	if len(lower) == 0 {
+		return nil
 	}
-	out := cloneStatusLine(lower)
-	if higher.Type != "" {
-		out.Type = higher.Type
-	}
-	if higher.Command != "" {
-		out.Command = higher.Command
-	}
-	if higher.Template != "" {
-		out.Template = higher.Template
-	}
-	if higher.IntervalSeconds != 0 {
-		out.IntervalSeconds = higher.IntervalSeconds
-	}
-	if higher.TimeoutSeconds != 0 {
-		out.TimeoutSeconds = higher.TimeoutSeconds
+	out := make(map[K]V, len(lower))
+	for k, v := range lower {
+		out[k] = v
 	}
 	return out
 }
@@ -389,7 +402,9 @@ func cloneSettings(src *Settings) *Settings {
 	out.DisallowedTools = mergeStringSlices(nil, src.DisallowedTools)
 	out.Hooks = cloneHooks(src.Hooks)
 	out.DisableAllHooks = cloneBoolPtr(src.DisableAllHooks)
-	out.StatusLine = cloneStatusLine(src.StatusLine)
+	out.ModelPicker = replaceIfSet(nil, src.ModelPicker)
+	out.AvailableModels = replaceIfSet(nil, src.AvailableModels)
+	out.ModelSettings = replaceMapIfSet(nil, src.ModelSettings)
 	out.Sandbox = cloneSandbox(src.Sandbox)
 	out.BashOutput = cloneBashOutput(src.BashOutput)
 	out.ToolOutput = cloneToolOutput(src.ToolOutput)
@@ -424,6 +439,12 @@ func cloneHooks(src *HooksConfig) *HooksConfig {
 	out.SessionEnd = cloneHookEntries(src.SessionEnd)
 	out.SubagentStart = cloneHookEntries(src.SubagentStart)
 	out.SubagentStop = cloneHookEntries(src.SubagentStop)
+	out.PreCompact = cloneHookEntries(src.PreCompact)
+	out.PostCompact = cloneHookEntries(src.PostCompact)
+	out.PreModelSwitch = cloneHookEntries(src.PreModelSwitch)
+	out.PostModelSwitch = cloneHookEntries(src.PostModelSwitch)
+	out.FileChanged = cloneHookEntries(src.FileChanged)
+	out.Notification = cloneHookEntries(src.Notification)
 	out.Stop = cloneHookEntries(src.Stop)
 	return &out
 }
@@ -512,14 +533,6 @@ func cloneMCPServerConfig(src MCPServerConfig) MCPServerConfig {
 	out.EnabledTools = mergeStringSlices(nil, src.EnabledTools)
 	out.DisabledTools = mergeStringSlices(nil, src.DisabledTools)
 	return out
-}
-
-func cloneStatusLine(src *StatusLineConfig) *StatusLineConfig {
-	if src == nil {
-		return nil
-	}
-	out := *src
-	return &out
 }
 
 func cloneStreamStall(src *StreamStallConfig) *StreamStallConfig {

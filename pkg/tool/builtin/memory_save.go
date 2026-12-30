@@ -132,6 +132,11 @@ func (t *MemorySaveTool) Execute(ctx context.Context, params map[string]interfac
 	if len(content) > memorySaveMaxContent {
 		return nil, fmt.Errorf("memory save: content exceeds %d bytes", memorySaveMaxContent)
 	}
+	// 票 12：写域并入密钥扫描（与 api 侧记忆写守卫共享规则集）——密钥样本
+	// 不落盘；错误只报规则名，不回显明文。
+	if err := tool.ScanSecrets(content); err != nil {
+		return nil, fmt.Errorf("memory save: %v", err)
+	}
 
 	var b strings.Builder
 	b.WriteString("---\n")

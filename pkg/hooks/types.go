@@ -19,6 +19,16 @@ const (
 	SubagentStart    EventType = "SubagentStart"
 	SubagentStop     EventType = "SubagentStop"
 	SubagentComplete EventType = "SubagentComplete"
+
+	// 票 12 P2：hooks 高频事件族（对照官方 hooks.md 事件目录的压缩/模型
+	// 切换/文件变更/通知四族）。Pre/PostCompact 与 Pre/PostModelSwitch 与
+	// 官方同名同语义；FileChanged/Notification 为本项目命名变体。
+	PreCompact      EventType = "PreCompact"
+	PostCompact     EventType = "PostCompact"
+	PreModelSwitch  EventType = "PreModelSwitch"
+	PostModelSwitch EventType = "PostModelSwitch"
+	FileChanged     EventType = "FileChanged"
+	Notification    EventType = "Notification"
 )
 
 // Event represents a single occurrence in the system. It is intentionally
@@ -97,6 +107,41 @@ type SubagentStartPayload struct {
 	AgentID   string         // unique identifier for the subagent instance
 	AgentType string         // type of the subagent
 	Metadata  map[string]any // optional metadata
+}
+
+// PreCompactPayload is emitted before a full compaction runs.
+type PreCompactPayload struct {
+	SessionID string
+	Trigger   string // "auto" (threshold) | "manual" | "reactive"
+}
+
+// PostCompactPayload is emitted after a full compaction completed.
+type PostCompactPayload struct {
+	SessionID    string
+	Trigger      string
+	SummaryChars int
+}
+
+// ModelSwitchPayload is emitted around a model switch (turn-level selection
+// change vs the session's previously used model).
+type ModelSwitchPayload struct {
+	SessionID string
+	From      string
+	To        string
+}
+
+// FileChangedPayload is emitted when externally-modified read files are
+// detected (e.g. after a bash command mutated files the model had read).
+type FileChangedPayload struct {
+	SessionID string
+	Files     []string
+}
+
+// NotificationPayload is the official Notification-face equivalent: a
+// session-level notice (turn completed, permission needed, ...).
+type NotificationPayload struct {
+	SessionID string
+	Message   string
 }
 
 // SubagentCompletePayload is emitted when a background subagent finishes.

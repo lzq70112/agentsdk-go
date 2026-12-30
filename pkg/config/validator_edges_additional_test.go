@@ -68,19 +68,6 @@ func TestValidateMCPConfig_DefaultTypeAndEmptyServerName(t *testing.T) {
 	require.NotContains(t, msg, "mcp.servers[sse].url is required")
 }
 
-func TestValidateStatusLineConfig_NegativeFields(t *testing.T) {
-	t.Parallel()
-
-	errs := validateStatusLineConfig(&StatusLineConfig{
-		Type:            "command",
-		Command:         "echo ok",
-		IntervalSeconds: -1,
-		TimeoutSeconds:  -1,
-	})
-	require.Len(t, errs, 2)
-	require.Contains(t, joinErrors(errs), "cannot be negative")
-}
-
 func joinErrors(errs []error) string {
 	out := ""
 	for _, err := range errs {

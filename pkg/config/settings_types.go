@@ -18,8 +18,18 @@ type Settings struct {
 	Hooks                *HooksConfig       `json:"hooks,omitempty"`                // Hook commands to run around tool execution.
 	DisableAllHooks      *bool              `json:"disableAllHooks,omitempty"`      // Force-disable all hooks.
 	Model                string             `json:"model,omitempty"`                // Override default model id.
-	StatusLine           *StatusLineConfig  `json:"statusLine,omitempty"`           // Custom status line settings.
-	OutputStyle          string             `json:"outputStyle,omitempty"`          // Optional named output style.
+	// fallbackModel 是官方 settings-reference「列表合并例外键」之一：有序
+	// 回退模型链，多层设置时不合并，整值取最高层（票 12）。
+	FallbackModel string `json:"fallbackModel,omitempty"`
+	// modelPicker 是官方例外键：模型选择列表+replace flag，多层不合并，取
+	// 最高定义者（票 12）。运行期消费未接线（配置面先行）。
+	ModelPicker []string `json:"modelPicker,omitempty"`
+	// availableModels 是官方例外键：受管环境整值应用（非 managed 作用域间照
+	// 常合并不在本 SDK 层级语义内——本 SDK 四层均非 managed，合并语义=整替
+	// 由例外键机制统一承载，票 12）。
+	AvailableModels []string `json:"availableModels,omitempty"`
+	// modelSettings 是官方例外键：逐模型解析配置，整值取最高层（票 12）。
+	ModelSettings map[string]ModelSettingsConfig `json:"modelSettings,omitempty"`
 	MCP                  *MCPConfig         `json:"mcp,omitempty"`                  // MCP server definitions keyed by name.
 	LegacyMCPServers     []string           `json:"mcpServers,omitempty"`           // Deprecated list format; kept for migration errors.
 	ForceLoginMethod     string             `json:"forceLoginMethod,omitempty"`     // Restrict login to "claudeai" or "console".
@@ -78,6 +88,14 @@ type HooksConfig struct {
 	Stop          []HookMatcherEntry `json:"Stop,omitempty"`
 	SubagentStart []HookMatcherEntry `json:"SubagentStart,omitempty"`
 	SubagentStop  []HookMatcherEntry `json:"SubagentStop,omitempty"`
+
+	// 票 12 P2：hooks 高频事件族。
+	PreCompact      []HookMatcherEntry `json:"PreCompact,omitempty"`
+	PostCompact     []HookMatcherEntry `json:"PostCompact,omitempty"`
+	PreModelSwitch  []HookMatcherEntry `json:"PreModelSwitch,omitempty"`
+	PostModelSwitch []HookMatcherEntry `json:"PostModelSwitch,omitempty"`
+	FileChanged     []HookMatcherEntry `json:"FileChanged,omitempty"`
+	Notification    []HookMatcherEntry `json:"Notification,omitempty"`
 }
 
 // SandboxConfig controls bash sandboxing.
@@ -143,13 +161,10 @@ type MCPServerRule struct {
 	URL        string `json:"url,omitempty"`        // Optional URL/endpoint to further pin the server.
 }
 
-// StatusLineConfig controls contextual status line rendering.
-type StatusLineConfig struct {
-	Type            string `json:"type"`                      // "command" executes a script; "template" renders a string.
-	Command         string `json:"command,omitempty"`         // Executable to run when Type=command.
-	Template        string `json:"template,omitempty"`        // Text template when Type=template.
-	IntervalSeconds int    `json:"intervalSeconds,omitempty"` // Optional refresh interval in seconds.
-	TimeoutSeconds  int    `json:"timeoutSeconds,omitempty"`  // Optional timeout for the command run.
+// ModelSettingsConfig 是 modelSettings 例外键的单模型配置体（官方逐模型
+// 解析；SDK 配置面先行，运行期消费未接线，票 12）。
+type ModelSettingsConfig struct {
+	MaxEffortLevel string `json:"maxEffortLevel,omitempty"` // Effort ceiling for the model.
 }
 
 // StreamStallConfig controls streaming stall detection and non-streaming fallback.
@@ -207,9 +222,6 @@ func (r MCPServerRule) Validate() error {
 	}
 	return nil
 }
-
-// Validate ensures status line config is coherent.
-func (s *StatusLineConfig) Validate() error { return errors.Join(validateStatusLineConfig(s)...) }
 
 // boolPtr helps encode optional booleans.
 func boolPtr(v bool) *bool { return &v }

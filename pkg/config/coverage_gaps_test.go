@@ -38,12 +38,6 @@ func TestSettingsMerge_CoverageGaps(t *testing.T) {
 	require.NotNil(t, mergeSandboxNetwork(nil, &SandboxNetworkConfig{AllowUnixSockets: []string{"/tmp/x"}}))
 	require.NotNil(t, mergeToolOutput(&ToolOutputConfig{DefaultThresholdBytes: 1}, nil))
 
-	lowerStatus := &StatusLineConfig{Type: "command", Command: "low", IntervalSeconds: 1}
-	higherStatus := &StatusLineConfig{Command: "high", IntervalSeconds: 2}
-	outStatus := mergeStatusLine(lowerStatus, higherStatus)
-	require.Equal(t, "high", outStatus.Command)
-	require.Equal(t, 2, outStatus.IntervalSeconds)
-
 	outMCP := mergeMCPConfig(&MCPConfig{}, &MCPConfig{Servers: map[string]MCPServerConfig{
 		"remote": {Type: "http", URL: "https://example"},
 	}})
@@ -100,6 +94,8 @@ func TestValidateSettings_CoverageGaps(t *testing.T) {
 	require.Error(t, joined)
 	require.True(t, strings.Contains(joined.Error(), "not supported"))
 
-	statusErrs := validateStatusLineConfig(&StatusLineConfig{})
-	require.NotEmpty(t, statusErrs)
+	// 票 12：例外键整替原语。
+	require.Equal(t, []string{"b"}, replaceIfSet([]string{"a"}, []string{"b"}))
+	require.Equal(t, []string{"a"}, replaceIfSet([]string{"a"}, nil))
+	require.Nil(t, replaceIfSet(nil, nil))
 }

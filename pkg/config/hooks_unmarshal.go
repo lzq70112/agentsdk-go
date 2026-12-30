@@ -25,6 +25,12 @@ func (h *HooksConfig) UnmarshalJSON(data []byte) error {
 		{name: "SubagentStart", target: &h.SubagentStart},
 		{name: "SubagentStop", target: &h.SubagentStop},
 		{name: "Stop", target: &h.Stop},
+		{name: "PreCompact", target: &h.PreCompact},
+		{name: "PostCompact", target: &h.PostCompact},
+		{name: "PreModelSwitch", target: &h.PreModelSwitch},
+		{name: "PostModelSwitch", target: &h.PostModelSwitch},
+		{name: "FileChanged", target: &h.FileChanged},
+		{name: "Notification", target: &h.Notification},
 	}
 
 	for _, field := range fields {

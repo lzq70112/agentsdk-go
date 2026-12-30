@@ -513,6 +513,47 @@ func buildPayload(evt Event) ([]byte, error) {
 			envelope["blocking_error"] = p.BlockingError
 		}
 		envelope["stop_hook_active"] = p.StopHookActive
+	case PreCompactPayload:
+		if p.SessionID != "" {
+			envelope["session_id"] = p.SessionID
+		}
+		if p.Trigger != "" {
+			envelope["trigger"] = p.Trigger
+		}
+	case PostCompactPayload:
+		if p.SessionID != "" {
+			envelope["session_id"] = p.SessionID
+		}
+		if p.Trigger != "" {
+			envelope["trigger"] = p.Trigger
+		}
+		if p.SummaryChars > 0 {
+			envelope["summary_chars"] = p.SummaryChars
+		}
+	case ModelSwitchPayload:
+		if p.SessionID != "" {
+			envelope["session_id"] = p.SessionID
+		}
+		if p.From != "" {
+			envelope["from"] = p.From
+		}
+		if p.To != "" {
+			envelope["to"] = p.To
+		}
+	case FileChangedPayload:
+		if p.SessionID != "" {
+			envelope["session_id"] = p.SessionID
+		}
+		if len(p.Files) > 0 {
+			envelope["files"] = p.Files
+		}
+	case NotificationPayload:
+		if p.SessionID != "" {
+			envelope["session_id"] = p.SessionID
+		}
+		if p.Message != "" {
+			envelope["message"] = p.Message
+		}
 	case nil:
 		// allowed
 	default:
@@ -581,13 +622,24 @@ func extractMatcherTarget(eventType EventType, payload any) string {
 		}
 	case Stop:
 		return ""
+	case PreCompact, PostCompact:
+		return "" // compact events are session-scoped, no matcher target
+	case PreModelSwitch, PostModelSwitch:
+		if p, ok := payload.(ModelSwitchPayload); ok {
+			return p.To
+		}
+	case FileChanged:
+		return "" // matched by session, files listed in payload
+	case Notification:
+		return ""
 	}
 	return ""
 }
 
 func validateEvent(t EventType) error {
 	switch t {
-	case PreToolUse, PostToolUse, SessionStart, SessionEnd, Stop, SubagentStart, SubagentStop, SubagentComplete:
+	case PreToolUse, PostToolUse, SessionStart, SessionEnd, Stop, SubagentStart, SubagentStop, SubagentComplete,
+		PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, FileChanged, Notification:
 		return nil
 	default:
 		return fmt.Errorf("hooks: unsupported event %s", t)

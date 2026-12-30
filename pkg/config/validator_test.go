@@ -39,7 +39,6 @@ func TestValidateSettingsSuccess(t *testing.T) {
 				SocksProxyPort: &socksPort,
 			},
 		},
-		StatusLine:       &StatusLineConfig{Type: "command", Command: "echo ok"},
 		ForceLoginMethod: "claudeai",
 	}
 
@@ -89,7 +88,6 @@ func TestValidateSettingsAggregatesErrors(t *testing.T) {
 				SocksProxyPort: &badSocks,
 			},
 		},
-		StatusLine:       &StatusLineConfig{Type: "unknown"},
 		ForceLoginMethod: "invalid",
 	}
 
@@ -105,7 +103,6 @@ func TestValidateSettingsAggregatesErrors(t *testing.T) {
 	require.Contains(t, msg, "sandbox.excludedCommands[0]")
 	require.Contains(t, msg, "bashOutput.syncThresholdBytes")
 	require.Contains(t, msg, "bashOutput.asyncThresholdBytes")
-	require.Contains(t, msg, "statusLine.type")
 	require.Contains(t, msg, "forceLoginMethod")
 }
 

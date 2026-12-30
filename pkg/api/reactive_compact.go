@@ -47,6 +47,9 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		return false, nil
 	}
 
+	// 票 12 P2：PreCompact 事件（reactive 触发）。
+	c.emitPreCompact(sessionID, CompactTriggerReactive)
+
 	// 与阈值压缩路径同语义：待压缩区间全量送摘要（含真实 user 与 synthetic
 	// 注入，stripToolIO 保留其原文供九段转述），不按类型豁免回填。
 	// prompt too long 兜底压缩更要断崖回收——它触发时上下文已经爆窗。
@@ -68,5 +71,7 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	// 归档提交点：反应式压缩与阈值压缩同语义，被替换的原始区间（含工具消息）
 	// 一并递给宿主。
 	c.notifyArchive(sessionID, CompactTriggerReactive, snapshot[:cut], snapshot[cut:])
+	// 票 12 P2：PostCompact 事件（reactive 触发）。
+	c.emitPostCompact(sessionID, CompactTriggerReactive, len(summary))
 	return true, nil
 }

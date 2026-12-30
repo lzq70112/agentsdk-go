@@ -4,8 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
+
+	"github.com/lzq70112/agentsdk-go/pkg/tool"
 )
 
 // memoryWriteGuard 在 PreToolUse 内部拦截对记忆目录的写操作（SafetyCheck 之后、
@@ -26,20 +27,15 @@ type memoryWriteGuard struct {
 	// 自桶内任意会话，触发会话 ID 不等于原主——无键文件宁缺勿错，不补触发
 	// 者的 ID（已有键由 dream 提示词指引模型保留）。
 	noOriginStamp bool
+	// minConfidence 是 strict 模式的置信门槛（票 12）：非空且非 off 时，
+	// 抽取子代理写入的 .md 必须带 frontmatter confidence 键且达到门槛
+	//（high > medium > low）；缺键或低于门槛拒绝。空 = 门槛关闭（主对话
+	// 守卫不带此键，行为不变）。
+	minConfidence string
 }
 
-// memorySecretPatterns 检出即 deny；错误信息只报规则名，绝不回显密钥明文。
-var memorySecretPatterns = []struct {
-	name string
-	re   *regexp.Regexp
-}{
-	{"aws_access_key_id", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{"openai_api_key", regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)},
-	{"github_token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{30,}`)},
-	{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)},
-	{"private_key_block", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)},
-	{"credential_assignment", regexp.MustCompile(`(?i)\b(api[_-]?key|secret|token|password)\b\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{32,}`)},
-}
+// confidenceRank 是置信档位序（越高越可信）；未识别值按缺失处理。
+var confidenceRank = map[string]int{"low": 1, "medium": 2, "high": 3}
 
 // preToolUse 对 write/edit 且目标落在记忆目录内的调用做放行/拒绝判定；
 // 其余情况返回 nil（行为不变）。
@@ -70,6 +66,9 @@ func (g *memoryWriteGuard) preToolUse(ctx context.Context, toolName string, para
 		return nil
 	}
 	if g.strict {
+		if err := g.checkConfidence(params); err != nil {
+			return err
+		}
 		if strings.EqualFold(filepath.Base(target), "memory.md") {
 			return fmt.Errorf("%w: MEMORY.md is the index file and must not be modified by extraction: %s",
 				ErrToolUseDenied, filepath.ToSlash(target))
@@ -169,6 +168,53 @@ func (g *memoryWriteGuard) resolveTarget(params map[string]any) (string, error) 
 	return filepath.Clean(s), nil
 }
 
+// checkConfidence 校验抽取写入的 confidence 前置声明（票 12）：门槛 off 或
+// 未配置直接放行；write 校验 content、edit 校验 new_string 的 frontmatter
+// confidence 键。缺键或未识别值视作低于门槛拒绝——宁缺勿噪，模型没标就当
+// 不确定。
+func (g *memoryWriteGuard) checkConfidence(params map[string]any) error {
+	threshold := strings.TrimSpace(g.minConfidence)
+	if threshold == "" || strings.EqualFold(threshold, "off") {
+		return nil
+	}
+	minRank, ok := confidenceRank[threshold]
+	if !ok {
+		return nil
+	}
+	// edit 只替换局部，frontmatter 若在替换片段中才可见；抽取链路整文覆盖
+	// 走 write，edit 场景片段含 confidence 键即认可（不强制全文）。
+	content := paramString(params, "content")
+	if content == "" {
+		content = paramString(params, "new_string")
+	}
+	rank, present := frontmatterConfidenceRank(content)
+	if present && rank >= minRank {
+		return nil
+	}
+	return fmt.Errorf("%w: memory extraction confidence gate: write lacks required confidence level %q (add `confidence: <low|medium|high>` to the frontmatter)",
+		ErrToolUseDenied, threshold)
+}
+
+// frontmatterConfidenceRank 从 frontmatter 头部解析 confidence 键；返回
+// （档位, 是否存在可识别值）。
+func frontmatterConfidenceRank(content string) (int, bool) {
+	if !strings.HasPrefix(strings.TrimPrefix(content, "\uFEFF"), "---") {
+		return 0, false
+	}
+	lines := strings.Split(content, "\n")
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "..." {
+			break
+		}
+		if key, val, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "confidence") {
+			rank, known := confidenceRank[strings.ToLower(strings.TrimSpace(val))]
+			return rank, known
+		}
+	}
+	return 0, false
+}
+
 func (g *memoryWriteGuard) scanSecrets(toolName string, params map[string]any) error {
 	var contents []string
 	switch canonicalToolName(toolName) {
@@ -181,11 +227,11 @@ func (g *memoryWriteGuard) scanSecrets(toolName string, params map[string]any) e
 		if content == "" {
 			continue
 		}
-		for _, p := range memorySecretPatterns {
-			if p.re.MatchString(content) {
-				return fmt.Errorf("%w: potential secret detected in memory write (rule: %s); remove the secret before saving to memory",
-					ErrToolUseDenied, p.name)
-			}
+		// 票 12：规则集下沉 pkg/tool.SecretPatterns 共享（memory_save 工具同
+		// 口径）；错误信息只报规则名，绝不回显密钥明文。
+		if err := tool.ScanSecrets(content); err != nil {
+			return fmt.Errorf("%w: potential secret detected in memory write: %v; remove the secret before saving to memory",
+				ErrToolUseDenied, err)
 		}
 	}
 	return nil

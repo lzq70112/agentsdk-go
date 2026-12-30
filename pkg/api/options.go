@@ -122,6 +122,20 @@ type MemoryOptions struct {
 	// _memory_dreaming_min_hours 默认 6。<=0 视为默认值。
 	DreamMinHours float64
 
+	// ExtractCooldownMinutes 是两次后台抽取的最小间隔（票 12 频率上限）：
+	// 会话回合结束触发的抽取受冷却门约束，冷却期内游标照常推进（消息不会
+	// 重复抽取，只是当批不生成记忆）。0 = 默认 30 分钟；负数 = 不冷却（旧
+	// 行为，每回合都可抽取）。
+	ExtractCooldownMinutes float64
+	// ExtractMinNewMessages 是触发抽取的最小新增消息数（票 12 噪声门槛）：
+	// 游标后新消息不足该数时跳过本轮（游标保留，与下次一起抽）。0 = 默认 3；
+	// 负数 = 不设门槛（旧行为）。
+	ExtractMinNewMessages int
+	// ExtractMinConfidence 是抽取记忆的置信门槛（票 12）：strict 写守卫校验
+	// frontmatter confidence 键，低于门槛（high>medium>low）的写入被拒。
+	// 空 = 默认 "medium"；"off" = 不校验（旧行为）。
+	ExtractMinConfidence string
+
 	// autoDerived 标记本配置由 withDefaults 从 nil 派生（宿主未配置 Memory）。
 	// 默认派生配置只保留一期语义（常驻提示/召回/写守卫），后台抽取不启用：
 	// 抽取有子代理模型调用与记忆目录写盘副作用，不应在宿主从未提及 Memory
@@ -146,6 +160,39 @@ func (m *MemoryOptions) dreamMinHours() time.Duration {
 		return time.Duration(m.DreamMinHours * float64(time.Hour))
 	}
 	return 6 * time.Hour
+}
+
+// extractCooldown 返回生效的抽取冷却时长（票 12 频率上限）：0/未配置 = 默认
+// 30 分钟；负数 = 不冷却（旧行为）。
+func (m *MemoryOptions) extractCooldown() time.Duration {
+	if m == nil {
+		return 30 * time.Minute
+	}
+	if m.ExtractCooldownMinutes < 0 {
+		return 0
+	}
+	if m.ExtractCooldownMinutes == 0 {
+		return 30 * time.Minute
+	}
+	return time.Duration(m.ExtractCooldownMinutes * float64(time.Minute))
+}
+
+// extractMinNewMessages 返回生效的抽取最小新增消息数（票 12）：0/未配置 =
+// 默认 3；负数 = 不设门槛。
+func (m *MemoryOptions) extractMinNewMessages() int {
+	if m == nil || m.ExtractMinNewMessages == 0 {
+		return 3
+	}
+	return m.ExtractMinNewMessages
+}
+
+// extractMinConfidence 返回生效的置信门槛（票 12）：空 = "medium"；"off" =
+// 不校验。
+func (m *MemoryOptions) extractMinConfidence() string {
+	if m == nil || strings.TrimSpace(m.ExtractMinConfidence) == "" {
+		return "medium"
+	}
+	return strings.ToLower(strings.TrimSpace(m.ExtractMinConfidence))
 }
 
 func (m *MemoryOptions) withDefaults(projectRoot string) *MemoryOptions {
@@ -1212,6 +1259,46 @@ func (h *runtimeHookAdapter) SubagentComplete(ctx context.Context, evt hooks.Sub
 		return err
 	}
 	h.record(hooks.Event{Type: hooks.SubagentComplete, Payload: evt})
+	return nil
+}
+
+// 票 12 P2：hooks 高频事件族 adapter 方法（发布 + 录制，与既有事件同型）。
+
+func (h *runtimeHookAdapter) PreCompact(ctx context.Context, evt hooks.PreCompactPayload) error {
+	return h.publish(hooks.Event{Type: hooks.PreCompact, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) PostCompact(ctx context.Context, evt hooks.PostCompactPayload) error {
+	return h.publish(hooks.Event{Type: hooks.PostCompact, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) PreModelSwitch(ctx context.Context, evt hooks.ModelSwitchPayload) error {
+	return h.publish(hooks.Event{Type: hooks.PreModelSwitch, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) PostModelSwitch(ctx context.Context, evt hooks.ModelSwitchPayload) error {
+	return h.publish(hooks.Event{Type: hooks.PostModelSwitch, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) FileChanged(ctx context.Context, evt hooks.FileChangedPayload) error {
+	return h.publish(hooks.Event{Type: hooks.FileChanged, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) Notification(ctx context.Context, evt hooks.NotificationPayload) error {
+	return h.publish(hooks.Event{Type: hooks.Notification, Payload: evt})
+}
+
+func (h *runtimeHookAdapter) publish(evt hooks.Event) error {
+	if h == nil {
+		return nil
+	}
+	if h.executor != nil {
+		if err := h.executor.Publish(evt); err != nil {
+			return err
+		}
+	}
+	// 录制不依赖 executor：无 hooks 配置的会话事件仍要进响应载荷（票 12）。
+	h.record(evt)
 	return nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
 )
@@ -80,6 +81,9 @@ type compactor struct {
 	prunes *sessionPruneStates
 	// idles 是会话 → 最近活动时刻（空闲修剪的起算点，runLoop 回合结束时 touch）。
 	idles *sessionIdleTimes
+	// compactHooks 是票 12 P2 的 Pre/PostCompact 事件出口（nil = 不发事件，
+	// 行为与旧版一致）。失败仅记日志：事件是旁路能力，不影响压缩提交。
+	compactHooks *runtimeHookAdapter
 }
 
 func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
@@ -100,6 +104,35 @@ func (c *compactor) withPrunes(prunes *sessionPruneStates) *compactor {
 		c.prunes = prunes
 	}
 	return c
+}
+
+// withCompactHooks 注入 Pre/PostCompact 事件出口（票 12 P2；nil = 不发事件），
+// 返回自身以支持链式构造。
+func (c *compactor) withCompactHooks(h *runtimeHookAdapter) *compactor {
+	if c != nil {
+		c.compactHooks = h
+	}
+	return c
+}
+
+// emitPreCompact 在压缩提交点之前发布 PreCompact 事件（旁路能力，失败仅记日志）。
+func (c *compactor) emitPreCompact(sessionID, trigger string) {
+	if c == nil || c.compactHooks == nil {
+		return
+	}
+	if err := c.compactHooks.PreCompact(context.Background(), hooks.PreCompactPayload{SessionID: sessionID, Trigger: trigger}); err != nil {
+		runtimeLogger.warnf("agentsdk: PreCompact hook failed: session=%s trigger=%s err=%v", sessionID, trigger, err)
+	}
+}
+
+// emitPostCompact 在压缩提交点之后发布 PostCompact 事件（旁路能力，失败仅记日志）。
+func (c *compactor) emitPostCompact(sessionID, trigger string, summaryChars int) {
+	if c == nil || c.compactHooks == nil {
+		return
+	}
+	if err := c.compactHooks.PostCompact(context.Background(), hooks.PostCompactPayload{SessionID: sessionID, Trigger: trigger, SummaryChars: summaryChars}); err != nil {
+		runtimeLogger.warnf("agentsdk: PostCompact hook failed: session=%s trigger=%s err=%v", sessionID, trigger, err)
+	}
 }
 
 // withArchiver 注入压缩归档回调（nil 表示不归档），返回自身以支持链式构造。
@@ -231,6 +264,8 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	// 第 6/8 段转述用户消息与近期工作；PreserveCount 条最近原文保连续性。
 	// 微压缩在摘要后无锚状态下自行不触发（见 micro_compact.go），空间回收
 	// 由本路径的断崖式水位下降兜底。
+	// 票 12 P2：PreCompact 事件（threshold 触发）。
+	c.emitPreCompact(sessionID, CompactTriggerThreshold)
 	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
 	if err != nil {
 		return false, err
@@ -246,6 +281,8 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	hist.Replace(out)
 	// 归档提交点：把被替换的原始区间（含工具消息）与边界元数据递给宿主。
 	c.notifyArchive(sessionID, CompactTriggerThreshold, snapshot[:cut], snapshot[cut:])
+	// 票 12 P2：PostCompact 事件（threshold 触发）。
+	c.emitPostCompact(sessionID, CompactTriggerThreshold, len(summary))
 	runtimeLogger.printf("[compact] executed: before=%d after=%d summaryChars=%d", len(snapshot), len(out), len(summary))
 	return true, nil
 }

@@ -11,6 +11,7 @@ If those messages are vague or low-value, do not write any memory.
 {{MEMORY_TYPE_GUIDE}}
 
 ## Quality Guardrails
+- Every topic file you write MUST include a `confidence:` key in the frontmatter (`low`, `medium`, or `high`). Use `low` when the information is partially inferred or stated only once; `medium` for clearly stated facts; `high` for explicit, repeated user instructions or verified facts. Writes without this key (or below the configured threshold) are rejected.
 - Update an existing topic file instead of creating a duplicate.
 - External system locations belong in `reference` memory.
 - Do not save code structure, file paths, or architecture snapshots.
