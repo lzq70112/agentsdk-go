@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -247,5 +248,58 @@ func TestCreateWithNoFilesFails(t *testing.T) {
 	m, _ := newTestManager(t)
 	if _, err := m.Create("s1", nil, "empty"); err == nil {
 		t.Fatal("Create with no files should fail")
+	}
+}
+
+// P0 回炉（E2E 验收发现）：`ui:2e1630c50c14658c` 这类含 `:` 的会话 ID
+// （admin UI 全部会话）在 Windows 上 `:` 非法，mkdir 直接报 "The directory
+// name is invalid"，导致写前快照永远生成不出来、rewind 不可用。白名单收敛
+// 后必须能 Create/List/Rewind 全链路，且真实落盘（非 skip）。
+func TestColonSessionIDSnapshotAndRewind(t *testing.T) {
+	m, work := newTestManager(t)
+	f := filepath.Join(work, "a.txt")
+	writeFile(t, f, "v1")
+
+	if _, err := m.Create("ui:2e1630c50c14658c", []string{f}, "snap1"); err != nil {
+		t.Fatalf("Create with colon session id: %v", err)
+	}
+	writeFile(t, f, "v2")
+	snap2, err := m.Create("ui:2e1630c50c14658c", []string{f}, "snap2")
+	if err != nil {
+		t.Fatalf("Create #2: %v", err)
+	}
+	if snap2 == nil || len(snap2.Skipped) != 0 {
+		t.Fatalf("snapshot skipped = %+v, want empty (file must actually be captured)", snap2)
+	}
+
+	if _, err := m.Restore("ui:2e1630c50c14658c", snap2.ID); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got := readFile(t, f); got != "v2" {
+		t.Fatalf("after restore = %q, want v2", got)
+	}
+}
+
+// 碰撞防护：不同原 ID 收敛出的目录名必须不同（"ui:1" 与 "ui_1" 若同目录，
+// 两个会话的快照会互相可见并串台）；收敛结果必须是安全字符的不动点。
+func TestSanitizeSessionNoCollision(t *testing.T) {
+	a := sanitizeSession("ui:1")
+	b := sanitizeSession("ui_1")
+	if a == b {
+		t.Fatalf("sanitizeSession collision: %q vs %q", a, b)
+	}
+	if sanitizeSession(a) != a {
+		t.Fatalf("sanitized id %q must be a fixpoint, got %q", a, sanitizeSession(a))
+	}
+	for _, id := range []string{`a<b>c:d"e|f?g*h`, "x/y", "x\\y", "..", ".", "", "  "} {
+		got := sanitizeSession(id)
+		for _, r := range got {
+			if strings.ContainsRune(`<>:"/\|?*`, r) {
+				t.Fatalf("sanitizeSession(%q) = %q still contains illegal %q", id, got, r)
+			}
+		}
+	}
+	if sanitizeSession("..") != "" || sanitizeSession("") != "" || sanitizeSession("  ") != "" {
+		t.Fatal("empty/dot ids must sanitize to empty")
 	}
 }

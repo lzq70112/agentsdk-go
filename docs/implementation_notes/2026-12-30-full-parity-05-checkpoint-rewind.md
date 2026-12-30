@@ -35,3 +35,9 @@ snap, _ := rt.Rewind(sessionID, snaps[0].ID)
 
 - 快照为同步文件 IO，在工具执行前串行发生；1 MiB 上限保证单文件开销可控。
 - 无 oplog/undo 命令：SDK 不做 /rewind 斜杠命令（对齐宿主形态，暴露 ListCheckpoints/RewindTo API 由宿主接入）。
+
+## 回炉修复（bsk E2E 验收发现的 P0）
+
+- `sanitizeSession` 原收敛条件只对含 `/\` 或 `.` 前缀的 ID 走白名单替换，`ui:2e1630c50c14658c` 这类 `ui:` 前缀会话（admin UI 全部会话）的 `:` 原样进目录名，Windows mkdir 报 "The directory name is invalid"——写前快照永远生成不出来，rewind 实际不可用。SDK 测试全用 `s1` 这类干净 ID，测不出。
+- 修法（改为白名单制）：无条件按 `a-zA-Z0-9-_` 白名单收敛，其余字符（含 Windows 非法的 `<>:"/\|?*`、控制字符、点号）替换为 `_`；发生替换时追加原 ID 的 FNV-1a base36 短哈希，防不同原 ID 碰撞（`ui:1` 与 `ui_1` 收敛到不同目录）。空/纯点 ID 仍返回空串报错。
+- 新增测试：含 `:` 会话 ID 全链路 Create→Rewind（真实落盘非 skip）；碰撞防护与非法字符不动点断言。

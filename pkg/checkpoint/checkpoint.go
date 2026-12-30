@@ -22,9 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -385,20 +387,26 @@ func (m *Manager) applyLimit(sessionID string) error {
 	return nil
 }
 
-// sanitizeSession 把会话 ID 收敛为安全的目录名（防路径穿越）。
+// sanitizeSession 把会话 ID 收敛为安全的目录名（防路径穿越 + Windows 非法
+// 字符）：白名单 a-zA-Z0-9-_，其余字符（含 Windows 非法的 <>:"/\|?*、控制
+// 字符、点号）统一替换为 '_'；发生替换时追加原 ID 的 FNV-1a 短哈希，保证
+// 不同原 ID 不会收敛出同一目录名（如 "ui:1" 与 "ui_1"）。空/纯点 ID 返回空
+// 串（调用方按缺参报错）。
 func sanitizeSession(sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || sessionID == "." || sessionID == ".." {
 		return ""
 	}
-	if strings.ContainsAny(sessionID, "\\/") || strings.HasPrefix(sessionID, ".") {
-		// 非法字符统一打散为可安全做目录名的形式。
-		sessionID = strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
-				return r
-			}
-			return '_'
-		}, sessionID)
+	safe := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, sessionID)
+	if safe == sessionID {
+		return safe
 	}
-	return sessionID
+	h := fnv.New32a()
+	h.Write([]byte(sessionID))
+	return safe + "-" + strconv.FormatUint(uint64(h.Sum32()), 36)
 }
