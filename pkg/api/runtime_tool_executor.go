@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -200,9 +199,6 @@ func (t *runtimeToolExecutor) Execute(ctx context.Context, call model.ToolCall) 
 }
 
 func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, appendHistory bool) (*tool.CallResult, error) {
-	if os.Getenv("AGENTS_DEBUG_CKPT") != "" {
-		println("[api:ckpt-debug] execute called name=" + call.Name)
-	}
 	if t.executor == nil {
 		return nil, errors.New("tool executor not initialised")
 	}
@@ -373,9 +369,6 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// stale 文件提示：bash 执行前后对比会话文件状态表，本次命令改动了
 	// 已读文件时在结果附加重读注记（状态表在 runtime 层，bash 工具不感知；
 	// before 集合排除 bash 之前就已 stale 的文件，避免把旧账算到本次头上）。
-	if os.Getenv("AGENTS_DEBUG_CKPT") != "" {
-		println("[api:ckpt-debug] reached final execute name=" + call.Name + " checkpoints=" + fmt.Sprint(t.checkpoints != nil))
-	}
 	watchStale := canonicalToolName(call.Name) == "bash" && t.fileState != nil
 	var staleBefore map[string]struct{}
 	if watchStale {

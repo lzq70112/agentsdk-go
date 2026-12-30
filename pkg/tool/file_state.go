@@ -472,9 +472,9 @@ func formatLineRanges(ranges []lineRange) string {
 // FileFingerprint 是写前置比对用的 stat 指纹。dev/ino 仅在非 Windows 平台
 // 有效（Windows 无 inode，等价文件以 size+mtime 区分）。
 type FileFingerprint struct {
-	dev      uint64
-	ino      uint64
-	size     int64
+	dev       uint64
+	ino       uint64
+	size      int64
 	mtimeNsec int64
 }
 
