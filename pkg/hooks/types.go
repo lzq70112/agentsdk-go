@@ -32,6 +32,23 @@ const (
 	PostModelSwitch EventType = "PostModelSwitch"
 	FileChanged     EventType = "FileChanged"
 	Notification    EventType = "Notification"
+
+	// 票 05：hooks 事件面扩展第二批（官方语义对照 code.claude.com/docs/en/hooks）。
+	UserPromptSubmit     EventType = "UserPromptSubmit"
+	PostToolUseFailure   EventType = "PostToolUseFailure"
+	PostToolBatch        EventType = "PostToolBatch" // 本项目变体：并行工具批次完成（官方无单一对应）
+	TaskCreated          EventType = "TaskCreated"
+	TaskCompleted        EventType = "TaskCompleted"
+	Interrupt            EventType = "Interrupt"
+	CwdChanged           EventType = "CwdChanged"
+	StopFailure          EventType = "StopFailure"
+	PermissionRequest    EventType = "PermissionRequest"
+	PermissionDenied     EventType = "PermissionDenied"
+	PreSkillShellCommand EventType = "PreSkillShellCommand" // 本项目变体：skill shell 前置检查点（safety 前）
+	Setup                EventType = "Setup"
+	InstructionsLoaded   EventType = "InstructionsLoaded"
+	ConfigChange         EventType = "ConfigChange"
+	DirectoryAdded       EventType = "DirectoryAdded"
 )
 
 // Event represents a single occurrence in the system. It is intentionally
@@ -158,4 +175,99 @@ type SubagentCompletePayload struct {
 	AgentType    string        // 子 agent 类型名
 	Duration     time.Duration // 子 agent 执行耗时
 	OutputLength int           // 输出原始长度（截断前）
+}
+
+// 票 05：hooks 事件面扩展第二批的 payload 结构。字段对照官方 hooks.md 各事件
+// 参数表（envelope 平铺由 buildPayload 负责，此处只存结构化载荷）。
+
+// UserPromptSubmitPayload is emitted at turn entry when the user prompt is
+// about to enter the run loop.
+type UserPromptSubmitPayload struct {
+	Prompt string
+}
+
+// ToolBatchPayload is emitted when a parallel tool-call batch completes
+// (project variant; official surface has per-tool PostToolUse only).
+type ToolBatchPayload struct {
+	ToolUseIDs []string
+	ToolNames  []string
+	Count      int
+	Failed     int
+}
+
+// TaskEventPayload is emitted by the shared task suite (TaskCreate/TaskUpdate
+// completed transitions), carrying the entry snapshot.
+type TaskEventPayload struct {
+	TaskID      string
+	Subject     string
+	Description string
+	Status      string
+	BlockedBy   []string
+}
+
+// InterruptPayload is emitted when a running turn is canceled via
+// CancelSession (the cancel.go path).
+type InterruptPayload struct {
+	Reason string // "user_requested" | "host"
+}
+
+// CwdChangedPayload is emitted when the bash persistent working directory of a
+// session changes (ticket 03 cwd probe is the trigger source).
+type CwdChangedPayload struct {
+	From   string
+	To     string
+	Source string // "bash_cd" | "worktree_enter" | "worktree_exit"
+}
+
+// StopFailurePayload is emitted when the stop-hook reinjection loop exhausts
+// its budget and the turn is force-ended.
+type StopFailurePayload struct {
+	Reason        string
+	BlockingError string
+	Reinjections  int
+}
+
+// PermissionEventPayload is emitted at the approval trigger (PermissionRequest)
+// and at the decision (PermissionDenied) branches of the permission chain.
+type PermissionEventPayload struct {
+	ToolName string
+	Params   map[string]any
+	Mode     string
+	Reason   string
+}
+
+// SkillShellCommandPayload is emitted before the hooks safety check evaluates a
+// shell command (project variant of PreSkillShellCommand; trigger point is the
+// SafetyCheck gate in PreToolUse).
+type SkillShellCommandPayload struct {
+	SkillName string
+	Command   string
+	Phase     string
+}
+
+// SetupPayload is emitted once per session at the first turn entry.
+type SetupPayload struct {
+	Source string // "startup"
+}
+
+// InstructionsLoadedPayload is emitted when project instructions (AGENTS.md
+// family) are injected into the session.
+type InstructionsLoadedPayload struct {
+	Path  string
+	Kind  string // "agents_md" | "claude_md"
+	Chars int
+}
+
+// ConfigChangePayload is emitted when the in-memory settings snapshot changes
+// via UpdateSettings.
+type ConfigChangePayload struct {
+	Source string
+	Keys   []string
+}
+
+// DirectoryAddedPayload is emitted when a session gains an additional working
+// directory (worktree enter is the current trigger).
+type DirectoryAddedPayload struct {
+	Path   string
+	Source string // "worktree_enter"
 }

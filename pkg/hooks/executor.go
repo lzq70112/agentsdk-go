@@ -554,6 +554,115 @@ func buildPayload(evt Event) ([]byte, error) {
 		if p.Message != "" {
 			envelope["message"] = p.Message
 		}
+	// 票 05：hooks 事件面扩展第二批的 payload 平铺（字段对照官方 hooks.md）。
+	case UserPromptSubmitPayload:
+		if p.Prompt != "" {
+			envelope["prompt"] = p.Prompt
+		}
+	case ToolBatchPayload:
+		if len(p.ToolUseIDs) > 0 {
+			envelope["tool_use_ids"] = p.ToolUseIDs
+		}
+		if len(p.ToolNames) > 0 {
+			envelope["tool_names"] = p.ToolNames
+		}
+		if p.Count > 0 {
+			envelope["count"] = p.Count
+		}
+		if p.Failed > 0 {
+			envelope["failed"] = p.Failed
+		}
+	case TaskEventPayload:
+		if p.TaskID != "" {
+			envelope["task_id"] = p.TaskID
+		}
+		if p.Subject != "" {
+			envelope["subject"] = p.Subject
+		}
+		if p.Description != "" {
+			envelope["description"] = p.Description
+		}
+		if p.Status != "" {
+			envelope["status"] = p.Status
+		}
+		if len(p.BlockedBy) > 0 {
+			envelope["blocked_by"] = p.BlockedBy
+		}
+	case InterruptPayload:
+		if p.Reason != "" {
+			envelope["reason"] = p.Reason
+		}
+	case CwdChangedPayload:
+		if p.From != "" {
+			envelope["from"] = p.From
+		}
+		if p.To != "" {
+			envelope["to"] = p.To
+		}
+		if p.Source != "" {
+			envelope["source"] = p.Source
+		}
+	case StopFailurePayload:
+		if p.Reason != "" {
+			envelope["reason"] = p.Reason
+		}
+		if p.BlockingError != "" {
+			envelope["blocking_error"] = p.BlockingError
+		}
+		if p.Reinjections > 0 {
+			envelope["reinjections"] = p.Reinjections
+		}
+	case PermissionEventPayload:
+		if p.ToolName != "" {
+			envelope["tool_name"] = p.ToolName
+		}
+		if p.Params != nil {
+			envelope["tool_input"] = p.Params
+		}
+		if p.Mode != "" {
+			envelope["mode"] = p.Mode
+		}
+		if p.Reason != "" {
+			envelope["reason"] = p.Reason
+		}
+	case SkillShellCommandPayload:
+		if p.SkillName != "" {
+			envelope["skill_name"] = p.SkillName
+		}
+		if p.Command != "" {
+			envelope["command"] = p.Command
+		}
+		if p.Phase != "" {
+			envelope["phase"] = p.Phase
+		}
+	case SetupPayload:
+		if p.Source != "" {
+			envelope["source"] = p.Source
+		}
+	case InstructionsLoadedPayload:
+		if p.Path != "" {
+			envelope["path"] = p.Path
+		}
+		if p.Kind != "" {
+			envelope["kind"] = p.Kind
+		}
+		if p.Chars > 0 {
+			envelope["chars"] = p.Chars
+		}
+	case ConfigChangePayload:
+		if p.Source != "" {
+			envelope["source"] = p.Source
+		}
+		if len(p.Keys) > 0 {
+			envelope["keys"] = p.Keys
+		}
+	case DirectoryAddedPayload:
+		if p.Path != "" {
+			envelope["path"] = p.Path
+		}
+		if p.Source != "" {
+			envelope["source"] = p.Source
+		}
 	case nil:
 		// allowed
 	default:
@@ -632,6 +741,26 @@ func extractMatcherTarget(eventType EventType, payload any) string {
 		return "" // matched by session, files listed in payload
 	case Notification:
 		return ""
+	// 票 05：第二批事件的 matcher target。任务/权限/失败工具/ skill 命令可按
+	// 名称过滤；其余为会话级事件（无名称 target）。
+	case PostToolUseFailure:
+		if p, ok := payload.(ToolResultPayload); ok {
+			return p.Name
+		}
+	case TaskCreated, TaskCompleted:
+		if p, ok := payload.(TaskEventPayload); ok {
+			return p.TaskID
+		}
+	case PermissionRequest, PermissionDenied:
+		if p, ok := payload.(PermissionEventPayload); ok {
+			return p.ToolName
+		}
+	case PreSkillShellCommand:
+		if p, ok := payload.(SkillShellCommandPayload); ok {
+			return p.SkillName
+		}
+	case UserPromptSubmit, PostToolBatch, Interrupt, CwdChanged, StopFailure, Setup, InstructionsLoaded, ConfigChange, DirectoryAdded:
+		return ""
 	}
 	return ""
 }
@@ -639,7 +768,11 @@ func extractMatcherTarget(eventType EventType, payload any) string {
 func validateEvent(t EventType) error {
 	switch t {
 	case PreToolUse, PostToolUse, SessionStart, SessionEnd, Stop, SubagentStart, SubagentStop, SubagentComplete,
-		PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, FileChanged, Notification:
+		PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, FileChanged, Notification,
+		// 票 05：hooks 事件面扩展第二批。
+		UserPromptSubmit, PostToolUseFailure, PostToolBatch, TaskCreated, TaskCompleted, Interrupt,
+		CwdChanged, StopFailure, PermissionRequest, PermissionDenied, PreSkillShellCommand,
+		Setup, InstructionsLoaded, ConfigChange, DirectoryAdded:
 		return nil
 	default:
 		return fmt.Errorf("hooks: unsupported event %s", t)
