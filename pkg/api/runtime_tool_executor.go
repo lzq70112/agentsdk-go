@@ -122,9 +122,35 @@ type runtimeToolExecutor struct {
 	// registry 用于查工具只读元数据（mode 判定的事实源）；直连 Executor 的
 	// 调用方可能为 nil（按非只读从严处理）。
 	registry *tool.Registry
-	// approval 是宿主审批回调（票 02 通道）：mode 判定需审批时调用；
-	// nil = 无审批通道，需审批一律拒绝。
+	// approval 是宿主审批回调（票 01 接缝）：mode 判定需审批时优先走它；
+	// nil 时回退 approvals 内建通道，再无则需审批一律拒绝。
 	approval func(sessionID, toolName string, params map[string]any) (approved bool, err error)
+	// approvals 是内建交互式审批登记表（票 02）：InteractiveToolApproval
+	// 开启且无宿主 Bridge 时非 nil，需审批的调用在其上挂起等待 DecideApproval。
+	approvals *approvalRegistry
+	// approvalTimeout 是内建审批通道的决议超时（Options.ToolApprovalTimeout
+	// 解析后注入；0 = 未配置，由 effectiveApprovalTimeout 回落默认）。
+	approvalTimeout time.Duration
+}
+
+// requestApproval 解析需审批调用的处置通道（票 02）：宿主 ToolApprovalBridge
+// 优先（同步回调，不挂起）；否则内建登记表挂起（事件+DecideApproval，emit
+// 从回合 ctx 取，非流式运行无事件仅登记）；两者皆无返回 nil（票 01 拒绝语义）。
+func (t *runtimeToolExecutor) requestApproval(ctx context.Context, toolName string, params map[string]any) (func() (bool, error), bool) {
+	if t.approval != nil {
+		return func() (bool, error) { return t.approval(t.sessionID, toolName, params) }, true
+	}
+	if t.approvals != nil {
+		adapter := &approvalBridgeAdapter{
+			registry:  t.approvals,
+			sessionID: t.sessionID,
+			reason:    fmt.Sprintf("权限模式 %q 要求审批", t.permMode),
+			timeout:   effectiveApprovalTimeout(t.approvalTimeout),
+			emit:      streamEmitFromContext(ctx),
+		}
+		return func() (bool, error) { return adapter.Request(ctx, toolName, params) }, true
+	}
+	return nil, false
 }
 
 func (t *runtimeToolExecutor) withoutHistory() *runtimeToolExecutor {
@@ -240,8 +266,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 权限模式拦截（票 01）：deny 之后、toolGate/PreToolUse 之前——deny >
 	// mode 的优先级在这里体现；需审批走 approval 桥（票 02 通道），无桥则拒。
 	if decision := modeDecisionFor(t.permMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
-		if decision == permissionNeedApproval && t.approval != nil {
-			approved, err := t.approval(t.sessionID, call.Name, call.Arguments)
+		if request, ok := func() (func() (bool, error), bool) {
+			if decision == permissionNeedApproval {
+				return t.requestApproval(ctx, call.Name, call.Arguments)
+			}
+			return nil, false
+		}(); ok {
+			approved, err := request()
 			switch {
 			case err != nil:
 				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, t.permMode, err))

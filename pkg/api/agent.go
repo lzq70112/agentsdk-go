@@ -78,6 +78,9 @@ type Runtime struct {
 	reminders *reminderEngine
 	crons     *cronEngine
 	questions *questionRegistry
+	// approvals 是内建交互式审批通道的登记表（票 02）：InteractiveToolApproval
+	// 开启时构建，nil = 未启用（审批走 ToolApprovalBridge 或拒绝）。
+	approvals *approvalRegistry
 	memory    *memoryRuntime
 	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
 	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
@@ -338,6 +341,11 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.crons.attachStore(newCronStore(opts.ProjectRoot))
 	}
 	rt.questions = newQuestionRegistry()
+	// 票 02：内建交互式审批通道。仅 InteractiveToolApproval 开启且未配置
+	// ToolApprovalBridge 时构建（Bridge 优先，宿主自有同步通道时事件通道不生效）。
+	if opts.InteractiveToolApproval && opts.ToolApprovalBridge == nil {
+		rt.approvals = newApprovalRegistry()
+	}
 	// auto memory 装配：确保记忆目录存在并构造写守卫（Memory 禁用时为 nil）。
 	rt.memory = newMemoryRuntime(opts, sbRoot)
 	if rt.memory != nil {

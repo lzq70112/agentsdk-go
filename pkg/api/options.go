@@ -478,6 +478,20 @@ type Options struct {
 	// 按拒绝落 tool result（回合不崩）。nil = 无审批通道，需审批一律拒绝。
 	ToolApprovalBridge func(sessionID, toolName string, params map[string]any) (approved bool, err error)
 
+	// InteractiveToolApproval 开启 SDK 内建交互式审批通道（票 02）：开启后
+	// 需审批的工具调用挂起回合，经 tool_approval_requested 事件送达宿主，
+	// 由 DecideApproval 批准/拒绝后回合继续。与 ToolApprovalBridge 互补：
+	//   - 均未启用：需审批一律拒绝（票 01 语义，向后兼容）；
+	//   - 仅 Bridge：同步回调审批（无挂起事件）；
+	//   - 仅 Interactive：挂起 + 事件 + DecideApproval（IM 审批卡/Admin API）；
+	//   - 两者都启用：Bridge 优先（宿主自有同步通道时事件通道不生效）。
+	InteractiveToolApproval bool
+
+	// ToolApprovalTimeout 是内建审批通道的默认决议超时（>0 时生效）：超时
+	// 未决议按默认拒绝处理（ErrApprovalTimeout），回合带拒绝原因继续不悬挂。
+	// 0 = 使用 SDK 默认 5 分钟；负值 = 不限时，一直等待决议。
+	ToolApprovalTimeout time.Duration
+
 	// permissionMode 是 New() 时从 settings.Permissions.DefaultMode 提取的
 	// 运行期权限模式（见 permission_mode.go），由 runtimeToolExecutor 在
 	// deny 之后、PreToolUse 之前拦截。仅 New() 内部设置，宿主不可见。
