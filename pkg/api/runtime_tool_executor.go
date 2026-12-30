@@ -108,6 +108,9 @@ type runtimeToolExecutor struct {
 	// toolGate 是宿主会话工具门卫回调（nil = 未装配）：deny 评估点旁按会话
 	// 身份拒调，命中走 deniedCallResult。
 	toolGate func(sessionID, toolName string) error
+	// sessionSandbox 是会话沙箱策略门卫回调（长线票子票 B，nil = 未装配）：
+	// deny 之后、mode 之前按会话绑定环境资源的 pin 版本沙箱策略收紧。
+	sessionSandbox SessionSandboxPolicyResolver
 	// memoryWrites 是 auto memory 的防双写记账（Memory 禁用时为 nil）：
 	// write/edit 成功落记忆目录时置位，回合结束抽取时消费。
 	memoryWrites *memoryRuntime
@@ -343,6 +346,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// deny 规则在 hooks 之前评估：被拒的调用不应再触发 hook 副作用。
 	if rule, hit := matchDeny(t.deny, call.Name, call.Arguments); hit {
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
+	}
+
+	// 会话沙箱策略（长线票子票 B）：deny 之后、mode 之前评估——会话绑定的
+	// environment 资源策略是环境属性而非用户授权，先于权限模式；拒绝走同一
+	// deniedCallResult 通道（hook 副作用同样不触发）。
+	if sbErr := t.enforceSessionSandbox(call); sbErr != nil {
+		return deniedCallResult(sbErr)
 	}
 
 	// skill 执行期工具面收窄（票 01 剩余缺口）：deny 之后、mode 之前评估。

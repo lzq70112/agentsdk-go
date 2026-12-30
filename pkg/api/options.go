@@ -398,7 +398,16 @@ type Options struct {
 	// （工具面跨会话一致，KV 前缀不分叉），仅执行层按会话拒调。
 	// 返回 nil 放行；缺省 nil 时零行为变化。
 	SessionToolGate func(sessionID, toolName string) error
-	MCPServers      []string
+
+	// SessionSandboxPolicy 按会话返回会话级沙箱策略（长线票子票 B
+	// environment 沙箱策略资源化）：宿主按会话绑定的 environment 资源
+	// pin 版本返回策略快照，runtimeToolExecutor 在 permissions.deny 之后、
+	// 权限模式之前按会话收紧（增量收紧语义，只减不放：FS AllowedPaths 是
+	// 追加放行目录；NetworkAllowDomains/BashAllowlist 非空即启用白名单门）。
+	// nil 函数或返回 nil = 该会话未绑定（零行为变化）。子 runtime 经
+	// BaseOptions 结构体拷贝天然继承（子 agent 与父会话同受环境策略约束）。
+	SessionSandboxPolicy SessionSandboxPolicyResolver
+	MCPServers           []string
 
 	// DisabledSkills 列出不注册的 skill 名（大小写不敏感）：New() 构建注册表时
 	// 跳过，并随 buildSubOptions 继承给子 runtime，保证宿主的禁用决定对主/子

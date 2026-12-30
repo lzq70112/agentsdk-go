@@ -156,6 +156,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		questions:       rt.questions,
 		deny:            rt.opts.permissionDeny,
 		toolGate:        rt.opts.SessionToolGate,
+		sessionSandbox:  rt.opts.SessionSandboxPolicy,
 		fileState:       rt.fileStates.forSession(prep.normalized.SessionID),
 		checkpoints:     rt.checkpoints,
 		permMode:        rt.opts.permissionMode,
