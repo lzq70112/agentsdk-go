@@ -403,6 +403,27 @@ func decodeHookOutput(out string) (*HookOutput, error) {
 	return &parsed, nil
 }
 
+// setIfStr / setIfInt64 / setIfLen 是 buildPayload 各 payload 分支的同型
+// 赋值 helper（票 15 项 3 清理）：非零值才写 envelope 键——与既有 if != ""
+// 逐字段守卫语义完全一致，收敛重复样板。
+func setIfStr(envelope map[string]any, key, v string) {
+	if v != "" {
+		envelope[key] = v
+	}
+}
+
+func setIfInt(envelope map[string]any, key string, v int) {
+	if v > 0 {
+		envelope[key] = v
+	}
+}
+
+func setIfLen[T any](envelope map[string]any, key string, v []T) {
+	if len(v) > 0 {
+		envelope[key] = v
+	}
+}
+
 func buildPayload(evt Event) ([]byte, error) {
 	envelope := map[string]any{
 		"hook_event_name": evt.Type,
@@ -416,17 +437,13 @@ func buildPayload(evt Event) ([]byte, error) {
 	case ToolUsePayload:
 		envelope["tool_name"] = p.Name
 		envelope["tool_input"] = p.Params
-		if p.ToolUseID != "" {
-			envelope["tool_use_id"] = p.ToolUseID
-		}
+		setIfStr(envelope, "tool_use_id", p.ToolUseID)
 	case ToolResultPayload:
 		envelope["tool_name"] = p.Name
 		if p.Params != nil {
 			envelope["tool_input"] = p.Params
 		}
-		if p.ToolUseID != "" {
-			envelope["tool_use_id"] = p.ToolUseID
-		}
+		setIfStr(envelope, "tool_use_id", p.ToolUseID)
 		if p.Result != nil {
 			envelope["tool_result"] = p.Result
 		}
@@ -439,230 +456,106 @@ func buildPayload(evt Event) ([]byte, error) {
 		}
 	case SubagentStartPayload:
 		envelope["agent_name"] = p.Name
-		if p.AgentID != "" {
-			envelope["agent_id"] = p.AgentID
-		}
-		if p.AgentType != "" {
-			envelope["agent_type"] = p.AgentType
-		}
+		setIfStr(envelope, "agent_id", p.AgentID)
+		setIfStr(envelope, "agent_type", p.AgentType)
 		if p.Metadata != nil {
 			envelope["metadata"] = p.Metadata
 		}
 	case SubagentStopPayload:
 		envelope["agent_name"] = p.Name
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
-		if p.AgentID != "" {
-			envelope["agent_id"] = p.AgentID
-		}
-		if p.AgentType != "" {
-			envelope["agent_type"] = p.AgentType
-		}
-		if p.TranscriptPath != "" {
-			envelope["transcript_path"] = p.TranscriptPath
-		}
+		setIfStr(envelope, "reason", p.Reason)
+		setIfStr(envelope, "agent_id", p.AgentID)
+		setIfStr(envelope, "agent_type", p.AgentType)
+		setIfStr(envelope, "transcript_path", p.TranscriptPath)
 		envelope["stop_hook_active"] = p.StopHookActive
 	case SubagentCompletePayload:
-		if p.TaskID != "" {
-			envelope["task_id"] = p.TaskID
-		}
-		if p.Name != "" {
-			envelope["agent_name"] = p.Name
-		}
-		if p.Status != "" {
-			envelope["status"] = p.Status
-		}
-		if p.Output != "" {
-			envelope["output"] = p.Output
-		}
-		if p.Error != "" {
-			envelope["error"] = p.Error
-		}
+		setIfStr(envelope, "task_id", p.TaskID)
+		setIfStr(envelope, "agent_name", p.Name)
+		setIfStr(envelope, "status", p.Status)
+		setIfStr(envelope, "output", p.Output)
+		setIfStr(envelope, "error", p.Error)
 	case SessionStartPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.Source != "" {
-			envelope["source"] = p.Source
-		}
-		if p.Model != "" {
-			envelope["model"] = p.Model
-		}
-		if p.AgentType != "" {
-			envelope["agent_type"] = p.AgentType
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "source", p.Source)
+		setIfStr(envelope, "model", p.Model)
+		setIfStr(envelope, "agent_type", p.AgentType)
 		if p.Metadata != nil {
 			envelope["metadata"] = p.Metadata
 		}
 	case SessionEndPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "reason", p.Reason)
 		if p.Metadata != nil {
 			envelope["metadata"] = p.Metadata
 		}
 	case StopPayload:
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
-		if p.BlockingError != "" {
-			envelope["blocking_error"] = p.BlockingError
-		}
+		setIfStr(envelope, "reason", p.Reason)
+		setIfStr(envelope, "blocking_error", p.BlockingError)
 		envelope["stop_hook_active"] = p.StopHookActive
 	case PreCompactPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.Trigger != "" {
-			envelope["trigger"] = p.Trigger
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "trigger", p.Trigger)
 	case PostCompactPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.Trigger != "" {
-			envelope["trigger"] = p.Trigger
-		}
-		if p.SummaryChars > 0 {
-			envelope["summary_chars"] = p.SummaryChars
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "trigger", p.Trigger)
+		setIfInt(envelope, "summary_chars", p.SummaryChars)
 	case ModelSwitchPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.From != "" {
-			envelope["from"] = p.From
-		}
-		if p.To != "" {
-			envelope["to"] = p.To
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "from", p.From)
+		setIfStr(envelope, "to", p.To)
 	case FileChangedPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if len(p.Files) > 0 {
-			envelope["files"] = p.Files
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfLen(envelope, "files", p.Files)
 	case NotificationPayload:
-		if p.SessionID != "" {
-			envelope["session_id"] = p.SessionID
-		}
-		if p.Message != "" {
-			envelope["message"] = p.Message
-		}
+		setIfStr(envelope, "session_id", p.SessionID)
+		setIfStr(envelope, "message", p.Message)
 	// 票 05：hooks 事件面扩展第二批的 payload 平铺（字段对照官方 hooks.md）。
 	case UserPromptSubmitPayload:
-		if p.Prompt != "" {
-			envelope["prompt"] = p.Prompt
-		}
+		setIfStr(envelope, "prompt", p.Prompt)
 	case ToolBatchPayload:
-		if len(p.ToolUseIDs) > 0 {
-			envelope["tool_use_ids"] = p.ToolUseIDs
-		}
-		if len(p.ToolNames) > 0 {
-			envelope["tool_names"] = p.ToolNames
-		}
-		if p.Count > 0 {
-			envelope["count"] = p.Count
-		}
-		if p.Failed > 0 {
-			envelope["failed"] = p.Failed
-		}
+		setIfLen(envelope, "tool_use_ids", p.ToolUseIDs)
+		setIfLen(envelope, "tool_names", p.ToolNames)
+		setIfInt(envelope, "count", p.Count)
+		setIfInt(envelope, "failed", p.Failed)
 	case TaskEventPayload:
-		if p.TaskID != "" {
-			envelope["task_id"] = p.TaskID
-		}
-		if p.Subject != "" {
-			envelope["subject"] = p.Subject
-		}
-		if p.Description != "" {
-			envelope["description"] = p.Description
-		}
-		if p.Status != "" {
-			envelope["status"] = p.Status
-		}
-		if len(p.BlockedBy) > 0 {
-			envelope["blocked_by"] = p.BlockedBy
-		}
+		setIfStr(envelope, "task_id", p.TaskID)
+		setIfStr(envelope, "subject", p.Subject)
+		setIfStr(envelope, "description", p.Description)
+		setIfStr(envelope, "status", p.Status)
+		setIfLen(envelope, "blocked_by", p.BlockedBy)
 	case InterruptPayload:
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
+		setIfStr(envelope, "reason", p.Reason)
 	case CwdChangedPayload:
-		if p.From != "" {
-			envelope["from"] = p.From
-		}
-		if p.To != "" {
-			envelope["to"] = p.To
-		}
-		if p.Source != "" {
-			envelope["source"] = p.Source
-		}
+		setIfStr(envelope, "from", p.From)
+		setIfStr(envelope, "to", p.To)
+		setIfStr(envelope, "source", p.Source)
 	case StopFailurePayload:
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
-		if p.BlockingError != "" {
-			envelope["blocking_error"] = p.BlockingError
-		}
-		if p.Reinjections > 0 {
-			envelope["reinjections"] = p.Reinjections
-		}
+		setIfStr(envelope, "reason", p.Reason)
+		setIfStr(envelope, "blocking_error", p.BlockingError)
+		setIfInt(envelope, "reinjections", p.Reinjections)
 	case PermissionEventPayload:
-		if p.ToolName != "" {
-			envelope["tool_name"] = p.ToolName
-		}
+		setIfStr(envelope, "tool_name", p.ToolName)
 		if p.Params != nil {
 			envelope["tool_input"] = p.Params
 		}
-		if p.Mode != "" {
-			envelope["mode"] = p.Mode
-		}
-		if p.Reason != "" {
-			envelope["reason"] = p.Reason
-		}
+		setIfStr(envelope, "mode", p.Mode)
+		setIfStr(envelope, "reason", p.Reason)
 	case SkillShellCommandPayload:
-		if p.SkillName != "" {
-			envelope["skill_name"] = p.SkillName
-		}
-		if p.Command != "" {
-			envelope["command"] = p.Command
-		}
-		if p.Phase != "" {
-			envelope["phase"] = p.Phase
-		}
+		setIfStr(envelope, "skill_name", p.SkillName)
+		setIfStr(envelope, "command", p.Command)
+		setIfStr(envelope, "phase", p.Phase)
 	case SetupPayload:
-		if p.Source != "" {
-			envelope["source"] = p.Source
-		}
+		setIfStr(envelope, "source", p.Source)
 	case InstructionsLoadedPayload:
-		if p.Path != "" {
-			envelope["path"] = p.Path
-		}
-		if p.Kind != "" {
-			envelope["kind"] = p.Kind
-		}
-		if p.Chars > 0 {
-			envelope["chars"] = p.Chars
-		}
+		setIfStr(envelope, "path", p.Path)
+		setIfStr(envelope, "kind", p.Kind)
+		setIfInt(envelope, "chars", p.Chars)
 	case ConfigChangePayload:
-		if p.Source != "" {
-			envelope["source"] = p.Source
-		}
-		if len(p.Keys) > 0 {
-			envelope["keys"] = p.Keys
-		}
+		setIfStr(envelope, "source", p.Source)
+		setIfLen(envelope, "keys", p.Keys)
 	case DirectoryAddedPayload:
-		if p.Path != "" {
-			envelope["path"] = p.Path
-		}
-		if p.Source != "" {
-			envelope["source"] = p.Source
-		}
+		setIfStr(envelope, "path", p.Path)
+		setIfStr(envelope, "source", p.Source)
 	case nil:
 		// allowed
 	default:

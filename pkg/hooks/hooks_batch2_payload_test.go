@@ -110,9 +110,9 @@ func TestPayloadCwdChanged(t *testing.T) {
 
 func TestPayloadStopFailure(t *testing.T) {
 	m := mustPayload(t, Event{Type: StopFailure, SessionID: "s1", Payload: StopFailurePayload{
-		Reason:       "stop hook blocked",
+		Reason:        "stop hook blocked",
 		BlockingError: "missing fix",
-		Reinjections: 3,
+		Reinjections:  3,
 	}})
 	if m["reason"] != "stop hook blocked" || m["blocking_error"] != "missing fix" || m["reinjections"] != float64(3) {
 		t.Fatalf("stop failure payload = %v", m)
