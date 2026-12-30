@@ -145,10 +145,16 @@ func (t *runtimeToolExecutor) handleEnterWorktree(
 	if name == "" {
 		name = fmt.Sprintf("wt-%d", time.Now().UnixMilli())
 	}
-	// 进入前基准：优先既有覆盖基准（已在树内不可能，上面已拒），否则沙箱根。
+	// 进入前基准：优先既有覆盖基准（已在树内不可能，上面已拒），否则会话
+	// 绑定的项目 workdir（宿主 SessionWorkdir 回调，多项目部署下与沙箱根
+	// 不同——建树判仓必须落在会话仓上），最后回落沙箱根。
 	origin := t.root
 	if base, ok := t.workdirOverrideBase(); ok {
 		origin = base
+	} else if t.sessionWorkdir != nil {
+		if wd := strings.TrimSpace(t.sessionWorkdir(t.sessionID)); wd != "" {
+			origin = wd
+		}
 	}
 	path, branch, err := create(origin, name)
 	if err != nil {

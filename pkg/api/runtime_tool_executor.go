@@ -111,6 +111,10 @@ type runtimeToolExecutor struct {
 	// sessionSandbox 是会话沙箱策略门卫回调（长线票子票 B，nil = 未装配）：
 	// deny 之后、mode 之前按会话绑定环境资源的 pin 版本沙箱策略收紧。
 	sessionSandbox SessionSandboxPolicyResolver
+	// sessionWorkdir 是宿主会话工作目录回调（Options.SessionWorkdir 透传，
+	// nil = 未装配）：EnterWorktree 建树基准用它——多项目部署下会话绑定的
+	// 项目仓与 Runtime ProjectRoot/沙箱根不同，建树判仓必须落在会话仓上。
+	sessionWorkdir func(sessionID string) string
 	// skillGate 是会话 skill 放行清单回调（长线票子票 A，nil = 未装配）：
 	// 具体技能清单判定在 skill 执行入口（executeSkillWithGate）评估，
 	// 清单外技能拒绝走 ErrToolUseDenied 落 tool result。

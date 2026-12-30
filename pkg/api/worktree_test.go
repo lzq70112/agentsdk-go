@@ -175,3 +175,39 @@ func TestEnterWorktreeCreateError(t *testing.T) {
 		t.Fatalf("expect git diagnostic, got: %v / %v", res.Result.Success, res.Result.Output)
 	}
 }
+
+// TestEnterWorktreeUsesSessionWorkdir 覆盖多项目部署缺陷：会话经宿主
+// SessionWorkdir 绑定独立项目仓（与 Runtime ProjectRoot/沙箱根不同）时，
+// EnterWorktree 的建树基准应取会话 workdir 而非 Runtime 根——否则宿主回调
+// 在非 git 的 Runtime 根上判仓，报「项目目录不是 git 仓库」误拒（TC-1201
+// 实测复现：Runtime 根=data-m8 非 git，会话 workdir=wtrepo 是 git 仓）。
+func TestEnterWorktreeUsesSessionWorkdir(t *testing.T) {
+	repo := initGitRepo(t)
+	otherRoot := t.TempDir() // Runtime 根：非 git 目录
+	var gotProjDir string
+	rtExec, _ := newWorktreeExecutor(t, otherRoot, func(projDir, name string) (string, string, error) {
+		gotProjDir = projDir
+		path := filepath.Join(t.TempDir(), "wt-"+name)
+		branch := "agent-wt/" + name
+		cmd := exec.Command("git", "worktree", "add", "-b", branch, path)
+		cmd.Dir = repo
+		if err := cmd.Run(); err != nil {
+			return "", "", err
+		}
+		return path, branch, nil
+	})
+	rtExec.sessionWorkdir = func(sessionID string) string { return repo }
+
+	res := callTool(t, rtExec, "EnterWorktree", map[string]any{"name": "sesswt"})
+	if !res.Result.Success {
+		t.Fatalf("EnterWorktree should succeed with session workdir base, got: %v", res.Result.Output)
+	}
+	if filepath.Clean(gotProjDir) != filepath.Clean(repo) {
+		t.Fatalf("create callback projDir = %q, want session workdir %q", gotProjDir, repo)
+	}
+	// 退出回会话 workdir（而非 Runtime 根）。
+	exitRes := callTool(t, rtExec, "ExitWorktree", nil)
+	if !exitRes.Result.Success {
+		t.Fatalf("ExitWorktree: %v", exitRes.Result.Output)
+	}
+}
