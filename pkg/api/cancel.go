@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 )
 
@@ -92,6 +93,14 @@ func (rt *Runtime) CancelSession(sessionID string) bool {
 
 	if run == nil {
 		return subagentsCanceled > 0
+	}
+	// 票 05：用户主动取消 → Interrupt 事件（旁路，失败仅记日志）。
+	if rt.hooks != nil {
+		if err := rt.hooks.Publish(hooks.Event{Type: hooks.Interrupt, Payload: hooks.InterruptPayload{
+			Reason: "user_requested",
+		}}); err != nil {
+			runtimeLogger.warnf("[api:cancel] Interrupt hook failed: session=%s err=%v", sessionID, err)
+		}
 	}
 	run.cancel()
 	return true

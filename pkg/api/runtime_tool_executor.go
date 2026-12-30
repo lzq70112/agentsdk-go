@@ -218,6 +218,21 @@ func (t *runtimeToolExecutor) recordBatch(calls []model.ToolCall, failed int) {
 	}
 }
 
+// emitPermissionDenied 发布权限拒绝事件（票 05；旁路，失败仅记日志）。
+func (t *runtimeToolExecutor) emitPermissionDenied(ctx context.Context, call model.ToolCall, mode, reason string) {
+	if t == nil || t.hooks == nil {
+		return
+	}
+	if err := t.hooks.publish(hooks.Event{Type: hooks.PermissionDenied, Payload: hooks.PermissionEventPayload{
+		ToolName: call.Name,
+		Params:   call.Arguments,
+		Mode:     mode,
+		Reason:   reason,
+	}}); err != nil {
+		runtimeLogger.warnf("[api:toolExec] PermissionDenied hook failed: session=%s err=%v", t.sessionID, err)
+	}
+}
+
 // emitNotification 发布会话级 Notification 事件（票 12 遗留接线；旁路能力，
 // 失败仅记日志，不影响主流程）。
 func (t *runtimeToolExecutor) emitNotification(ctx context.Context, message string) {
@@ -371,6 +386,17 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		if decision == permissionNeedApproval {
 			t.emitNotification(ctx, fmt.Sprintf("Permission needed to use %s (mode %s)", call.Name, effectiveMode))
 		}
+		// 票 05：审批触发点发 PermissionRequest（旁路，失败仅记日志）。
+		if decision == permissionNeedApproval {
+			if err := t.hooks.publish(hooks.Event{Type: hooks.PermissionRequest, Payload: hooks.PermissionEventPayload{
+				ToolName: call.Name,
+				Params:   call.Arguments,
+				Mode:     effectiveMode,
+				Reason:   "approval_required",
+			}}); err != nil {
+				runtimeLogger.warnf("[api:toolExec] PermissionRequest hook failed: session=%s err=%v", t.sessionID, err)
+			}
+		}
 		if request, ok := func() (func() (bool, error), bool) {
 			if decision == permissionNeedApproval {
 				return t.requestApproval(ctx, call.Name, call.Arguments)
@@ -380,13 +406,16 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			approved, err := request()
 			switch {
 			case err != nil:
+				t.emitPermissionDenied(ctx, call, effectiveMode, "approval_failed")
 				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, effectiveMode, err))
 			case approved:
 				// 宿主批准，放行执行。
 			default:
+				t.emitPermissionDenied(ctx, call, effectiveMode, "user_rejected")
 				return deniedCallResult(fmt.Errorf("%w: tool %q rejected by user under permission mode %q", ErrToolUseDenied, call.Name, effectiveMode))
 			}
 		} else {
+			t.emitPermissionDenied(ctx, call, effectiveMode, "mode_hold")
 			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(effectiveMode, call.Name)))
 		}
 	}
@@ -445,6 +474,25 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		sessionID := t.sessionID
 		ctx = tool.WithToolEventSink(ctx, func(_ context.Context, ev tool.ToolEvent) {
 			emit(ctx, StreamEvent{Type: ev.Type, Name: ev.Name, Output: ev.Payload, SessionID: sessionID})
+			// 票 05：task 四件套的条目级事件适配为同名 hooks 事件（旁路，
+			// 失败仅记日志）。
+			if ev.Type == toolbuiltin.TaskCreatedEventType || ev.Type == toolbuiltin.TaskCompletedEventType {
+				hookType := hooks.TaskCreated
+				if ev.Type == toolbuiltin.TaskCompletedEventType {
+					hookType = hooks.TaskCompleted
+				}
+				if entry, ok := ev.Payload.(toolbuiltin.TaskEntry); ok {
+					if err := t.hooks.publish(hooks.Event{Type: hookType, Payload: hooks.TaskEventPayload{
+						TaskID:      entry.ID,
+						Subject:     entry.Subject,
+						Description: entry.Description,
+						Status:      string(entry.Status),
+						BlockedBy:   entry.BlockedBy,
+					}}); err != nil {
+						runtimeLogger.warnf("[api:toolExec] %s hook failed: session=%s err=%v", ev.Type, sessionID, err)
+					}
+				}
+			}
 		})
 	}
 

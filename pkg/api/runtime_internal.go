@@ -469,6 +469,15 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 				if blockingError != "" {
 					stopReinjections++
 					if stopReinjections > rt.opts.StopReinjectionLimit {
+						// 票 05：重注入预算耗尽 → StopFailure 事件（旁路，失败
+						// 仅记日志），错误原样返回。
+						if err := hookAdapter.publish(hooks.Event{Type: hooks.StopFailure, Payload: hooks.StopFailurePayload{
+							Reason:        "reinjection_exhausted",
+							BlockingError: blockingError,
+							Reinjections:  stopReinjections,
+						}}); err != nil {
+							runtimeLogger.warnf("[api:runLoop] StopFailure hook failed: session=%s err=%v", prep.normalized.SessionID, err)
+						}
 						runErr = fmt.Errorf("hooks: stop blocked: %s", blockingError)
 						return resp, runErr
 					}

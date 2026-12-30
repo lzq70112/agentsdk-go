@@ -1097,6 +1097,16 @@ func (h *runtimeHookAdapter) PreToolUse(ctx context.Context, evt hooks.ToolUsePa
 		return params, nil
 	}
 	if !h.disableSafetyHook {
+		// 票 05：PreSkillShellCommand 在 safety 评估前发（bash 命令面；旁路，
+		// 失败仅记日志）。
+		if cmd, _ := params["command"].(string); cmd != "" {
+			if err := h.publish(hooks.Event{Type: hooks.PreSkillShellCommand, Payload: hooks.SkillShellCommandPayload{
+				Command: cmd,
+				Phase:   "pre_safety",
+			}}); err != nil {
+				fmt.Fprintf(os.Stderr, "agentsdk: PreSkillShellCommand hook failed: %v\n", err)
+			}
+		}
 		if err := hooks.SafetyCheck(evt.Name, params); err != nil {
 			return nil, err
 		}
