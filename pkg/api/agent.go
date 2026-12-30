@@ -87,7 +87,7 @@ type Runtime struct {
 	// worktrees 是会话 → worktree 态（票 08）：EnterWorktree/ExitWorktree 的
 	// 进出状态与树元数据；workdirOverrides 是配套的会话工作目录覆盖层。
 	worktrees        *sessionWorktreeStates
-	workdirOverrides *toolbuiltin.SessionWorktreeOverrides_placeholder
+	workdirOverrides *toolbuiltin.SessionWorkdirOverrides
 	// setupEmitted 是 Setup hook 已发记账（票 05 hooks batch2）：会话 ID →
 	// 已发。同一 Runtime 复跑多回合时 Setup 仅首回合发一次。
 	setupEmitted map[string]bool
@@ -755,6 +755,12 @@ func (rt *Runtime) UpdateSettings(s *config.Settings) {
 // AddMCPServer dynamically registers an MCP server at runtime.
 // The cfg.Type determines the connection mode: "stdio" (Command+Args),
 // "sse" (URL), or "http" (URL).
+//
+// 票14 幂等语义：同名 server（按 serverID=spec 判定）已注册时直接返回 nil
+//（重复注册不重建连接、不报错），宿主 Admin 端点的重复下发天然收敛。
+// deferred 面联动：server 标记 Deferred 时其工具在注册后并入 deferredToolState
+//——下发过滤、<available-deferred-tools> 清单段与 ToolSearch 发现面（注册表现读）
+// 当回合即生效，修复票11 注记的「动态注册后下发过滤不生效」边界。
 func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCPServerConfig) error {
 	if rt == nil {
 		return fmt.Errorf("runtime is nil")
