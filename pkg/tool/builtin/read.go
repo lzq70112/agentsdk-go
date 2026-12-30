@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,10 @@ var readSchema = &tool.JSONSchema{
 type ReadTool struct {
 	base          *fileSandbox
 	maxLineLength int
+	// lazyClaudeMD 是 CLAUDE.md 家族子目录懒加载钩子（票 08）：读文件成功后
+	// 以文件所在目录调用；返回 ok=true 时把附带的说明文本追加到输出尾部。
+	// nil = 未接线（旧行为）。
+	lazyClaudeMD func(dir string) (note string, ok bool)
 }
 
 // NewReadTool builds a ReadTool rooted at the current directory.
@@ -76,6 +81,14 @@ func NewReadToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *ReadT
 		base:          newFileSandboxWithSandbox(root, policy),
 		maxLineLength: readMaxLineLength,
 	}
+}
+
+// SetLazyClaudeMD 注入 CLAUDE.md 子目录懒加载钩子（票 08）。
+func (r *ReadTool) SetLazyClaudeMD(fn func(dir string) (note string, ok bool)) {
+	if r == nil {
+		return
+	}
+	r.lazyClaudeMD = fn
 }
 
 func (r *ReadTool) Name() string { return "read" }
@@ -180,6 +193,14 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	// 让模型在 edit 被前置守卫拒绝之前就知道可行路径。
 	if truncated {
 		formatted += "\n" + r.partialReadNote(lines, offset, returned, totalLines)
+	}
+	// CLAUDE.md 家族子目录懒加载（票 08）：读到某目录下的文件且该目录存在
+	// 启动期未注入的 CLAUDE.md 时，尾部附其内容——子目录指令按需进上下文，
+	// 不预载全树。钩子未接线或返回 ok=false 时不附加。
+	if r.lazyClaudeMD != nil {
+		if note, ok := r.lazyClaudeMD(filepath.Dir(path)); ok && strings.TrimSpace(note) != "" {
+			formatted += "\n" + note
+		}
 	}
 
 	return &tool.ToolResult{

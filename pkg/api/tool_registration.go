@@ -118,6 +118,11 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 			if impl == nil {
 				continue
 			}
+			// CLAUDE.md 家族子目录懒加载（票 08）：read 命中启动期未注入的
+			// 子目录 CLAUDE.md 时尾部附带其内容（每文件预算 8KB 截断）。
+			if read, ok := impl.(*toolbuiltin.ReadTool); ok {
+				read.SetLazyClaudeMD(lazyClaudeMDResolver(opts.ProjectRoot))
+			}
 			tools = append(tools, impl)
 		}
 
