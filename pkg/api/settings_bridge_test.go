@@ -57,7 +57,8 @@ func TestLoadSettingsUsesDefaultsWhenProjectConfigMissing(t *testing.T) {
 		}
 		t.Fatalf("expected default cleanup period 30, got %d", got)
 	}
-	if settings.Permissions == nil || settings.Permissions.DefaultMode != "askBeforeRunningTools" {
+	// 票 01：defaultMode 不再合成默认值，运行期拦截只在显式配置时生效。
+	if settings.Permissions == nil || settings.Permissions.DefaultMode != "" {
 		t.Fatalf("default permissions not applied: %+v", settings.Permissions)
 	}
 	if settings.Sandbox == nil || settings.Sandbox.Enabled == nil || *settings.Sandbox.Enabled {

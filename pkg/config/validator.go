@@ -66,7 +66,9 @@ func validatePermissionsConfig(p *PermissionsConfig) []error {
 	switch mode {
 	case "askBeforeRunningTools", "acceptReadOnly", "acceptEdits", "bypassPermissions":
 	case "":
-		errs = append(errs, errors.New("permissions.defaultMode is required"))
+		// 未配置 = 运行期不按模式拦截（仅 deny/allow 规则生效）。历史版本
+		// defaultMode 必填校验会让 loader 合成默认值渗透进每次会话；票 01
+		// 起 defaultMode 只在用户显式配置时生效，故空值放行。
 	default:
 		errs = append(errs, fmt.Errorf("permissions.defaultMode %q is not supported", mode))
 	}

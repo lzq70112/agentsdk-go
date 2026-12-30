@@ -17,7 +17,8 @@ func TestGetDefaultSettingsValues(t *testing.T) {
 	require.NotNil(t, cfg.BashOutput.AsyncThresholdBytes)
 	require.Equal(t, 30_000, *cfg.BashOutput.SyncThresholdBytes)
 	require.Equal(t, 1024*1024, *cfg.BashOutput.AsyncThresholdBytes)
-	require.Equal(t, "askBeforeRunningTools", cfg.Permissions.DefaultMode)
+	// 票 01：defaultMode 不设合成默认值，运行期拦截只在显式配置时生效。
+	require.Equal(t, "", cfg.Permissions.DefaultMode)
 	require.NotNil(t, cfg.Sandbox)
 	require.False(t, *cfg.Sandbox.Enabled)
 	require.True(t, *cfg.Sandbox.AutoAllowBashIfSandboxed)

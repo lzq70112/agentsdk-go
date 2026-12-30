@@ -94,6 +94,19 @@ func applyPermissionDenyFromSettings(opts Options, settings *config.Settings) Op
 	return opts
 }
 
+// applyPermissionModeFromSettings 把 settings.Permissions.DefaultMode 提取为
+// 运行期权限模式（票 01）：空串 = 用户未配置，不拦截（向后兼容，见
+// settings_types.go 的 GetDefaultSettings 注释）。
+func applyPermissionModeFromSettings(opts Options, settings *config.Settings) Options {
+	if settings == nil || settings.Permissions == nil {
+		return opts
+	}
+	if mode := strings.TrimSpace(settings.Permissions.DefaultMode); mode != "" {
+		opts.permissionMode = mode
+	}
+	return opts
+}
+
 // projectConfigFromSettings preserves the legacy Config() surface by
 // returning a defensive snapshot of the merged settings. It ensures callers
 // never observe a nil config even if settings loading failed earlier.

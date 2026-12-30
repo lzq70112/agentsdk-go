@@ -302,7 +302,8 @@ func TestSettingsLoader_MissingFiles(t *testing.T) {
 		require.NotNil(t, got.CleanupPeriodDays)
 		require.Equal(t, 30, *got.CleanupPeriodDays)
 		require.True(t, *got.IncludeCoAuthoredBy)
-		require.Equal(t, "askBeforeRunningTools", got.Permissions.DefaultMode)
+		// 票 01：defaultMode 不再合成默认值，运行期拦截只在显式配置时生效。
+		require.Equal(t, "", got.Permissions.DefaultMode)
 		require.False(t, *got.Sandbox.Enabled)
 		require.True(t, *got.Sandbox.AutoAllowBashIfSandboxed)
 	})
@@ -315,7 +316,8 @@ func TestSettingsLoader_MissingFiles(t *testing.T) {
 		got := loadSettings(t, projectRoot, nil)
 		require.Equal(t, "project", got.Model)
 		require.Equal(t, map[string]string{"K": "1"}, got.Env)
-		require.Equal(t, "askBeforeRunningTools", got.Permissions.DefaultMode)
+		// 票 01：defaultMode 不再合成默认值（显式配置才生效）。
+		require.Equal(t, "", got.Permissions.DefaultMode)
 	})
 }
 
@@ -336,14 +338,14 @@ func TestSettingsLoader_InvalidJSON(t *testing.T) {
 		t.Parallel()
 		projectRoot, projectPath, _ := newIsolatedPaths(t)
 		writeSettingsFile(t, projectPath, Settings{
-			Permissions: &PermissionsConfig{DefaultMode: " "}, // overrides default with blank
+			Permissions: &PermissionsConfig{DefaultMode: "invalid"}, // 非法模式仍报错
 		})
 
 		settings := loadSettings(t, projectRoot, nil)
 		err := settings.Validate()
 		require.Error(t, err)
 		require.ErrorContains(t, err, "model is required")
-		require.ErrorContains(t, err, "permissions.defaultMode is required")
+		require.ErrorContains(t, err, "not supported")
 	})
 
 	t.Run("type mismatch", func(t *testing.T) {

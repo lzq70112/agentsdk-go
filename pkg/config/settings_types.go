@@ -169,9 +169,9 @@ func GetDefaultSettings() Settings {
 			SyncThresholdBytes:  &syncThresholdBytes,
 			AsyncThresholdBytes: &asyncThresholdBytes,
 		},
-		Permissions: &PermissionsConfig{
-			DefaultMode: "askBeforeRunningTools",
-		},
+		// DefaultMode 不设合成默认值：运行期权限拦截（票 01）只在用户显式
+		// 配置时生效，合成默认会让所有未配置会话被 askBeforeRunningTools 拦截。
+		Permissions: &PermissionsConfig{},
 		Sandbox: &SandboxConfig{
 			Enabled:                   boolPtr(false),
 			AutoAllowBashIfSandboxed:  boolPtr(true),
