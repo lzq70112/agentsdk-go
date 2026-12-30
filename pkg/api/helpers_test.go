@@ -208,7 +208,7 @@ func TestRegisterToolsUsesDefaultImplementations(t *testing.T) {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
-	expected := []string{"bash", "job_output", "job_stop", "read", "view_image", "write", "edit", "notebookedit", "glob", "grep", "webfetch", "websearch", "skill", "task", "ask_user_question", "enterplanmode", "exitplanmode", "subagent", "subagent_status", "subagent_stop", "subagent_output"}
+	expected := []string{"bash", "job_output", "job_stop", "read", "view_image", "write", "edit", "notebookedit", "glob", "grep", "webfetch", "websearch", "skill", "task", "ask_user_question", "enterplanmode", "exitplanmode", "subagent", "subagent_status", "subagent_stop", "subagent_output", "powershell", "monitor"}
 	if len(tools) != len(expected) {
 		t.Fatalf("expected %d default tools, got %d", len(expected), len(tools))
 	}
@@ -234,15 +234,15 @@ func TestRegisterToolsRespectsEnabledWhitelist(t *testing.T) {
 		t.Fatalf("register tools: %v", err)
 	}
 	tools := registry.List()
-	// bash 特判注册会连带其后台 job 查询/停止工具。
-	if len(tools) != 4 {
-		t.Fatalf("expected 4 tools, got %d", len(tools))
+	// bash 特判注册会连带其后台 job 查询/停止、monitor、powershell 工具。
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
 	}
 	seen := map[string]struct{}{}
 	for _, impl := range tools {
 		seen[strings.ToLower(impl.Name())] = struct{}{}
 	}
-	for _, want := range []string{"bash", "job_output", "job_stop", "grep"} {
+	for _, want := range []string{"bash", "job_output", "job_stop", "grep", "monitor", "powershell"} {
 		if _, ok := seen[want]; !ok {
 			t.Fatalf("missing tool %s", want)
 		}
@@ -294,9 +294,9 @@ func TestRegisterToolsWhitelistCaseInsensitive(t *testing.T) {
 			t.Fatalf("missing tool %s", want)
 		}
 	}
-	// bash 特判注册连带 job_output/job_stop，共 5 个。
-	if len(seen) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(seen))
+	// bash 特判注册连带 job_output/job_stop/monitor/powershell，共 7 个。
+	if len(seen) != 7 {
+		t.Fatalf("expected 7 tools, got %d", len(seen))
 	}
 }
 

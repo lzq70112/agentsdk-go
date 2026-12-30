@@ -751,6 +751,17 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 	if strings.TrimSpace(spec) == "" {
 		return fmt.Errorf("invalid MCP server config: empty spec")
 	}
+	// registry 把 serverID 规范化为 TrimSpace 后存储（registerMCPSession），
+	// 幂等判定与后续 deferred 吸收按同一规范化键比较。
+	serverID := strings.TrimSpace(spec)
+
+	// 幂等：同 serverID 已注册即视为成功。ListMCPServers 内部取 registry 锁，
+	// 此处持 rt.mu 调用安全（无锁序环：registry 不会反向取 rt.mu）。
+	for _, info := range rt.registry.ListMCPServers() {
+		if info.ServerID == serverID {
+			return nil
+		}
+	}
 
 	opts := tool.MCPServerOptions{
 		Headers:       cfg.Headers,
@@ -766,21 +777,43 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 		opts.ToolTimeout = time.Duration(cfg.ToolTimeoutSeconds) * time.Second
 	}
 
-	// 边界语义（票11）：动态注册发生在 deferredToolState 构建之后（New() 时按
-	// 注册表快照生成），此刻 rt.deferred.tools 不含本 server 的工具——wrapper
-	// 的 ShouldDefer 报告生效（ToolSearch 可搜到），但下发过滤不生效（工具仍
-	// 进下发列表，激活定义注入跳过）。deferred 配置的完整生效以重启后 New()
-	// 路径为准；此处的透传保证配置不静默丢失。
-	return rt.registry.RegisterMCPServerWithOptions(ctx, spec, name, opts)
+	if err := rt.registry.RegisterMCPServerWithOptions(ctx, serverID, name, opts); err != nil {
+		return err
+	}
+	// deferred 面联动（票14）：把本 server 新注册的 deferred 工具并入
+	// deferredToolState。此后 availableToolsForSession 对其做下发过滤，
+	// systemPromptForSession 的清单段与 ToolSearch（注册表现读）同步可见。
+	// 非 deferred server 的工具全量下发，无需记账。注册失败时不会走到这里。
+	if cfg.Deferred && rt.deferred != nil {
+		rt.deferred.absorb(rt.registry.MCPServerToolNames(serverID))
+		// tool_search 缺位补挂：New() 时按当时的 deferred 配置判定是否附加
+		// tool_search——宿主无任何 deferred server 时该工具不在注册表，动态
+		// 添加 deferred server 后模型将无发现通道（死工具）。注册表现读语义
+		// 保证补挂后的发现面覆盖后续注册。
+		if _, err := rt.registry.Get(canonicalToolName(toolbuiltin.ToolSearchName)); err != nil {
+			if err := rt.registry.Register(toolbuiltin.NewToolSearchToolFromRegistry(rt.registry)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // RemoveMCPServer disconnects and removes an MCP server by its serverID.
+// 票14 收敛语义：server 的全部工具（含能力面）从注册表移除，会话级 deferred
+// 激活集合中属于本 server 的名字一并清除——重放推导以注册表为准，残留条目
+// 会让 rebuildFromHistory 反复激活已不存在的工具。进行中调用的收敛由
+// registry.RemoveMCPServer 保证：会话句柄关闭后包装器的下次远程调用按
+// 既有的会话关闭错误语义失败返回，不影响其余 server 与会话运行。
 func (rt *Runtime) RemoveMCPServer(serverID string) error {
 	if rt == nil {
 		return fmt.Errorf("runtime is nil")
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	if rt.deferred != nil {
+		rt.deferred.evict(rt.registry.MCPServerToolNames(serverID))
+	}
 	return rt.registry.RemoveMCPServer(serverID)
 }
 

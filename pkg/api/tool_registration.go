@@ -318,7 +318,7 @@ func builtinToolFactories(root string, sandboxDisabled bool, entry EntryPoint, s
 
 func builtinOrder(entry EntryPoint) []string {
 	_ = entry
-	return []string{"bash", "read", "view_image", "write", "edit", "NotebookEdit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "EnterWorktree", "TaskCreate", "subagent", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
+	return []string{"bash", "read", "view_image", "write", "edit", "NotebookEdit", "glob", "grep", "webfetch", "websearch", "skill", "task", toolbuiltin.AskUserQuestionName, "EnterPlanMode", "EnterWorktree", "TaskCreate", "subagent", "monitor", "powershell", toolbuiltin.MemoryReviewToolName, toolbuiltin.MemorySaveToolName}
 }
 
 func filterBuiltinNames(enabled []string, order []string) []string {

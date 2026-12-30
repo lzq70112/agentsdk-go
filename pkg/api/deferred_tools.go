@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,15 @@ type deferredToolState struct {
 	mu       sync.RWMutex
 	tools    map[string]tool.Tool
 	sessions map[string]map[string]struct{}
+	// registry 惰性解析接缝（票14 absorb 用）：非 nil 时按名现读注册表。
+	registry *tool.Registry
+}
+
+func (s *deferredToolState) lookup(name string) (tool.Tool, error) {
+	if s == nil || s.registry == nil {
+		return nil, errors.New("deferred state has no registry")
+	}
+	return s.registry.Get(name)
 }
 
 func newDeferredToolState(registry *tool.Registry) *deferredToolState {
@@ -46,11 +56,19 @@ func newDeferredToolState(registry *tool.Registry) *deferredToolState {
 		tools[key] = impl
 	}
 	if len(tools) == 0 {
-		return nil
+		// 空映射也返回状态（带 registry 接缝，票14）：运行期动态注册的
+		// deferred server 要能 absorb 进来，nil 状态会让 AddMCPServer 的
+		// deferred 面联动静默跳过。
+		return &deferredToolState{
+			tools:    tools,
+			sessions: map[string]map[string]struct{}{},
+			registry: registry,
+		}
 	}
 	return &deferredToolState{
 		tools:    tools,
 		sessions: map[string]map[string]struct{}{},
+		registry: registry,
 	}
 }
 
@@ -100,6 +118,53 @@ func (s *deferredToolState) activate(sessionID string, names []string) []tool.To
 		activated = append(activated, impl)
 	}
 	return activated
+}
+
+// absorb 把运行期动态注册的 deferred 工具并入注册映射（票14）：注册表里
+// ShouldDefer 为真的工具按 canonical 名收录。此后 isDeferred 对它们返回真
+// ——下发过滤、清单段（sortedNames 现读）与激活路径当回合生效。
+func (s *deferredToolState) absorb(names []string) {
+	if s == nil || len(names) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tools == nil {
+		s.tools = map[string]tool.Tool{}
+	}
+	for _, name := range names {
+		key := canonicalToolName(name)
+		if key == "" {
+			continue
+		}
+		if _, ok := s.tools[key]; ok {
+			continue
+		}
+		if impl, err := s.lookup(name); err == nil && impl != nil && tool.ShouldDefer(impl) {
+			s.tools[key] = impl
+		}
+	}
+}
+
+// evict 从注册映射与全部会话激活集合中移除 names（票14）：动态移除 server
+// 后，残留的映射条目会让下发过滤与清单段继续引用已消失的工具，残留的激活
+// 集合条目会让 rebuildFromHistory 反复激活不可执行的工具。幂等，未知名忽略。
+func (s *deferredToolState) evict(names []string) {
+	if s == nil || len(names) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		key := canonicalToolName(name)
+		if key == "" {
+			continue
+		}
+		delete(s.tools, key)
+		for _, active := range s.sessions {
+			delete(active, key)
+		}
+	}
 }
 
 // sortedNames 返回全部 deferred 工具的 "name: description" 行（按 name 稳定
