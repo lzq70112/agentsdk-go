@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/hooks"
@@ -152,6 +153,10 @@ type runtimeToolExecutor struct {
 	// approvals 是内建交互式审批登记表（票 02）：InteractiveToolApproval
 	// 开启且无宿主 Bridge 时非 nil，需审批的调用在其上挂起等待 DecideApproval。
 	approvals *approvalRegistry
+	// approvalDenials 是 Runtime 级审批拒绝累计计数（W1 修复，nil = 直连
+	// Executor 的调用方）：审批被拒/失败/无通道时累加，子 agent 派发链据此
+	// 把「带审批拒绝的正常结束」判定为任务失败。
+	approvalDenials *atomic.Int64
 	// approvalTimeout 是内建审批通道的决议超时（Options.ToolApprovalTimeout
 	// 解析后注入；0 = 未配置，由 effectiveApprovalTimeout 回落默认）。
 	approvalTimeout time.Duration
@@ -235,6 +240,16 @@ func (t *runtimeToolExecutor) recordBatch(calls []model.ToolCall, failed int) {
 	}}); err != nil {
 		runtimeLogger.warnf("[api:toolExec] PostToolBatch hook failed: session=%s err=%v", t.sessionID, err)
 	}
+}
+
+// recordApprovalDenial 累计一次「权限模式审批被拒/失败/无通道」（W1 修复）：
+// 子 agent 派发链在子会话正常结束后读此计数判定任务实际未完成。nil 计数器
+// （直连 Executor 的调用方）跳过，不影响主流程。
+func (t *runtimeToolExecutor) recordApprovalDenial() {
+	if t == nil || t.approvalDenials == nil {
+		return
+	}
+	t.approvalDenials.Add(1)
 }
 
 // emitPermissionDenied 发布权限拒绝事件（票 05；旁路，失败仅记日志）。
@@ -474,15 +489,18 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			approved, err := request()
 			switch {
 			case err != nil:
+				t.recordApprovalDenial()
 				t.emitPermissionDenied(ctx, call, effectiveMode, "approval_failed")
 				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, effectiveMode, err))
 			case approved:
 				// 宿主批准，放行执行。
 			default:
+				t.recordApprovalDenial()
 				t.emitPermissionDenied(ctx, call, effectiveMode, "user_rejected")
 				return deniedCallResult(fmt.Errorf("%w: tool %q rejected by user under permission mode %q", ErrToolUseDenied, call.Name, effectiveMode))
 			}
 		} else {
+			t.recordApprovalDenial()
 			t.emitPermissionDenied(ctx, call, effectiveMode, "mode_hold")
 			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(effectiveMode, call.Name)))
 		}

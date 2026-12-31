@@ -81,6 +81,12 @@ type Runtime struct {
 	// approvals 是内建交互式审批通道的登记表（票 02）：InteractiveToolApproval
 	// 开启时构建，nil = 未启用（审批走 ToolApprovalBridge 或拒绝）。
 	approvals *approvalRegistry
+	// approvalDenials 累计本 Runtime 内「权限模式审批被拒/失败/无通道」次数
+	//（W1 修复）：子 agent 派发链在子会话正常结束后据此判定任务实际未完成，
+	// 把「带审批拒绝的正常结束」上报为失败，防止宿主工作流把失败任务标
+	// success（失败记成功）。跨会话累计不精确无妨——派发链只看差值是否非零
+	// 不够安全时以派发前后快照为准。
+	approvalDenials atomic.Int64
 	// planModes 是会话 → plan 态（票 09）：EnterPlanMode/ExitPlanMode 的
 	// 激活状态与恢复模式。
 	planModes *planModeStates

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lzq70112/agentsdk-go/pkg/config"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
 )
@@ -499,5 +500,75 @@ func TestRunSubagent_RequiresBoundSubagentToolAndValidRequest(t *testing.T) {
 		if _, _, err := rt2.RunSubagent(ctx, req); err == nil {
 			t.Errorf("%s: RunSubagent should reject empty field, got nil error", name)
 		}
+	}
+}
+
+// TestRunSubagent_ApprovalDeniedFailsDispatch 钉住 W1（卡片实测 2026-12-31）：
+// askBeforeRunningTools 模式下子 agent 内工具调用被审批机制拒绝（无审批桥 →
+// mode_hold），子 agent 读到拒绝原因后正常收尾——派发链不能把这种「带拒绝的
+// 正常结束」当成功返回，否则宿主工作流会把失败任务标 success（失败记成功）。
+// RunSubagent 必须返回错误，让工作流引擎落 failed 终态。
+func TestRunSubagent_ApprovalDeniedFailsDispatch(t *testing.T) {
+	ctx := context.Background()
+	mm := &recordingMockModel{responses: []model.Response{
+		// 子 agent 第 1 轮：调用 bash（default 模式写操作需审批，无桥即拒）。
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+		}}}, StopReason: "tool_use"},
+		// 子 agent 第 2 轮：读到拒绝原因后正常收尾（产出文本 = 现场实测的假成功）。
+		{Message: model.Message{Role: "assistant", Content: "任务未能完成：工具调用被审批机制拒绝"}, StopReason: "end_turn"},
+	}}
+	rt := newDispatchTestRuntime(t, Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"subagent", "bash"},
+		SettingsOverrides: &config.Settings{
+			Permissions: &config.PermissionsConfig{DefaultMode: "askBeforeRunningTools"},
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	})
+
+	output, _, err := rt.RunSubagent(ctx, SubagentDispatchRequest{
+		SessionID:   "test-session",
+		Name:        "task-a",
+		Instruction: "跑个命令",
+	})
+	if err == nil {
+		t.Fatalf("RunSubagent must fail when sub-agent hit approval denial, got success with output %q", output)
+	}
+	if !strings.Contains(err.Error(), "审批") {
+		t.Fatalf("error should mention approval denial, got: %v", err)
+	}
+}
+
+// TestRunSubagent_NoDenialStillSucceeds 回归护栏：无审批拒绝的正常派发路径
+// 行为零变化（W1 修复不得误伤正常任务）。
+func TestRunSubagent_NoDenialStillSucceeds(t *testing.T) {
+	ctx := context.Background()
+	mm := &recordingMockModel{responses: []model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+		}}}, StopReason: "tool_use"},
+		{Message: model.Message{Role: "assistant", Content: "子任务完整结论"}, StopReason: "end_turn"},
+	}}
+	rt := newDispatchTestRuntime(t, Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "you are helpful",
+		EnabledBuiltinTools: []string{"subagent", "bash"},
+		AutoCompact:         CompactConfig{Enabled: false},
+	})
+
+	output, _, err := rt.RunSubagent(ctx, SubagentDispatchRequest{
+		SessionID:   "test-session",
+		Name:        "task-ok",
+		Instruction: "跑个命令",
+	})
+	if err != nil {
+		t.Fatalf("normal dispatch should succeed, got error: %v", err)
+	}
+	if output != "子任务完整结论" {
+		t.Fatalf("output = %q", output)
 	}
 }

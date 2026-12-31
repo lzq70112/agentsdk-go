@@ -167,6 +167,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		registry:            rt.registry,
 		approval:            rt.opts.ToolApprovalBridge,
 		approvals:           rt.approvals,
+		approvalDenials:     &rt.approvalDenials,
 		approvalTimeout:     rt.opts.ToolApprovalTimeout,
 		planModes:           rt.planModes,
 		// 票 08：worktree 出入口状态面与宿主建树回调、会话 workdir 覆盖层。

@@ -362,6 +362,13 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 	}
 	defer subRuntime.Close()
 
+	// W1：以子 Runtime 内的审批拒绝计数感知子会话内的审批拒绝——审批拒绝经
+	// deniedCallResult 落 tool result 后回合照常继续，子 agent 读到拒绝原因后
+	// 正常收尾，Run 不返回 error；不在此拦下，宿主工作流会把失败任务标 success
+	//（失败记成功，2026-12-31 卡片实测 W1）。子 Runtime 独立实例，拒绝计数
+	// 只归属本次派发，无并发串扰。
+	denialBefore := subRuntime.approvalDenials.Load()
+
 	// 子代理跟随父会话的推理力度档位与所选模型：两者均经回合 ctx 传递
 	//（runLoop/runAgentWithMiddleware 注入），编程式派发可用 WithTurnReasoningEffort /
 	// WithTurnModelName 显式指定。采样/选模参数不进消息前缀，父子会话的
@@ -373,6 +380,15 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 		ModelName:       TurnModelNameFromContext(subCtx),
 		ToolWhitelist:   subOpts.subagentToolWhitelist,
 	})
+	if err == nil && subRuntime.approvalDenials.Load() > denialBefore {
+		output := ""
+		if res != nil && res.Result != nil {
+			output = strings.TrimSpace(res.Result.Output)
+		}
+		err = fmt.Errorf("子 agent 会话内工具调用被审批机制拒绝，任务未完成（子 agent 自述: %q）", output)
+		runtimeLogger.warnf("[subagent] 子 agent 审批拒绝假成功 main_session=%s sub_session=%s name=%s duration=%s",
+			sessionID, subSessionID, name, time.Since(start))
+	}
 	// 无论成功失败都取一次子会话历史快照：成功用于追问续跑与落盘，失败用于续跑
 	// 与排查。SessionHistory 返回克隆，可安全交给回调与缓存。
 	history, hasHistory := subRuntime.SessionHistory(subSessionID)
