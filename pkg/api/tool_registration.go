@@ -15,6 +15,21 @@ import (
 	toolbuiltin "github.com/lzq70112/agentsdk-go/pkg/tool/builtin"
 )
 
+// additionalDirsFileTools 是消费 additionalDirectories 边界的文件工具清单
+//（票 02，官方 permissions.md Working Directories：Read/Write/Edit 及
+// Glob/Grep；notebookedit/view_image 与 edit/read 同构一并覆盖）。
+var additionalDirsFileTools = []string{"read", "write", "edit", "NotebookEdit", "glob", "grep", "view_image"}
+
+// implPolicy 提取工具实例内置的 FS 策略（实现 SandboxPolicy() 访问器的
+// 工具；未实现或无策略返回 nil）。
+func implPolicy(impl tool.Tool) sandbox.FileSystemPolicy {
+	type policyGetter interface{ SandboxPolicy() sandbox.FileSystemPolicy }
+	if g, ok := impl.(policyGetter); ok {
+		return g.SandboxPolicy()
+	}
+	return nil
+}
+
 func registerTools(registry *tool.Registry, opts Options, settings *config.Settings, skReg *skills.Registry) (*subagentTool, *toolbuiltin.BashTool, error) {
 	entry := effectiveEntryPoint(opts)
 	tools := opts.Tools
@@ -200,6 +215,20 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 		seen[canon] = struct{}{}
 		if err := registry.Register(impl); err != nil {
 			return nil, nil, fmt.Errorf("api: register tool %s: %w", impl.Name(), err)
+		}
+	}
+
+	// 票 02（对齐官方 permissions.md Working Directories）：additionalDirectories
+	// 扩展文件工具的读写边界——注入进每个文件工具内置 FS 策略的放行面（与
+	// 沙箱 Manager 同源的 additionalSandboxPaths 清单）。在注册循环之后执行：
+	// 工具实例此刻才构造完成。
+	for _, dir := range additionalSandboxPaths(settings) {
+		for _, name := range additionalDirsFileTools {
+			impl, err := registry.Get(name)
+			if err != nil || impl == nil {
+				continue
+			}
+			toolbuiltin.AllowWorktreePath(implPolicy(impl), dir)
 		}
 	}
 

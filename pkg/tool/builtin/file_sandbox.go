@@ -40,6 +40,15 @@ func newFileSandboxWithSandbox(root string, policy sandbox.FileSystemPolicy) *fi
 	}
 }
 
+// SandboxPolicy 返回内置 FS 策略（票 02：api 层把 additionalDirectories
+// Allow 进同一策略面，与沙箱 Manager 同源；无策略返回 nil）。
+func (f *fileSandbox) SandboxPolicy() sandbox.FileSystemPolicy {
+	if f == nil {
+		return nil
+	}
+	return f.policy
+}
+
 func (f *fileSandbox) resolvePath(ctx context.Context, raw interface{}) (string, error) {
 	if f == nil {
 		return "", errors.New("file sandbox is not initialised")
