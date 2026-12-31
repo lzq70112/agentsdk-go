@@ -181,7 +181,16 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts.settingsSnapshot = settings
 	opts = applyStreamStallFromSettings(opts, settings)
 	opts = applyPermissionDenyFromSettings(opts, settings)
+	opts = applyPermissionAllowFromSettings(opts, settings)
 	opts = applyPermissionModeFromSettings(opts, settings)
+	// 会话级 allowRules（票 01）：宿主注入的 Tool(specifier) 规则编译进运行
+	// 期 allow 面（与 settings Allow 并列，deny 恒赢）；无法执行的规则告警。
+	if sessionRules, unenforceable := compileAllowRules(opts.SessionAllowRules); len(sessionRules) > 0 || len(unenforceable) > 0 {
+		for _, rule := range unenforceable {
+			runtimeLogger.warnf("session allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
+		}
+		opts.permissionAllow = append(opts.permissionAllow, sessionRules...)
+	}
 
 	mdl, err := resolveModel(ctx, opts)
 	if err != nil {

@@ -1,0 +1,132 @@
+package api
+
+import (
+	"net/url"
+	"strings"
+
+	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
+)
+
+// allowKind 枚举 permissions.allow / 会话 allowRules 规则的四种形态，与
+// denyKind 同构（复用 compileDenyRules 的解析口径做反向判定：命中 = 免审批
+// 放行而非拒绝）。
+type allowKind int
+
+const (
+	allowBare     allowKind = iota // "Bash"：整个工具放行
+	allowPrefix                    // "Bash(git:*)"：命令前缀匹配
+	allowExact                     // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
+	allowWildcard                  // "Bash(docker * ps)"：* 为通配段
+	allowDomain                    // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com）
+)
+
+// allowRule 是一条已编译的 allow 规则。解析口径与 deny 引擎一致（裸工具名 /
+// bash+webfetch selector；其他工具的 selector 规则归 unenforceable 告警），
+// 段匹配复用 pkg/shellmatch（与沙箱白名单同一实现）。
+type allowRule struct {
+	raw     string
+	tool    string // canonical（小写）工具名
+	kind    allowKind
+	pattern shellmatch.Pattern
+}
+
+// compileAllowRules 把 allow 规则字符串编译为可匹配形式，返回无法执行的规则
+// 清单供调用方告警（口径同 compileDenyRules：静默忽略会制造"已配置=已放行"
+// 假象）。
+func compileAllowRules(rules []string) (compiled []allowRule, unenforceable []string) {
+	for _, raw := range rules {
+		rule := strings.TrimSpace(raw)
+		if rule == "" {
+			continue
+		}
+		open := strings.IndexRune(rule, '(')
+		if open < 0 {
+			compiled = append(compiled, allowRule{raw: rule, tool: canonicalToolName(rule), kind: allowBare})
+			continue
+		}
+		if !strings.HasSuffix(rule, ")") || strings.Count(rule, "(") != 1 || strings.Count(rule, ")") != 1 {
+			unenforceable = append(unenforceable, rule)
+			continue
+		}
+		tool := canonicalToolName(rule[:open])
+		target := strings.TrimSpace(rule[open+1 : len(rule)-1])
+		if tool == "" || target == "" {
+			unenforceable = append(unenforceable, rule)
+			continue
+		}
+		if tool == "bash" {
+			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowKindFor(target), pattern: shellmatch.Compile(target)})
+			continue
+		}
+		if tool == "webfetch" && webFetchDenyTargetValid(target) {
+			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowDomain})
+			continue
+		}
+		unenforceable = append(unenforceable, rule)
+	}
+	return compiled, unenforceable
+}
+
+func allowKindFor(target string) allowKind {
+	switch {
+	case strings.HasSuffix(target, ":*"):
+		return allowPrefix
+	case strings.ContainsRune(target, '*'):
+		return allowWildcard
+	default:
+		return allowExact
+	}
+}
+
+// denySelectorTarget 从规则原文提取 selector target（deny 与 allow 规则原文
+// 形态一致："Tool(target)"），webfetch 域名匹配复用 deny 的目标提取。
+func allowSelectorTarget(raw string) string {
+	return denySelectorTarget(raw)
+}
+
+// matchAllow 返回命中的规则原文。语义与 deny 反向（spec 决策 3/20）：
+//   - 裸工具名规则：命中即放行该工具全部调用；
+//   - bash selector 规则：整条命令**所有段**命中才放行（deny 是任一段命中即
+//     拒——"echo ok && curl evil" 不能借 echo 命中 allow 逃逸审批）；复用
+//     shellmatch.Pattern.MatchCommandAll（与沙箱白名单同一全段语义）；
+//   - webfetch 域名规则：URL host 命中即放行。
+func matchAllow(rules []allowRule, toolName string, params map[string]any) (string, bool) {
+	if len(rules) == 0 {
+		return "", false
+	}
+	canon := canonicalToolName(toolName)
+	if canon == "" {
+		return "", false
+	}
+	for _, rule := range rules {
+		if rule.tool != canon {
+			continue
+		}
+		if rule.kind == allowBare {
+			return rule.raw, true
+		}
+		if canon == "webfetch" && rule.kind == allowDomain {
+			rawURL, _ := params["url"].(string)
+			u, err := url.Parse(strings.TrimSpace(rawURL))
+			if err != nil || u == nil || u.Hostname() == "" {
+				continue
+			}
+			if webFetchHostMatches(u.Hostname(), allowSelectorTarget(rule.raw)) {
+				return rule.raw, true
+			}
+			continue
+		}
+		// selector 规则只对 bash 生效；命令取不到时按不匹配处理（仍走审批）。
+		if canon != "bash" {
+			continue
+		}
+		cmd, _ := params["command"].(string)
+		if cmd == "" {
+			continue
+		}
+		if rule.pattern.MatchCommandAll(cmd) {
+			return rule.raw, true
+		}
+	}
+	return "", false
+}

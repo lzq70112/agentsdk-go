@@ -94,6 +94,21 @@ func applyPermissionDenyFromSettings(opts Options, settings *config.Settings) Op
 	return opts
 }
 
+// applyPermissionAllowFromSettings 把 settings.Permissions.Allow 编译进运行时
+// 可执行形式（票 01 缺口补齐：此前运行期只编译 Deny，Allow 零消费）。无法执
+// 行的规则（非 bash/webfetch 工具的 selector、语法畸形）显式告警。
+func applyPermissionAllowFromSettings(opts Options, settings *config.Settings) Options {
+	if settings == nil || settings.Permissions == nil || len(settings.Permissions.Allow) == 0 {
+		return opts
+	}
+	compiled, unenforceable := compileAllowRules(settings.Permissions.Allow)
+	for _, rule := range unenforceable {
+		runtimeLogger.warnf("permissions.allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
+	}
+	opts.permissionAllow = compiled
+	return opts
+}
+
 // applyPermissionModeFromSettings 把 settings.Permissions.DefaultMode 提取为
 // 运行期权限模式（票 01）：空串 = 用户未配置，不拦截（向后兼容，见
 // settings_types.go 的 GetDefaultSettings 注释）。

@@ -105,6 +105,10 @@ type runtimeToolExecutor struct {
 	// deny 是 settings permissions.deny 编译后的规则（nil = 未配置），
 	// 在 hooks 之前评估，命中即拒。
 	deny []denyRule
+	// allowRules 是 settings permissions.allow + 会话 allowRules 编译后的规则
+	//（票 01，nil = 未配置）：deny 之后、沙箱/权限模式之前评估，命中即免审批
+	// 直通；deny 恒赢（deny 评估点在前，allow 不可解除 deny）。
+	allowRules []allowRule
 	// toolGate 是宿主会话工具门卫回调（nil = 未装配）：deny 评估点旁按会话
 	// 身份拒调，命中走 deniedCallResult。
 	toolGate func(sessionID, toolName string) error
@@ -356,6 +360,15 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
+	// allow 规则（票 01）：deny 之后、沙箱/权限模式之前评估——命中即免审批
+	// 直通（绕过 mode 的 needApproval/denyMode 判定与审批桥），不命中走既有
+	// 链路。评估顺序定稿（spec 决策 20）：deny → allow → 沙箱 → mode；
+	// deny 评估点在前，allow 不可解除 deny。
+	allowHit := false
+	if _, hit := matchAllow(t.allowRules, call.Name, call.Arguments); hit {
+		allowHit = true
+	}
+
 	// 会话沙箱策略（长线票子票 B）：deny 之后、mode 之前评估——会话绑定的
 	// environment 资源策略是环境属性而非用户授权，先于权限模式；拒绝走同一
 	// deniedCallResult 通道（hook 副作用同样不触发）。
@@ -419,7 +432,12 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 票 09：会话 plan 态经 effectivePermMode 覆盖配置模式。
 	// 票 09：拒绝文案同用生效模式（写死配置值会把 plan 态拒绝报成原模式）。
 	effectiveMode := t.effectivePermMode()
-	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass {
+	// allow 命中（票 01）时跳过 mode 判定与审批：allow 规则即用户显式授权，
+	// default/acceptReadOnly 档位下命中命令不再转审批/拒绝（spec 决策 20：
+	// 「白名单自动放行」中间档取消，default + allow 规则即等价）。allow 完全
+	// 绕过 mode（含 plan 只读门）是机制最简解，plan×allow 交互语义待用户
+	// 拍板（见票 01 实现笔记「待定问题」）。
+	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass && !allowHit {
 		// 票 12 遗留接线：工具需审批/被权限模式拦下 → Notification 事件
 		//（对照官方 Notification face 的 permission 面语义；旁路，失败仅记日志）。
 		if decision == permissionNeedApproval {

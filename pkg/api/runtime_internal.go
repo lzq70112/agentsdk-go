@@ -155,6 +155,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		deferred:        rt.deferred,
 		questions:       rt.questions,
 		deny:            rt.opts.permissionDeny,
+		allowRules:      rt.opts.permissionAllow,
 		toolGate:        rt.opts.SessionToolGate,
 		sessionSandbox:  rt.opts.SessionSandboxPolicy,
 		skillGate:       rt.opts.SessionSkillGate,

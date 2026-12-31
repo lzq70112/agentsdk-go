@@ -505,6 +505,11 @@ type Options struct {
 	// permissionDeny 是 New() 时从 settings.Permissions.Deny 编译出的 deny
 	// 规则（见 permission_deny.go），由 runtimeToolExecutor 在工具执行前拦截。
 	permissionDeny []denyRule
+	// permissionAllow 是 New() 时从 settings.Permissions.Allow 编译出的 allow
+	// 规则（见 permission_allow.go，票 01 缺口补齐：此前 Allow 只加载不消费）。
+	// 命中即免审批直通，由 runtimeToolExecutor 在 deny 之后、权限模式之前评估
+	//（deny 恒赢）。仅 New() 内部设置，宿主不可见。
+	permissionAllow []allowRule
 	// plugins 是 New() 时 resolvePlugins 的解析结果（手动注入 + 磁盘发现，
 	// 已应用 DisabledPlugins），供 skills/agents/MCP/commands 四路合并消费。
 	plugins []plugin.Plugin
@@ -583,6 +588,13 @@ type Options struct {
 	// 未决议按默认拒绝处理（ErrApprovalTimeout），回合带拒绝原因继续不悬挂。
 	// 0 = 使用 SDK 默认 5 分钟；负值 = 不限时，一直等待决议。
 	ToolApprovalTimeout time.Duration
+
+	// SessionAllowRules 是会话级 allow 规则（票 01，语法与官方
+	// settings.Permissions.Allow 同构的 Tool(specifier)）：宿主按会话解析
+	//（会话 meta、审批卡「始终放行」写入、线程继承快照），每回合装配。
+	// 命中即免审批直通，与 settings Allow 并列评估；deny 恒赢（评估顺序
+	// deny → allow → 沙箱 → mode）。nil = 未配置。
+	SessionAllowRules []string
 
 	// permissionMode 是 New() 时从 settings.Permissions.DefaultMode 提取的
 	// 运行期权限模式（见 permission_mode.go），由 runtimeToolExecutor 在
