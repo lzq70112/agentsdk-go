@@ -58,25 +58,30 @@ func modeRun(t *testing.T, toolName string, args map[string]any, mode string, ex
 
 // TestPermissionModeDefaultHoldsWriteTools default 模式（askBeforeRunningTools）
 // 下写类工具必须被拦（转审批/拒绝），不能像旧版那样仅校验不拦截。只读工具照常直通。
+// 票 05 官方对齐：bash 只读命令集（echo/ls 等）在 default 档直通——官方
+// Manual 档文档明言 "Claude still runs actions that need no approval in
+// Manual mode, such as ... read-only Bash commands"；非只读命令（curl）仍拦。
 func TestPermissionModeDefaultHoldsWriteTools(t *testing.T) {
-	result := modeRun(t, "bash", map[string]any{"command": "echo hi"}, "askBeforeRunningTools", nil)
+	result := modeRun(t, "bash", map[string]any{"command": "curl https://example.com"}, "askBeforeRunningTools", nil)
 	if !strings.Contains(result, "approval") || !strings.Contains(result, "askBeforeRunningTools") {
-		t.Fatalf("default mode should hold bash for approval, got: %s", result)
+		t.Fatalf("default mode should hold non-readonly bash for approval, got: %s", result)
 	}
 
-	// 只读工具直通：read 输出正常落回。
-	read := modeRun(t, "read", map[string]any{"file_path": "README.md"}, "askBeforeRunningTools", nil)
-	if strings.Contains(read, "denied") || strings.Contains(read, "approval") {
-		t.Fatalf("read tool should pass through in default mode, got: %s", read)
+	// 票 05 官方对齐：无害只读 bash 命令在 default 档直通（官方 Manual 档
+	// 文档明言 read-only Bash commands 免审批）。
+	free := modeRun(t, "bash", map[string]any{"command": "ls -la"}, "askBeforeRunningTools", nil)
+	if strings.Contains(free, "denied") || strings.Contains(free, "approval") {
+		t.Fatalf("default mode should pass read-only bash through, got: %s", free)
 	}
 }
 
 // TestPermissionModeAcceptReadOnlyDeniesWrites acceptReadOnly 下写类工具一律拒绝。
-// 这是票 09 plan mode 的等价承载：只读直通、写类全拒。
+// 这是票 09 plan mode 的等价承载：只读直通、写类全拒。票 05：只读 bash 命令
+// （echo）同 read 工具待遇直通，非只读命令（curl）拒。
 func TestPermissionModeAcceptReadOnlyDeniesWrites(t *testing.T) {
-	result := modeRun(t, "bash", map[string]any{"command": "echo hi"}, "acceptReadOnly", nil)
+	result := modeRun(t, "bash", map[string]any{"command": "curl https://example.com"}, "acceptReadOnly", nil)
 	if !strings.Contains(result, "denied") {
-		t.Fatalf("acceptReadOnly should deny bash, got: %s", result)
+		t.Fatalf("acceptReadOnly should deny non-readonly bash, got: %s", result)
 	}
 }
 
@@ -96,9 +101,9 @@ func TestPermissionModeAcceptEditsAllowsEditButHoldsBash(t *testing.T) {
 		t.Fatalf("acceptEdits should let write through, got: %s", write)
 	}
 
-	bash := modeRun(t, "bash", map[string]any{"command": "echo hi"}, "acceptEdits", nil)
+	bash := modeRun(t, "bash", map[string]any{"command": "curl https://example.com"}, "acceptEdits", nil)
 	if !strings.Contains(bash, "approval") {
-		t.Fatalf("acceptEdits should hold bash for approval, got: %s", bash)
+		t.Fatalf("acceptEdits should hold non-readonly bash for approval, got: %s", bash)
 	}
 }
 
@@ -133,7 +138,7 @@ func TestPermissionModeApprovalBridgeApproves(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo approved"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
@@ -163,7 +168,7 @@ func TestPermissionModeApprovalBridgeApproves(t *testing.T) {
 		for _, msg := range call.Messages {
 			if msg.Role == "tool" {
 				for _, tc := range msg.ToolCalls {
-					if strings.Contains(tc.Result, "approved") {
+					if strings.Contains(tc.Result, "Exit code") || !strings.Contains(tc.Result, "rejected") {
 						executed = true
 					}
 				}
@@ -181,7 +186,7 @@ func TestPermissionModeApprovalBridgeRejects(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo nope"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "sleep 0"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "stopped"}, StopReason: "end_turn"},
 	}}
@@ -263,5 +268,71 @@ func TestApplyPermissionModeFromSettings(t *testing.T) {
 	opts = applyPermissionModeFromSettings(Options{}, &config.Settings{Permissions: &config.PermissionsConfig{DefaultMode: "  acceptEdits  "}})
 	if opts.permissionMode != "acceptEdits" {
 		t.Fatalf("explicit mode must be trimmed and injected, got %q", opts.permissionMode)
+	}
+}
+
+// TestPermissionModeReadOnlyBashPassthrough 票 05：官方 permissions.md
+// "Read-only commands"——"A built-in set of read-only Bash commands can run
+// without a prompt"，且 Manual（default）模式文档明言 "Claude still runs
+// actions that need no approval in Manual mode, such as file reads inside
+// your working directories and read-only Bash commands"。各档位行为对齐：
+// 无害只读 bash 命令在 default/acceptEdits/plan/acceptReadOnly 直通。
+func TestPermissionModeReadOnlyBashPassthrough(t *testing.T) {
+	for _, mode := range []string{"askBeforeRunningTools", "acceptEdits"} {
+		result := modeRun(t, "bash", map[string]any{"command": "ls -la"}, mode, nil)
+		if strings.Contains(result, "approval") || strings.Contains(result, "denied") {
+			t.Fatalf("%s should pass read-only bash through, got: %s", mode, result)
+		}
+	}
+	for _, mode := range []string{"plan", "acceptReadOnly"} {
+		result := modeRun(t, "bash", map[string]any{"command": "echo hi"}, mode, nil)
+		if strings.Contains(result, "denied") || strings.Contains(result, "approval") {
+			t.Fatalf("%s should pass read-only bash through, got: %s", mode, result)
+		}
+	}
+}
+
+// TestPermissionModeReadOnlyBashDangerousHeld 票 05：白名单只读命令携带官方
+// 点名的危险形态（find -delete）时不再直通——default/acceptEdits 档转审批；
+// 非只读命令语义不变（default 转审批、plan 拒）。
+func TestPermissionModeReadOnlyBashDangerousHeld(t *testing.T) {
+	for _, mode := range []string{"askBeforeRunningTools", "acceptEdits"} {
+		result := modeRun(t, "bash", map[string]any{"command": "find . -name '*.tmp' -delete"}, mode, nil)
+		if !strings.Contains(result, "approval") {
+			t.Fatalf("%s should hold dangerous read-only bash for approval, got: %s", mode, result)
+		}
+	}
+	result := modeRun(t, "bash", map[string]any{"command": "rm -r build"}, "askBeforeRunningTools", nil)
+	if !strings.Contains(result, "approval") {
+		t.Fatalf("default should hold non-readonly bash, got: %s", result)
+	}
+	result = modeRun(t, "bash", map[string]any{"command": "rm -r build"}, "plan", nil)
+	if !strings.Contains(result, "denied") {
+		t.Fatalf("plan should deny non-readonly bash, got: %s", result)
+	}
+}
+
+// TestModeDecisionForReadOnlyCommand 票 05：单元钉住——bash 命令经
+// ClassifyReadOnly 判只读时，各档行为对齐官方（default/plan 直通）。
+func TestModeDecisionForReadOnlyCommand(t *testing.T) {
+	if got := modeDecisionForCommand(nil, "askBeforeRunningTools", "bash", "ls -la"); got != permissionPass {
+		t.Fatalf("default should pass read-only ls -la, got %v", got)
+	}
+	if got := modeDecisionForCommand(nil, "acceptEdits", "bash", "head src/*.py"); got != permissionPass {
+		t.Fatalf("acceptEdits should pass read-only head, got %v", got)
+	}
+	if got := modeDecisionForCommand(nil, "plan", "bash", "git status"); got != permissionPass {
+		t.Fatalf("plan should pass read-only git status, got %v", got)
+	}
+	// plan/acceptReadOnly 档的既有语义（票 09）为只读门外一律拒——危险形态
+	// 按非只读落 deny，比转审批更严（宁严勿松，语义不变）。
+	if got := modeDecisionForCommand(nil, "plan", "bash", "find . -delete"); got != permissionDenyMode {
+		t.Fatalf("plan should deny dangerous find -delete, got %v", got)
+	}
+	if got := modeDecisionForCommand(nil, "askBeforeRunningTools", "bash", "curl https://example.com"); got != permissionNeedApproval {
+		t.Fatalf("default should hold non-readonly curl, got %v", got)
+	}
+	if got := modeDecisionForCommand(nil, "bypassPermissions", "bash", "make world"); got != permissionPass {
+		t.Fatalf("bypass must pass everything, got %v", got)
 	}
 }

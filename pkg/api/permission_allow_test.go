@@ -102,7 +102,7 @@ func TestSettingsAllowCompiledAtRuntime(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "git status"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "git push origin main"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
@@ -211,7 +211,7 @@ func TestAllowDoesNotBypassPlanReadOnlyGate(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "git status"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "git push origin main"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}

@@ -123,7 +123,7 @@ func TestPlanModeReadOnlyPassAndRejectKeepsPlan(t *testing.T) {
 			ID: "c2", Name: "ExitPlanMode", Arguments: map[string]any{"plan": "p"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "c3", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "c3", Name: "bash", Arguments: map[string]any{"command": "sleep 0"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}, "plan", func(sessionID, toolName string, params map[string]any) (bool, error) {

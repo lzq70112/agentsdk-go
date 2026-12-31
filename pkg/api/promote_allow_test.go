@@ -64,7 +64,7 @@ func runLastBashTurn(t *testing.T, rt *Runtime, sessionID string) string {
 	t.Helper()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
@@ -98,22 +98,22 @@ func TestPromoteAllowTakesEffectNextTurn(t *testing.T) {
 	root := t.TempDir()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
 	rt := newPromoteRuntime(t, mm, root)
 	// 修复前：New 期磁盘 settings.json 无 allow，静态 allowRules 为空；
 	// 回合一：echo 转审批被拒。
-	res := runBashTurn(t, rt, "s-promote-1")
+	res := runLastBashTurn(t, rt, "s-promote-1")
 	if !strings.Contains(res, "approval") {
 		t.Fatalf("allow 未写入时 echo 应转审批，got: %s", res)
 	}
 	// 模拟宿主 promote：写 settings.json（不重启、不 New）。
-	writeProjectSettings(t, root, []string{"Bash(echo:*)"})
+	writeProjectSettings(t, root, []string{"Bash(curl:*)"})
 	// 回合二：同前缀命令应免审批直通（即时生效）。
 	res = runLastBashTurn(t, rt, "s-promote-1")
-	if !strings.Contains(res, "hi") {
+	if strings.Contains(res, "approval") || strings.Contains(res, "denied") {
 		t.Fatalf("promote 写入 allow 后不重启应下一回合直通，got: %s", res)
 	}
 }
@@ -122,10 +122,10 @@ func TestPromoteAllowTakesEffectNextTurn(t *testing.T) {
 // 即时收权——已放行的前缀在文件规则消失后回转审批。
 func TestPromoteRemovedAllowRevokesNextTurn(t *testing.T) {
 	root := t.TempDir()
-	writeProjectSettings(t, root, []string{"Bash(echo:*)"})
+	writeProjectSettings(t, root, []string{"Bash(curl:*)"})
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}

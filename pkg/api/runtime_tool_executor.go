@@ -476,7 +476,7 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		if reason, hit := t.guardPaths.Evaluate(call.Name, call.Arguments); hit {
 			allowHit = false
 			runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q (session=%s reason=%s)", call.Name, t.sessionID, reason)
-			if decision := modeDecisionFor(t.effectivePermMode(), call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionDenyMode {
+			if decision := modeDecisionForCommand(t.registry, t.effectivePermMode(), call.Name, bashCommandArg(call.Arguments)); decision != permissionDenyMode {
 				heldDecision = permissionNeedApproval
 			}
 		}
@@ -542,7 +542,7 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 自动放行」中间档取消）；plan 只读门的直接拒绝（denyMode）不豁免——
 	// 对齐官方：plan 模式只读计划，allow 命中也不放行写操作。
 	effectiveMode := t.effectivePermMode()
-	decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name))
+	decision := modeDecisionForCommand(t.registry, effectiveMode, call.Name, bashCommandArg(call.Arguments))
 	if heldDecision != permissionPass {
 		decision = heldDecision
 	}

@@ -18,7 +18,7 @@ func approvalRun(t *testing.T, sessionID string, decide func(rt *Runtime, info A
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo approved"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
@@ -85,7 +85,7 @@ func TestInteractiveApprovalApproveUnblocksTurn(t *testing.T) {
 	if strings.Contains(result, "denied") || strings.Contains(result, "approval") {
 		t.Fatalf("approved tool should have executed, got: %s", result)
 	}
-	if !strings.Contains(result, "approved") {
+	if !strings.Contains(result, "example.com") && !strings.Contains(result, "Example Domain") {
 		t.Fatalf("bash output missing, got: %s", result)
 	}
 	if info.ID != "" {
@@ -110,7 +110,7 @@ func TestInteractiveApprovalTimeoutDefaultsToDeny(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo late"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.net"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}
@@ -149,7 +149,7 @@ func TestInteractiveApprovalTimeoutDefaultsToDeny(t *testing.T) {
 // TestNoApprovalChannelStillDenies 向后兼容红线：Interactive 与 Bridge 均未
 // 启用时，需审批一律拒绝（票 01 语义），行为与票 02 落地前一致。
 func TestNoApprovalChannelStillDenies(t *testing.T) {
-	result := modeRun(t, "bash", map[string]any{"command": "echo hi"}, "askBeforeRunningTools", nil)
+	result := modeRun(t, "bash", map[string]any{"command": "curl https://example.com"}, "askBeforeRunningTools", nil)
 	if !strings.Contains(result, "approval") {
 		t.Fatalf("no-channel must still deny, got: %s", result)
 	}
@@ -212,7 +212,7 @@ func TestInteractiveApprovalEventEmitted(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo ev"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.org"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}

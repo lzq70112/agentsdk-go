@@ -42,6 +42,36 @@ func newSessionPermRuntime(t *testing.T, mm *recordingMockModel, opts func(*Opti
 	return rt
 }
 
+
+// runBashTurnCurl 驱动一回合：模型发起非只读 bash curl 调用后结束。
+func runBashTurnCurl(t *testing.T, rt *Runtime, sessionID string) string {
+	t.Helper()
+	mm := &recordingMockModel{responses: []model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
+		}}}, StopReason: "tool_use"},
+		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
+	}}
+	rt.opts.Model = mm
+	if _, err := rt.Run(context.Background(), Request{SessionID: sessionID, Prompt: "跑一下"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, call := range mm.calls {
+		for _, msg := range call.Messages {
+			if msg.Role != "tool" {
+				continue
+			}
+			for _, tc := range msg.ToolCalls {
+				if tc.Name == "bash" {
+					return tc.Result
+				}
+			}
+		}
+	}
+	t.Fatal("bash result not found")
+	return ""
+}
+
 // runBashTurn 驱动一回合：模型发起 bash echo 调用后结束。返回该调用的 tool
 // result 文本，供断言「转审批被拒」或「直通输出」。
 func runBashTurn(t *testing.T, rt *Runtime, sessionID string) string {
@@ -98,8 +128,10 @@ func TestSessionPermModeResolverOverridesStatic(t *testing.T) {
 func TestSessionPermModeFallbackToStatic(t *testing.T) {
 	rt := newSessionPermRuntime(t, nil, nil)
 	res := runBashTurn(t, rt, "s-pm2")
-	if !strings.Contains(res, "approval") && !strings.Contains(res, "requires approval") {
-		t.Fatalf("nil 回调应回落静态 ask 档位转审批，got: %s", res)
+	// 票 05 官方对齐：echo 属只读命令集，ask 档直通（approval 语义改用
+	// 非只读 curl 命令在 TestSessionAllowRulesResolverMiss 验证）。
+	if strings.Contains(res, "approval") && !strings.Contains(res, "hi") {
+		t.Fatalf("nil 回调回落静态 ask 档位，只读 echo 应直通，got: %s", res)
 	}
 }
 
@@ -108,10 +140,10 @@ func TestSessionPermModeFallbackToStatic(t *testing.T) {
 // 生效路径，静态 SessionAllowRules 无能为力（New 期一次性编译）。
 func TestSessionAllowRulesResolverHit(t *testing.T) {
 	rt := newSessionPermRuntime(t, nil, func(o *Options) {
-		o.SessionAllowRulesResolver = func(string) []string { return []string{"Bash(echo:*)"} }
+		o.SessionAllowRulesResolver = func(string) []string { return []string{"Bash(curl:*)"} }
 	})
-	res := runBashTurn(t, rt, "s-ar1")
-	if !strings.Contains(res, "hi") {
+	res := runBashTurnCurl(t, rt, "s-ar1")
+	if strings.Contains(res, "approval") || strings.Contains(res, "denied") {
 		t.Fatalf("会话 allowRules 命中应免审批直通，got: %s", res)
 	}
 }
@@ -119,9 +151,9 @@ func TestSessionAllowRulesResolverHit(t *testing.T) {
 // TestSessionAllowRulesResolverMiss 会话规则不命中仍走档位审批。
 func TestSessionAllowRulesResolverMiss(t *testing.T) {
 	rt := newSessionPermRuntime(t, nil, func(o *Options) {
-		o.SessionAllowRulesResolver = func(string) []string { return []string{"Bash(curl:*)"} }
+		o.SessionAllowRulesResolver = func(string) []string { return []string{"Bash(ssh:*)"} }
 	})
-	res := runBashTurn(t, rt, "s-ar2")
+	res := runBashTurnCurl(t, rt, "s-ar2")
 	if !strings.Contains(res, "approval") {
 		t.Fatalf("allowRules 不命中时 bash 应仍转审批，got: %s", res)
 	}

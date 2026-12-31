@@ -84,7 +84,7 @@ func TestWiringPermissionRequestAndDeniedFires(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
 	}}

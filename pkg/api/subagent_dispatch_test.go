@@ -513,7 +513,7 @@ func TestRunSubagent_ApprovalDeniedFailsDispatch(t *testing.T) {
 	mm := &recordingMockModel{responses: []model.Response{
 		// 子 agent 第 1 轮：调用 bash（default 模式写操作需审批，无桥即拒）。
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		// 子 agent 第 2 轮：读到拒绝原因后正常收尾（产出文本 = 现场实测的假成功）。
 		{Message: model.Message{Role: "assistant", Content: "任务未能完成：工具调用被审批机制拒绝"}, StopReason: "end_turn"},
@@ -548,7 +548,7 @@ func TestRunSubagent_NoDenialStillSucceeds(t *testing.T) {
 	ctx := context.Background()
 	mm := &recordingMockModel{responses: []model.Response{
 		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
-			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "echo hi"},
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "curl https://example.com"},
 		}}}, StopReason: "tool_use"},
 		{Message: model.Message{Role: "assistant", Content: "子任务完整结论"}, StopReason: "end_turn"},
 	}}
