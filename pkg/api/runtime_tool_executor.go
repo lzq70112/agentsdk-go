@@ -151,6 +151,11 @@ type runtimeToolExecutor struct {
 	// nil = 未装配）：每回合按当前 sessionID 现解析编译，与静态 allowRules
 	// 合并评估（sessionAllowRulesFor）。
 	sessionAllowRulesFn SessionAllowRulesResolver
+	// settingsAllowReload 是票 06 的回合期 settings.allow 现编译器（nil =
+	// 无 re-loadable 磁盘源，回落纯静态 allowRules）：每回合现读磁盘
+	// settings.json 的 Permissions.Allow 并编译，promote / 删规则不重启、
+	// 下一回合即生效（对齐官方「规则改动即时生效」）。
+	settingsAllowReload *settingsAllowReloader
 	// registry 用于查工具只读元数据（mode 判定的事实源）；直连 Executor 的
 	// 调用方可能为 nil（按非只读从严处理）。
 	registry *tool.Registry

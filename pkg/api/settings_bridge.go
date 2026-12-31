@@ -96,7 +96,9 @@ func applyPermissionDenyFromSettings(opts Options, settings *config.Settings) Op
 
 // applyPermissionAllowFromSettings 把 settings.Permissions.Allow 编译进运行时
 // 可执行形式（票 01 缺口补齐：此前运行期只编译 Deny，Allow 零消费）。无法执
-// 行的规则（非 bash/webfetch 工具的 selector、语法畸形）显式告警。
+// 行的规则（非 bash/webfetch 工具的 selector、语法畸形）显式告警。New 期编译
+// 的静态面只承载非 re-loadable 源（内存 SettingsOverrides 等）；磁盘面由
+// settingsAllowReloader 每回合现读现编译（票 06，见 agent.go New 的接管逻辑）。
 func applyPermissionAllowFromSettings(opts Options, settings *config.Settings) Options {
 	if settings == nil || settings.Permissions == nil || len(settings.Permissions.Allow) == 0 {
 		return opts
@@ -107,6 +109,96 @@ func applyPermissionAllowFromSettings(opts Options, settings *config.Settings) O
 	}
 	opts.permissionAllow = compiled
 	return opts
+}
+
+// settingsAllowReloader 是票 06 的回合期 allow 现编译器：New 期构造，持有
+// re-loadable 的 settings 来源（显式 SettingsPath 文件 + SettingsLoader 分层
+// loader）。executor 每回合经 currentAllowRules 现读现编译，使 promote /
+// settings.json 删规则不重启、下一回合即生效（对齐官方「规则改动即时生效」）。
+// SettingsOverrides 与 EmbedFS 内嵌层是内存/只读态，不参与现读（它们本就只
+// 有 New 期能确定，静态基线已覆盖）。
+type settingsAllowReloader struct {
+	settingsPath string
+	loader       *config.SettingsLoader
+}
+
+// newSettingsAllowReloader 从 Options 提取 re-loadable 来源。分层 loader 与
+// loadSettings 同构造（宿主未注入时用默认 ProjectRoot loader）——普通项目部
+// 署都有 .agents/settings.json 可读面；ProjectRoot 为空且无显式 SettingsPath
+//（纯内存配置的调用方）返回 nil，executor 回落纯静态 allowRules（零行为变化）。
+func newSettingsAllowReloader(opts Options) *settingsAllowReloader {
+	r := &settingsAllowReloader{settingsPath: strings.TrimSpace(opts.SettingsPath)}
+	if strings.TrimSpace(opts.ProjectRoot) != "" || opts.SettingsLoader != nil {
+		loader := opts.SettingsLoader
+		if loader == nil {
+			loader = &config.SettingsLoader{ProjectRoot: opts.ProjectRoot}
+		} else {
+			clone := *loader // loader 可能被宿主复用，不共享指针
+			loader = &clone
+		}
+		loader.FS = opts.fsLayer
+		loader.Verbose = opts.Verbose
+		r.loader = loader
+	}
+	if r.settingsPath == "" && r.loader == nil {
+		return nil
+	}
+	return r
+}
+
+// coversRule 报告规则原文是否来自 re-loadable 磁盘源（票 06）：命中时该规
+// 则由 reloader 回合期现编译接管，New 期不再静态编译（否则磁盘删规则后静
+// 态基线仍放行、收不了权）。内存态（SettingsOverrides）规则不命中、保留静
+// 态编译。
+func (r *settingsAllowReloader) coversRule(rule string) bool {
+	for _, disk := range r.loadDiskAllow() {
+		if disk == rule {
+			return true
+		}
+	}
+	return false
+}
+
+// currentAllowRules 重新加载磁盘 settings 并现编译 Permissions.Allow。加载
+// 失败（文件被删、JSON 坏）只告警并返回空编译面——磁盘不可读时按「无 allow
+// 规则」从严处理（转审批），不做旧快照兜底（stale 放行比漏放行更危险）。
+func (r *settingsAllowReloader) currentAllowRules() (compiled []allowRule, unenforceable []string) {
+	allow := r.loadDiskAllow()
+	if len(allow) == 0 {
+		return nil, nil
+	}
+	compiled, unenforceable = compileAllowRules(allow)
+	for _, rule := range unenforceable {
+		runtimeLogger.warnf("permissions.allow rule %q is not enforced: only bare tool names and Bash/WebFetch/file-path selectors take effect", rule)
+	}
+	return compiled, unenforceable
+}
+
+// loadDiskAllow 汇总 re-loadable 源的 allow 清单：显式 SettingsPath 文件覆盖
+// 分层 loader 结果（与 loadSettings 的 overlay 顺序一致），每回合现读。
+func (r *settingsAllowReloader) loadDiskAllow() []string {
+	var allow []string
+	if r.loader != nil {
+		settings, err := r.loader.Load()
+		if err != nil {
+			runtimeLogger.warnf("permissions.allow turn reload failed: %v (falling back to no disk allow rules)", err)
+			return nil
+		}
+		if settings != nil && settings.Permissions != nil {
+			allow = settings.Permissions.Allow
+		}
+	}
+	if r.settingsPath != "" {
+		overlay, err := loadSettingsFile(r.settingsPath)
+		if err != nil {
+			runtimeLogger.warnf("permissions.allow turn reload failed for settings path %s: %v", r.settingsPath, err)
+			return nil
+		}
+		if overlay != nil && overlay.Permissions != nil {
+			allow = overlay.Permissions.Allow
+		}
+	}
+	return allow
 }
 
 // applyPermissionModeFromSettings 把 settings.Permissions.DefaultMode 提取为

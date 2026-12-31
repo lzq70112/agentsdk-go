@@ -28,16 +28,24 @@ func (t *runtimeToolExecutor) sessionPermModeFor() string {
 
 // sessionAllowRulesFor 解析会话生效 allowRules：静态字段（New 期编译保留
 // 兼容）在前、会话回调现编译在后；回调规则经 compileAllowRules 编译，
-// unenforceable 交由调用方告警（与 agent.go New 期装配同口径）。
+// unenforceable 交由调用方告警（与 agent.go New 期装配同口径）。票 06：
+// settings.allow 的磁盘 re-loadable 面也在此回合期现读现编译（promote /
+// 改 settings.json 即时生效），静态字段只承载内存态（SettingsOverrides/
+// EmbedFS overlay）来源。
 func (t *runtimeToolExecutor) sessionAllowRulesFor() (compiled []allowRule, unenforceable []string) {
 	compiled = t.allowRules
+	if t.settingsAllowReload != nil {
+		diskCompiled, diskUnenf := t.settingsAllowReload.currentAllowRules()
+		compiled = append(compiled, diskCompiled...)
+		unenforceable = append(unenforceable, diskUnenf...)
+	}
 	if t.sessionAllowRulesFn == nil {
-		return compiled, nil
+		return compiled, unenforceable
 	}
 	rules := t.sessionAllowRulesFn(t.sessionID)
 	if len(rules) == 0 {
-		return compiled, nil
+		return compiled, unenforceable
 	}
 	sessionCompiled, unenf := compileAllowRules(rules)
-	return append(compiled, sessionCompiled...), unenf
+	return append(compiled, sessionCompiled...), append(unenforceable, unenf...)
 }

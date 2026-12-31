@@ -165,6 +165,7 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		permMode:            rt.opts.permissionMode,
 		sessionPermMode:     rt.opts.SessionPermMode,
 		sessionAllowRulesFn: rt.opts.SessionAllowRulesResolver,
+		settingsAllowReload: rt.settingsAllowReload,
 		registry:            rt.registry,
 		approval:            rt.opts.ToolApprovalBridge,
 		approvals:           rt.approvals,

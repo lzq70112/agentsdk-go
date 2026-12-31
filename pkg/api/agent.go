@@ -108,6 +108,10 @@ type Runtime struct {
 	// modelSwitches 是会话 → 最近选中模型标识（票 12 遗留接线）：会话内模型
 	// 切换时触发 Pre/PostModelSwitch hooks。
 	modelSwitches *sessionModelSwitches
+	// settingsAllowReload 是票 06 的回合期 settings.allow 现编译器（nil =
+	// 无 re-loadable 磁盘源）：promote / 改 settings.json 不重启、下一回合
+	// 即生效（对齐官方「规则改动即时生效」）。只读共享，无内部可变状态。
+	settingsAllowReload *settingsAllowReloader
 	// checkpoints 是会话 → 快照管理器（票 05）：写类工具落盘前自动快照与
 	// Rewind 的状态面；nil 表示未启用（WithCheckpointStore 未设置）。
 	checkpoints *sessionCheckpointManagers
@@ -190,6 +194,22 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts = applyPermissionDenyFromSettings(opts, settings)
 	opts = applyPermissionAllowFromSettings(opts, settings)
 	opts = applyPermissionModeFromSettings(opts, settings)
+	// 票 06：promote 即时生效——settings.allow 的磁盘 re-loadable 面不再
+	// New 期静态编译进 allowRules（否则删规则收不了权），改为 executor 每
+	// 回合经 settingsAllowReloader 现读现编译，promote / 改 settings.json
+	// 下一回合即生效，无需重启。静态基线只保留内存态（SettingsOverrides /
+	// 显式 SettingsPath 无法区分时以磁盘为准——SettingsPath 文件本身也是
+	// re-loadable 源，由 reloader 接管）。
+	settingsAllowReload := newSettingsAllowReloader(opts)
+	if settingsAllowReload != nil && settings.Permissions != nil {
+		opts.permissionAllow = nil
+		for _, rule := range settings.Permissions.Allow {
+			if !settingsAllowReload.coversRule(rule) {
+				compiled, _ := compileAllowRules([]string{rule})
+				opts.permissionAllow = append(opts.permissionAllow, compiled...)
+			}
+		}
+	}
 	// 会话级 allowRules（票 01）：宿主注入的 Tool(specifier) 规则编译进运行
 	// 期 allow 面（与 settings Allow 并列，deny 恒赢）；无法执行的规则告警。
 	if sessionRules, unenforceable := compileAllowRules(opts.SessionAllowRules); len(sessionRules) > 0 || len(unenforceable) > 0 {
@@ -383,6 +403,9 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		modelSwitches: newSessionModelSwitches(),
 		checkpoints:   checkpoints,
 		assembler:     newContextAssembler(prunes),
+		// 票 06：promote 即时生效——re-loadable 的 settings.allow 回合期现编译
+		// 器；无磁盘 settings 源（纯内存配置）时为 nil，零行为变化。
+		settingsAllowReload: settingsAllowReload,
 	}
 	if subagent != nil {
 		subagent.bindRuntime(rt)
