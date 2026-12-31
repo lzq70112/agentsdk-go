@@ -431,13 +431,12 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// mode 的优先级在这里体现；需审批走 approval 桥（票 02 通道），无桥则拒。
 	// 票 09：会话 plan 态经 effectivePermMode 覆盖配置模式。
 	// 票 09：拒绝文案同用生效模式（写死配置值会把 plan 态拒绝报成原模式）。
+	// allow 命中（票 01，用户拍板）：只免审批——needApproval 判定跳过
+	//（default/acceptEdits 档位下命中命令不再转审批，spec 决策 20「白名单
+	// 自动放行」中间档取消）；plan 只读门的直接拒绝（denyMode）不豁免——
+	// 对齐官方：plan 模式只读计划，allow 命中也不放行写操作。
 	effectiveMode := t.effectivePermMode()
-	// allow 命中（票 01）时跳过 mode 判定与审批：allow 规则即用户显式授权，
-	// default/acceptReadOnly 档位下命中命令不再转审批/拒绝（spec 决策 20：
-	// 「白名单自动放行」中间档取消，default + allow 规则即等价）。allow 完全
-	// 绕过 mode（含 plan 只读门）是机制最简解，plan×allow 交互语义待用户
-	// 拍板（见票 01 实现笔记「待定问题」）。
-	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass && !allowHit {
+	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass && !(decision == permissionNeedApproval && allowHit) {
 		// 票 12 遗留接线：工具需审批/被权限模式拦下 → Notification 事件
 		//（对照官方 Notification face 的 permission 面语义；旁路，失败仅记日志）。
 		if decision == permissionNeedApproval {

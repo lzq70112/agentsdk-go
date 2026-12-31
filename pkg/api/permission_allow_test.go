@@ -199,3 +199,52 @@ func TestDenyWinsOverAllowEndToEnd(t *testing.T) {
 		t.Fatal("deny must win over allow when both match")
 	}
 }
+
+// TestAllowDoesNotBypassPlanReadOnlyGate 用户拍板修正（票 01 续）：allow 只
+// 免审批、不绕 plan 只读门——plan 模式下 allow 命中的写类命令仍被 plan 拒绝
+//（对齐 Claude Code 官方：plan 模式只读计划）。
+func TestAllowDoesNotBypassPlanReadOnlyGate(t *testing.T) {
+	ctx := context.Background()
+	mm := &recordingMockModel{responses: []model.Response{
+		{Message: model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{
+			ID: "call-1", Name: "bash", Arguments: map[string]any{"command": "git status"},
+		}}}, StopReason: "tool_use"},
+		{Message: model.Message{Role: "assistant", Content: "done"}, StopReason: "end_turn"},
+	}}
+	rt, err := New(ctx, Options{
+		ModelFactory:        recordingMockModelFactory{model: mm},
+		ProjectRoot:         t.TempDir(),
+		SystemPrompt:        "main",
+		EnabledBuiltinTools: []string{"bash"},
+		SettingsOverrides: &config.Settings{
+			Permissions: &config.PermissionsConfig{
+				DefaultMode: "plan",
+				Allow:       []string{"Bash(git:*)"},
+			},
+		},
+		AutoCompact: CompactConfig{Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	defer rt.Close()
+	if _, err := rt.Run(ctx, Request{SessionID: "s-plan-allow", Prompt: "查下 git 状态"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	denied := false
+	for _, call := range mm.calls {
+		for _, msg := range call.Messages {
+			if msg.Role != "tool" {
+				continue
+			}
+			for _, tc := range msg.ToolCalls {
+				if tc.Name == "bash" && strings.Contains(tc.Result, "not available in plan mode") {
+					denied = true
+				}
+			}
+		}
+	}
+	if !denied {
+		t.Fatal("allow hit must not bypass the plan read-only gate")
+	}
+}
