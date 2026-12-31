@@ -135,6 +135,14 @@ type runtimeToolExecutor struct {
 	// permMode 是本 runtime 的运行期权限模式（票 01，空串 = 未配置）：
 	// deny 之后、PreToolUse 之前按模式拦截写类工具。
 	permMode string
+	// sessionPermMode 是会话权限档位回调（审批档位票 03 前置，nil = 未装配）：
+	// 非空返回值优先于 permMode（sessionPermModeFor），sub-* 子会话 ID 原样
+	// 透传（宿主负责回退解析父会话策略）。
+	sessionPermMode SessionPermModeResolver
+	// sessionAllowRulesFn 是会话 allowRules 回调（审批档位票 03 前置，
+	// nil = 未装配）：每回合按当前 sessionID 现解析编译，与静态 allowRules
+	// 合并评估（sessionAllowRulesFor）。
+	sessionAllowRulesFn SessionAllowRulesResolver
 	// registry 用于查工具只读元数据（mode 判定的事实源）；直连 Executor 的
 	// 调用方可能为 nil（按非只读从严处理）。
 	registry *tool.Registry
@@ -365,7 +373,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 链路。评估顺序定稿（spec 决策 20）：deny → allow → 沙箱 → mode；
 	// deny 评估点在前，allow 不可解除 deny。
 	allowHit := false
-	if _, hit := matchAllow(t.allowRules, call.Name, call.Arguments); hit {
+	sessionAllow, unenforceableSession := t.sessionAllowRulesFor()
+	for _, rule := range unenforceableSession {
+		runtimeLogger.warnf("session allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
+	}
+	if _, hit := matchAllow(sessionAllow, call.Name, call.Arguments); hit {
 		allowHit = true
 	}
 

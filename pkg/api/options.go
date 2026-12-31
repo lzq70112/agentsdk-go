@@ -596,6 +596,22 @@ type Options struct {
 	// deny → allow → 沙箱 → mode）。nil = 未配置。
 	SessionAllowRules []string
 
+	// SessionPermMode 是会话权限档位回调（审批档位票 03 前置）：宿主按
+	// sessionID 返回该会话的权限模式（官方四档枚举 camelCase 字面值），
+	// effectivePermMode 非空优先、回落静态 permissionMode。单 runtime 多会话
+	// 部署（im-robot）靠它表达「会话 meta 各自不同」；nil 函数或返回空串 =
+	// 未配置（零行为变化）。sub-* 子会话的 ID 原样透传（宿主负责剥前缀回退
+	// 解析父会话策略）。子 runtime 经 BaseOptions 结构体拷贝天然继承。
+	SessionPermMode SessionPermModeResolver
+
+	// SessionAllowRulesResolver 是会话级 allowRules 回调（审批档位票 03
+	// 前置）：宿主按 sessionID 现解析返回规则清单（语法同
+	// SessionAllowRules），executor 每回合按当前会话现编译评估——静态
+	// SessionAllowRules 是 New 期一次性编译，无法表达多会话各自规则（如
+	// 审批卡「始终放行」写入）。与静态字段并存时合并（静态在前、回调在后，
+	// 编译层去重）；nil 函数或返回 nil = 未配置（零行为变化）。
+	SessionAllowRulesResolver SessionAllowRulesResolver
+
 	// permissionMode 是 New() 时从 settings.Permissions.DefaultMode 提取的
 	// 运行期权限模式（见 permission_mode.go），由 runtimeToolExecutor 在
 	// deny 之后、PreToolUse 之前拦截。仅 New() 内部设置，宿主不可见。
