@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 )
 
@@ -144,7 +146,55 @@ func loadJSONFile(path string, filesystem *FS) (*Settings, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
+	s.UnknownKeys = detectUnknownKeys(data)
+	for _, key := range s.UnknownKeys {
+		log.Printf("settings: unknown key %q in %s (ignored)", key, path)
+	}
 	return &s, nil
+}
+
+// detectUnknownKeys 解码到 map[string]json.RawMessage 对比已知键集，返回未知
+// 键（排序去重）。不用 DisallowUnknownFields：它会连嵌套结构与历史合法键一起
+// 拒（spec D2）。$schema 等 "jsonschema" 前缀元键豁免。
+func detectUnknownKeys(data []byte) []string {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	known := knownSettingKeys()
+	var out []string
+	for k := range raw {
+		if strings.HasPrefix(k, "jsonschema") {
+			continue
+		}
+		if _, ok := known[k]; !ok {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// knownSettingKeys 返回 settings.json 顶层已知键集（含历史别名）。嵌套段
+// （permissions/hooks/mcp/sandbox/bashOutput/toolOutput/streamStall/modelSettings）
+// 的内部键由各自 validator 校验，不在本清单。
+func knownSettingKeys() map[string]struct{} {
+	s := Settings{}
+	t := reflect.TypeOf(s)
+	known := make(map[string]struct{}, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if name != "" {
+			known[name] = struct{}{}
+		}
+	}
+	// 附加元键：JSON Schema 声明。
+	known["$schema"] = struct{}{}
+	return known
 }
 
 func applySettingsLayerCandidates(dst *Settings, name string, paths []string, filesystem *FS, verbose bool) error {

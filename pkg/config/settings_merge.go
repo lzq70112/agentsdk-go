@@ -70,6 +70,60 @@ func MergeSettings(lower, higher *Settings) *Settings {
 		result.AWSCredentialExport = higher.AWSCredentialExport
 	}
 	result.StreamStall = mergeStreamStall(lower.StreamStall, higher.StreamStall)
+	// 方案 B 迁移新键（票 T1）：标量取高、列表合并去重、UnknownKeys 合并去重。
+	if higher.GoalMaxTurns != nil {
+		result.GoalMaxTurns = intPtr(*higher.GoalMaxTurns)
+	}
+	if higher.TaskTimeout != "" {
+		result.TaskTimeout = higher.TaskTimeout
+	}
+	if higher.ToolApprovalTimeout != "" {
+		result.ToolApprovalTimeout = higher.ToolApprovalTimeout
+	}
+	if higher.CheckpointStore != nil {
+		result.CheckpointStore = boolPtr(*higher.CheckpointStore)
+	}
+	if higher.TempDir != "" {
+		result.TempDir = higher.TempDir
+	}
+	if higher.TempTtl != "" {
+		result.TempTtl = higher.TempTtl
+	}
+	if higher.MemoryDreaming != nil {
+		result.MemoryDreaming = boolPtr(*higher.MemoryDreaming)
+	}
+	if higher.MemoryDreamHours != nil {
+		result.MemoryDreamHours = intPtr(*higher.MemoryDreamHours)
+	}
+	if higher.ResourceVersionKeep != nil {
+		result.ResourceVersionKeep = intPtr(*higher.ResourceVersionKeep)
+	}
+	if higher.Vision != nil {
+		result.Vision = boolPtr(*higher.Vision)
+	}
+	if higher.PluginsDir != "" {
+		result.PluginsDir = higher.PluginsDir
+	}
+	if higher.HistoryDir != "" {
+		result.HistoryDir = higher.HistoryDir
+	}
+	if higher.SubagentHistoryDir != "" {
+		result.SubagentHistoryDir = higher.SubagentHistoryDir
+	}
+	if higher.MemoryDir != "" {
+		result.MemoryDir = higher.MemoryDir
+	}
+	if higher.MaxSessions != nil {
+		result.MaxSessions = intPtr(*higher.MaxSessions)
+	}
+	if higher.BuiltinToolsMode != "" {
+		result.BuiltinToolsMode = higher.BuiltinToolsMode
+	}
+	result.BuiltinToolsWhitelist = mergeStringSlices(lower.BuiltinToolsWhitelist, higher.BuiltinToolsWhitelist)
+	if higher.ReasoningEffort != "" {
+		result.ReasoningEffort = higher.ReasoningEffort
+	}
+	result.UnknownKeys = mergeStringSlices(lower.UnknownKeys, higher.UnknownKeys)
 	return result
 }
 
@@ -431,6 +485,9 @@ func cloneSettings(src *Settings) *Settings {
 	out.MCP = cloneMCPConfig(src.MCP)
 	out.LegacyMCPServers = mergeStringSlices(nil, src.LegacyMCPServers)
 	out.StreamStall = cloneStreamStall(src.StreamStall)
+	// 方案 B 迁移新键深拷贝（票 T1）。
+	out.BuiltinToolsWhitelist = mergeStringSlices(nil, src.BuiltinToolsWhitelist)
+	out.UnknownKeys = mergeStringSlices(nil, src.UnknownKeys)
 	return &out
 }
 

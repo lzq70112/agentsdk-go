@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 var (
@@ -44,14 +45,85 @@ func ValidateSettings(s *Settings) error {
 	// mcp
 	errs = append(errs, validateMCPConfig(s.MCP, s.LegacyMCPServers)...)
 
-
 	// force login options
 	errs = append(errs, validateForceLoginConfig(s.ForceLoginMethod, s.ForceLoginOrgUUID)...)
+
+	// 方案 B 迁移新键（票 T1）。
+	errs = append(errs, validateBehaviorKeys(s)...)
 
 	if len(errs) == 0 {
 		return nil
 	}
 	return errors.Join(errs...)
+}
+
+// validateBehaviorKeys 校验方案 B 迁移新键：duration 字符串可解析、阈值 >0、
+// 枚举域。错误带键路径（spec 用户故事 7）。
+func validateBehaviorKeys(s *Settings) []error {
+	var errs []error
+
+	if s.GoalMaxTurns != nil && *s.GoalMaxTurns <= 0 {
+		errs = append(errs, fmt.Errorf("goalMaxTurns must be >0, got %d", *s.GoalMaxTurns))
+	}
+	if err := validateDurationKey("taskTimeout", s.TaskTimeout); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateDurationKey("toolApprovalTimeout", s.ToolApprovalTimeout); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateDurationKey("tempTtl", s.TempTtl); err != nil {
+		errs = append(errs, err)
+	}
+	if s.MemoryDreamHours != nil && *s.MemoryDreamHours <= 0 {
+		errs = append(errs, fmt.Errorf("memoryDreamHours must be >0, got %d", *s.MemoryDreamHours))
+	}
+	if s.ResourceVersionKeep != nil && *s.ResourceVersionKeep <= 0 {
+		errs = append(errs, fmt.Errorf("resourceVersionKeep must be >0, got %d", *s.ResourceVersionKeep))
+	}
+	if s.MaxSessions != nil && *s.MaxSessions <= 0 {
+		errs = append(errs, fmt.Errorf("maxSessions must be >0, got %d", *s.MaxSessions))
+	}
+
+	switch s.BuiltinToolsMode {
+	case "", BuiltinToolsModeAll, BuiltinToolsModeWhitelist, BuiltinToolsModeNone:
+		if s.BuiltinToolsMode == BuiltinToolsModeWhitelist && len(s.BuiltinToolsWhitelist) == 0 {
+			errs = append(errs, errors.New("builtinToolsWhitelist must not be empty when builtinToolsMode is \"whitelist\""))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("builtinToolsMode %q is not supported (must be all, whitelist or none)", s.BuiltinToolsMode))
+	}
+	for i, tool := range s.BuiltinToolsWhitelist {
+		if err := validateToolName(tool); err != nil {
+			errs = append(errs, fmt.Errorf("builtinToolsWhitelist[%d]: %w", i, err))
+		}
+	}
+
+	if err := validateReasoningEffort(s.ReasoningEffort); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+// validateDurationKey 校验 duration 字符串键（空值放行=未配置）。
+func validateDurationKey(key, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	if _, err := time.ParseDuration(value); err != nil {
+		return fmt.Errorf("%s %q is not a valid duration (e.g. \"30m\", \"168h\")", key, value)
+	}
+	return nil
+}
+
+// validateReasoningEffort 校验顶级 reasoningEffort 枚举域（空值放行；对齐
+// Anthropic effort 档位）。
+func validateReasoningEffort(effort string) error {
+	switch strings.TrimSpace(effort) {
+	case "", "low", "medium", "high":
+		return nil
+	default:
+		return fmt.Errorf("reasoningEffort %q is not supported (must be low, medium or high)", effort)
+	}
 }
 
 func validatePermissionsConfig(p *PermissionsConfig) []error {

@@ -29,21 +29,76 @@ type Settings struct {
 	// 由例外键机制统一承载，票 12）。
 	AvailableModels []string `json:"availableModels,omitempty"`
 	// modelSettings 是官方例外键：逐模型解析配置，整值取最高层（票 12）。
-	ModelSettings map[string]ModelSettingsConfig `json:"modelSettings,omitempty"`
-	MCP                  *MCPConfig         `json:"mcp,omitempty"`                  // MCP server definitions keyed by name.
-	LegacyMCPServers     []string           `json:"mcpServers,omitempty"`           // Deprecated list format; kept for migration errors.
-	ForceLoginMethod     string             `json:"forceLoginMethod,omitempty"`     // Restrict login to "claudeai" or "console".
-	ForceLoginOrgUUID    string             `json:"forceLoginOrgUUID,omitempty"`    // Org UUID to auto-select during login when set.
-	Sandbox              *SandboxConfig     `json:"sandbox,omitempty"`              // Bash sandbox configuration.
-	BashOutput           *BashOutputConfig  `json:"bashOutput,omitempty"`           // Thresholds for spooling bash output to disk.
-	ToolOutput           *ToolOutputConfig  `json:"toolOutput,omitempty"`           // Thresholds for persisting large tool outputs to disk.
-	AllowedMcpServers    []MCPServerRule    `json:"allowedMcpServers,omitempty"`    // Managed allowlist of user-configurable MCP servers.
-	DeniedMcpServers     []MCPServerRule    `json:"deniedMcpServers,omitempty"`     // Managed denylist of user-configurable MCP servers.
-	AWSAuthRefresh       string             `json:"awsAuthRefresh,omitempty"`       // Script to refresh AWS SSO credentials.
-	AWSCredentialExport  string             `json:"awsCredentialExport,omitempty"`  // Script that prints JSON AWS credentials.
-	RespectGitignore     *bool              `json:"respectGitignore,omitempty"`     // Whether Glob/Grep tools should respect .gitignore patterns.
-	StreamStall          *StreamStallConfig `json:"streamStall,omitempty"`          // Streaming stall detection and fallback behaviour.
+	ModelSettings       map[string]ModelSettingsConfig `json:"modelSettings,omitempty"`
+	MCP                 *MCPConfig                     `json:"mcp,omitempty"`                 // MCP server definitions keyed by name.
+	LegacyMCPServers    []string                       `json:"mcpServers,omitempty"`          // Deprecated list format; kept for migration errors.
+	ForceLoginMethod    string                         `json:"forceLoginMethod,omitempty"`    // Restrict login to "claudeai" or "console".
+	ForceLoginOrgUUID   string                         `json:"forceLoginOrgUUID,omitempty"`   // Org UUID to auto-select during login when set.
+	Sandbox             *SandboxConfig                 `json:"sandbox,omitempty"`             // Bash sandbox configuration.
+	BashOutput          *BashOutputConfig              `json:"bashOutput,omitempty"`          // Thresholds for spooling bash output to disk.
+	ToolOutput          *ToolOutputConfig              `json:"toolOutput,omitempty"`          // Thresholds for persisting large tool outputs to disk.
+	AllowedMcpServers   []MCPServerRule                `json:"allowedMcpServers,omitempty"`   // Managed allowlist of user-configurable MCP servers.
+	DeniedMcpServers    []MCPServerRule                `json:"deniedMcpServers,omitempty"`    // Managed denylist of user-configurable MCP servers.
+	AWSAuthRefresh      string                         `json:"awsAuthRefresh,omitempty"`      // Script to refresh AWS SSO credentials.
+	AWSCredentialExport string                         `json:"awsCredentialExport,omitempty"` // Script that prints JSON AWS credentials.
+	RespectGitignore    *bool                          `json:"respectGitignore,omitempty"`    // Whether Glob/Grep tools should respect .gitignore patterns.
+	StreamStall         *StreamStallConfig             `json:"streamStall,omitempty"`         // Streaming stall detection and fallback behaviour.
+
+	// --- 方案 B 迁移新增行为键（spec 2026-12-31-config-system-migration §D1/D2，票 T1）---
+	// 语义与默认对齐主仓 cmd/im-robot Config 缺省；本票只扩配置面与校验，
+	// 消费接线在 T2（Runtime Options）落地。
+
+	// GoalMaxTurns 是单目标最大轮次上限（默认无上限，主仓缺省不设）。
+	GoalMaxTurns *int `json:"goalMaxTurns,omitempty"`
+	// TaskTimeout 是单任务整体超时（Go duration 字符串，默认 "30m"）。
+	TaskTimeout string `json:"taskTimeout,omitempty"`
+	// ToolApprovalTimeout 是工具审批等待超时（Go duration 字符串，主仓缺省无。
+	ToolApprovalTimeout string `json:"toolApprovalTimeout,omitempty"`
+	// CheckpointStore 开启会话检查点存储（默认关）。
+	CheckpointStore *bool `json:"checkpointStore,omitempty"`
+	// TempDir 是临时文件目录（相对 project root，默认 ".tmp" 由消费方兜底）。
+	TempDir string `json:"tempDir,omitempty"`
+	// TempTtl 是临时文件保留时长（Go duration 字符串，默认 "168h"）。
+	TempTtl string `json:"tempTtl,omitempty"`
+	// MemoryDreaming 开启记忆整理（dreaming）任务（默认关，消费方兜底）。
+	MemoryDreaming *bool `json:"memoryDreaming,omitempty"`
+	// MemoryDreamHours 是记忆整理间隔小时数（默认 6）。
+	MemoryDreamHours *int `json:"memoryDreamHours,omitempty"`
+	// ResourceVersionKeep 是资源版本保留数量（默认 10）。
+	ResourceVersionKeep *int `json:"resourceVersionKeep,omitempty"`
+	// Vision 开启视觉（图片输入）能力（默认关）。
+	Vision *bool `json:"vision,omitempty"`
+	// PluginsDir 是插件目录（相对 project root，默认 ".plugins" 由消费方兜底）。
+	PluginsDir string `json:"pluginsDir,omitempty"`
+	// HistoryDir 是会话历史目录（相对 project root，默认 ".history" 由消费方兜底）。
+	HistoryDir string `json:"historyDir,omitempty"`
+	// SubagentHistoryDir 是子代理历史目录（相对 project root，默认 ".subhistory" 由消费方兜底）。
+	SubagentHistoryDir string `json:"subagentHistoryDir,omitempty"`
+	// MemoryDir 是记忆目录（相对 project root，默认 ".memory" 由消费方兜底）。
+	MemoryDir string `json:"memoryDir,omitempty"`
+	// MaxSessions 是并发会话上限（默认 100）。
+	MaxSessions *int `json:"maxSessions,omitempty"`
+	// BuiltinToolsMode 控制内建工具暴露方式（票 T1 / spec D4，替代旧
+	// agent.enabled_tools 三态）：all=全量（默认）、whitelist=仅
+	// builtinToolsWhitelist、none=不暴露内建工具。自定工具不受控。
+	BuiltinToolsMode string `json:"builtinToolsMode,omitempty"`
+	// BuiltinToolsWhitelist 是 whitelist 模式下的内建工具名单（仅
+	// BuiltinToolsMode=whitelist 时消费）。
+	BuiltinToolsWhitelist []string `json:"builtinToolsWhitelist,omitempty"`
+	// ReasoningEffort 是顶级推理努力档位（低/中/高档位由消费方枚举界定），
+	// 唯一热生效（live）新键：对齐现 reasoning_effort 热更链路。
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	// UnknownKeys 收集 loader 在各层 settings.json 中发现的未知键（排序去重），
+	// 供诊断接口列出，不静默吞掉（spec D2）。由 loader 填充，MergeSettings 保留。
+	UnknownKeys []string `json:"-"`
 }
+
+// 内建工具暴露模式枚举值（BuiltinToolsMode）。
+const (
+	BuiltinToolsModeAll       = "all"
+	BuiltinToolsModeWhitelist = "whitelist"
+	BuiltinToolsModeNone      = "none"
+)
 
 // PermissionsConfig defines per-tool permission rules.
 type PermissionsConfig struct {
@@ -203,6 +258,13 @@ func GetDefaultSettings() Settings {
 		IncludeCoAuthoredBy: boolPtr(true),
 		DisableAllHooks:     boolPtr(false),
 		RespectGitignore:    boolPtr(true),
+		// 方案 B 迁移新键默认值（对齐 cmd/im-robot Config 缺省，票 T1）。
+		TaskTimeout:         "30m",
+		TempTtl:             "168h",
+		MemoryDreamHours:    intPtr(6),
+		ResourceVersionKeep: intPtr(10),
+		MaxSessions:         intPtr(100),
+		BuiltinToolsMode:    BuiltinToolsModeAll,
 		BashOutput: &BashOutputConfig{
 			SyncThresholdBytes:  &syncThresholdBytes,
 			AsyncThresholdBytes: &asyncThresholdBytes,
