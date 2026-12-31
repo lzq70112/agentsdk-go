@@ -395,8 +395,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	for _, rule := range unenforceableSession {
 		runtimeLogger.warnf("session allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
 	}
-	if _, hit := matchAllow(sessionAllow, call.Name, call.Arguments); hit {
+	if rule, hit := matchAllow(sessionAllow, call.Name, call.Arguments); hit {
 		allowHit = true
+		// 审计日志（票 04）：allow 命中直通是免审批放行，落一条含规则原文、
+		// 工具名与会话的常规诊断（printf 走文件 sink，不刷 stderr）。
+		runtimeLogger.printf("[api:toolExec] audit: tool %q allowed by permissions.allow rule %q (session=%s)", call.Name, rule, t.sessionID)
 	}
 
 	// 会话沙箱策略（长线票子票 B）：deny 之后、mode 之前评估——会话绑定的
@@ -466,7 +469,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 自动放行」中间档取消）；plan 只读门的直接拒绝（denyMode）不豁免——
 	// 对齐官方：plan 模式只读计划，allow 命中也不放行写操作。
 	effectiveMode := t.effectivePermMode()
-	if decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionPass && !(decision == permissionNeedApproval && allowHit) {
+	decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name))
+	if decision == permissionPass && effectiveMode == "bypassPermissions" {
+		// 审计日志（票 04）：bypassPermissions 档位恒放行，落一条含档位、
+		// 工具名与会话的常规诊断，便于事后审计该档位下的全部直通。
+		runtimeLogger.printf("[api:toolExec] audit: tool %q passed through under permission mode %q (session=%s)", call.Name, effectiveMode, t.sessionID)
+	}
+	if decision != permissionPass && !(decision == permissionNeedApproval && allowHit) {
 		// 票 12 遗留接线：工具需审批/被权限模式拦下 → Notification 事件
 		//（对照官方 Notification face 的 permission 面语义；旁路，失败仅记日志）。
 		if decision == permissionNeedApproval {
