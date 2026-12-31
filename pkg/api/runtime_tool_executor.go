@@ -433,7 +433,8 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 
 	// deny 规则在 hooks 之前评估：被拒的调用不应再触发 hook 副作用。
-	if rule, hit := matchDeny(t.deny, call.Name, call.Arguments); hit {
+	// 票 03：文件路径规则相对模式锚定沙箱根（t.root）。
+	if rule, hit := matchDeny(t.deny, call.Name, call.Arguments, t.root); hit {
 		return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q", ErrToolUseDenied, rule))
 	}
 
@@ -444,9 +445,9 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	allowHit := false
 	sessionAllow, unenforceableSession := t.sessionAllowRulesFor()
 	for _, rule := range unenforceableSession {
-		runtimeLogger.warnf("session allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
+		runtimeLogger.warnf("session allow rule %q is not enforced: only bare tool names and Bash/WebFetch/file-path selectors take effect", rule)
 	}
-	if rule, hit := matchAllow(sessionAllow, call.Name, call.Arguments); hit {
+	if rule, hit := matchAllow(sessionAllow, call.Name, call.Arguments, t.root); hit {
 		allowHit = true
 		// 审计日志（票 04）：allow 命中直通是免审批放行，落一条含规则原文、
 		// 工具名与会话的常规诊断（printf 走文件 sink，不刷 stderr）。

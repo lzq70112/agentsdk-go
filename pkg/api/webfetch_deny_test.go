@@ -53,7 +53,7 @@ func TestMatchDenyWebFetchDomain(t *testing.T) {
 		{"not a url", false},
 	}
 	for _, tc := range cases {
-		_, hit := matchDeny(rules, "webfetch", map[string]any{"url": tc.url})
+		_, hit := matchDeny(rules, "webfetch", map[string]any{"url": tc.url}, "")
 		if hit != tc.want {
 			t.Errorf("url %q: hit=%v want %v", tc.url, hit, tc.want)
 		}
@@ -62,7 +62,7 @@ func TestMatchDenyWebFetchDomain(t *testing.T) {
 
 func TestMatchDenyWebFetchBareRule(t *testing.T) {
 	rules, _ := compileDenyRules([]string{"webfetch"})
-	_, hit := matchDeny(rules, "webfetch", map[string]any{"url": "https://anything.com"})
+	_, hit := matchDeny(rules, "webfetch", map[string]any{"url": "https://anything.com"}, "")
 	if !hit {
 		t.Fatal("bare webfetch deny should reject any url")
 	}

@@ -57,7 +57,8 @@ func TestBuildEnvironmentSectionGitRepo(t *testing.T) {
 }
 
 // TestBuildEnvironmentSectionDenyRules 四种已编译形态都要渲染原文+说明；
-// unenforceable 规则（非 bash selector、畸形）不得出现——它们不会真拦截。
+// unenforceable 规则（畸形）不得出现——它们不会真拦截。文件路径 deny 规则
+//（票 03）可执行，进清单渲染。
 func TestBuildEnvironmentSectionDenyRules(t *testing.T) {
 	out := buildEnvironmentSection("/proj", "", []string{
 		"Bash(ssh:*)",
@@ -75,13 +76,14 @@ func TestBuildEnvironmentSectionDenyRules(t *testing.T) {
 		"- Bash(docker ps) — 命令与 docker ps 完全一致时拒绝",
 		"- Bash(docker * ps) — 命令匹配 docker * ps（* 为通配段）时拒绝",
 		"- Bash — 该工具一律拒绝",
+		"- Read(secret.md) — 路径匹配 secret.md 时拒绝",
 		"不要尝试",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
 		}
 	}
-	for _, banned := range []string{"Read(secret.md)", "Bash((bad"} {
+	for _, banned := range []string{"Bash((bad"} {
 		if strings.Contains(out, banned) {
 			t.Fatalf("unenforceable rule %q should be omitted: %q", banned, out)
 		}

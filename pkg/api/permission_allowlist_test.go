@@ -126,11 +126,11 @@ func TestMatchDenyAfterAllowlistAllow(t *testing.T) {
 		t.Fatalf("unenforceable: %v", unenforceable)
 	}
 	// deny 命中。
-	if _, hit := matchDeny(compiled, "bash", map[string]any{"command": "dws chat message list --user x"}); !hit {
+	if _, hit := matchDeny(compiled, "bash", map[string]any{"command": "dws chat message list --user x"}, ""); !hit {
 		t.Fatal("deny rule must hit dws chat message list")
 	}
 	// deny 不误伤名单内其他命令。
-	if _, hit := matchDeny(compiled, "bash", map[string]any{"command": "dws todo list"}); hit {
+	if _, hit := matchDeny(compiled, "bash", map[string]any{"command": "dws todo list"}, ""); hit {
 		t.Fatal("deny rule must not hit dws todo list")
 	}
 }

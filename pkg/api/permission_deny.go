@@ -16,17 +16,20 @@ const (
 	denyExact                    // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
 	denyWildcard                 // "Bash(docker * ps)"：* 为通配段
 	denyDomain                   // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com 通配）
+	denyFilePath                 // "Read(.env)"：文件路径模式匹配（票 03，支持 ! 否定/~/**）
 )
 
-// denyRule 是一条已编译的 deny 规则。selector 规则只对 bash 工具生效
-// （匹配 params["command"]），其余工具仅支持裸工具名规则。
+// denyRule 是一条已编译的 deny 规则。selector 规则对 bash（匹配 params["command"]）、
+// webfetch（匹配 params["url"] host）与文件路径工具（票 03，匹配路径参数）生效，
+// 其余工具仅支持裸工具名规则。
 // 段切分/前缀剥离/通配编译等 shell 语义委托给 pkg/shellmatch（与 bash
 // 命令白名单共用同一实现，避免两套匹配器语义漂移）。
 type denyRule struct {
-	raw     string
-	tool    string // canonical（小写）工具名
-	kind    denyKind
-	pattern shellmatch.Pattern
+	raw      string
+	tool     string // canonical（小写）工具名
+	kind     denyKind
+	pattern  shellmatch.Pattern
+	filePath filePathPattern // 票 03：kind=denyFilePath 时有效
 }
 
 // compileDenyRules 把 deny 规则字符串编译为可匹配形式，返回无法执行的规则
@@ -58,9 +61,19 @@ func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []stri
 			continue
 		}
 		// webfetch selector 规则：target 为域名/域名通配（* 段或后缀通配），
-		// 匹配 params["url"] 的 host。其余工具的 selector 规则仍不可执行。
+		// 匹配 params["url"] 的 host。文件路径工具（票 03）的 target 为路径
+		// 模式（! 否定 / ~ 展开 / ** glob）。其余工具的 selector 规则仍不可执行。
 		if tool == "webfetch" && webFetchDenyTargetValid(target) {
 			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyDomain})
+			continue
+		}
+		if isFilePathTool(tool) {
+			pattern, negate, ok := parseFilePathPattern(target)
+			if !ok {
+				unenforceable = append(unenforceable, rule)
+				continue
+			}
+			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyFilePath, filePath: filePathPattern{pattern: pattern, negate: negate}})
 			continue
 		}
 		unenforceable = append(unenforceable, rule)
@@ -114,8 +127,9 @@ func denyKindFor(target string) denyKind {
 }
 
 // matchDeny 返回命中的规则原文。命中即拒：deny 是安全边界，宁可多拒。
-// deny 语义 = 任一段命中即整体拒绝（bashSegmentMatches）。
-func matchDeny(rules []denyRule, toolName string, params map[string]any) (string, bool) {
+// deny 语义 = 任一段命中即整体拒绝（bashSegmentMatches）；文件路径规则（票 03）
+// 为同工具全部模式聚合评估（否定挖除命中）。
+func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir string) (string, bool) {
 	if len(rules) == 0 {
 		return "", false
 	}
@@ -144,15 +158,33 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any) (string
 			continue
 		}
 		// selector 规则只对 bash 生效；命令取不到时按不匹配处理。
-		if canon != "bash" {
-			continue
+		if canon == "bash" {
+			cmd, _ := params["command"].(string)
+			if cmd == "" {
+				continue
+			}
+			if bashSegmentMatches(cmd, rule) {
+				return rule.raw, true
+			}
 		}
-		cmd, _ := params["command"].(string)
-		if cmd == "" {
-			continue
-		}
-		if bashSegmentMatches(cmd, rule) {
-			return rule.raw, true
+	}
+	// 文件路径规则（票 03）：同工具全部模式聚合评估，任一正模式命中且未被
+	// 否定挖除即拒（deny 是安全边界，宁可多拒）。
+	if _, ok := filePathTools[canon]; ok {
+		if path := fileToolCallPath(canon, params); path != "" {
+			var patterns []filePathPattern
+			for _, rule := range rules {
+				if rule.tool == canon && rule.kind == denyFilePath {
+					patterns = append(patterns, rule.filePath)
+				}
+			}
+			if len(patterns) > 0 && filePathMatchesRules(workdir, patterns, path) {
+				for _, rule := range rules {
+					if rule.tool == canon && rule.kind == denyFilePath {
+						return rule.raw, true
+					}
+				}
+			}
 		}
 	}
 	return "", false

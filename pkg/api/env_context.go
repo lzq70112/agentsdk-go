@@ -76,6 +76,8 @@ func denyRuleGloss(rule denyRule) string {
 		return "命令与 " + denySelectorTarget(rule.raw) + " 完全一致时拒绝"
 	case denyWildcard:
 		return "命令匹配 " + denySelectorTarget(rule.raw) + "（* 为通配段）时拒绝"
+	case denyFilePath:
+		return "路径匹配 " + denySelectorTarget(rule.raw) + " 时拒绝"
 	}
 	return ""
 }

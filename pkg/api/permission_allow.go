@@ -18,16 +18,18 @@ const (
 	allowExact                     // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
 	allowWildcard                  // "Bash(docker * ps)"：* 为通配段
 	allowDomain                    // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com）
+	allowFilePath                  // "Edit(src/**)"：文件路径模式匹配（票 03，支持 ! 否定/~/**）
 )
 
 // allowRule 是一条已编译的 allow 规则。解析口径与 deny 引擎一致（裸工具名 /
-// bash+webfetch selector；其他工具的 selector 规则归 unenforceable 告警），
-// 段匹配复用 pkg/shellmatch（与沙箱白名单同一实现）。
+// bash+webfetch+文件路径 selector；其他工具的 selector 规则归 unenforceable 告
+// 警），段匹配复用 pkg/shellmatch（与沙箱白名单同一实现）。
 type allowRule struct {
-	raw     string
-	tool    string // canonical（小写）工具名
-	kind    allowKind
-	pattern shellmatch.Pattern
+	raw      string
+	tool     string // canonical（小写）工具名
+	kind     allowKind
+	pattern  shellmatch.Pattern
+	filePath filePathPattern // 票 03：kind=allowFilePath 时有效
 }
 
 // compileAllowRules 把 allow 规则字符串编译为可匹配形式，返回无法执行的规则
@@ -62,6 +64,18 @@ func compileAllowRules(rules []string) (compiled []allowRule, unenforceable []st
 			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowDomain})
 			continue
 		}
+		// 文件路径 selector（票 03）：Read/Edit/Glob/Grep 等 file-path 工具的
+		// target 为路径模式（! 否定 / ~ 展开 / ** glob）。解析失败仍归
+		// unenforceable 告警。
+		if isFilePathTool(tool) {
+			pattern, negate, ok := parseFilePathPattern(target)
+			if !ok {
+				unenforceable = append(unenforceable, rule)
+				continue
+			}
+			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowFilePath, filePath: filePathPattern{pattern: pattern, negate: negate}})
+			continue
+		}
 		unenforceable = append(unenforceable, rule)
 	}
 	return compiled, unenforceable
@@ -89,8 +103,10 @@ func allowSelectorTarget(raw string) string {
 //   - bash selector 规则：整条命令**所有段**命中才放行（deny 是任一段命中即
 //     拒——"echo ok && curl evil" 不能借 echo 命中 allow 逃逸审批）；复用
 //     shellmatch.Pattern.MatchCommandAll（与沙箱白名单同一全段语义）；
-//   - webfetch 域名规则：URL host 命中即放行。
-func matchAllow(rules []allowRule, toolName string, params map[string]any) (string, bool) {
+//   - webfetch 域名规则：URL host 命中即放行；
+//   - 文件路径规则（票 03）：同工具的全部路径模式聚合评估（否定挖除命中），
+//     相对模式锚定 workdir（= 沙箱根）。
+func matchAllow(rules []allowRule, toolName string, params map[string]any, workdir string) (string, bool) {
 	if len(rules) == 0 {
 		return "", false
 	}
@@ -117,15 +133,33 @@ func matchAllow(rules []allowRule, toolName string, params map[string]any) (stri
 			continue
 		}
 		// selector 规则只对 bash 生效；命令取不到时按不匹配处理（仍走审批）。
-		if canon != "bash" {
-			continue
+		if canon == "bash" {
+			cmd, _ := params["command"].(string)
+			if cmd == "" {
+				continue
+			}
+			if rule.pattern.MatchCommandAll(cmd) {
+				return rule.raw, true
+			}
 		}
-		cmd, _ := params["command"].(string)
-		if cmd == "" {
-			continue
-		}
-		if rule.pattern.MatchCommandAll(cmd) {
-			return rule.raw, true
+	}
+	// 文件路径规则（票 03）：同工具全部模式聚合评估（否定挖除命中），命中
+	// 返回规则原文。deny 优先级不变——matchDeny 在 executor 中先于本函数评估。
+	if _, ok := filePathTools[canon]; ok {
+		if path := fileToolCallPath(canon, params); path != "" {
+			var patterns []filePathPattern
+			for _, rule := range rules {
+				if rule.tool == canon && rule.kind == allowFilePath {
+					patterns = append(patterns, rule.filePath)
+				}
+			}
+			if len(patterns) > 0 && filePathMatchesRules(workdir, patterns, path) {
+				for _, rule := range rules {
+					if rule.tool == canon && rule.kind == allowFilePath {
+						return rule.raw, true
+					}
+				}
+			}
 		}
 	}
 	return "", false

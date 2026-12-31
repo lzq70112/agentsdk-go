@@ -103,7 +103,7 @@ func applyPermissionAllowFromSettings(opts Options, settings *config.Settings) O
 	}
 	compiled, unenforceable := compileAllowRules(settings.Permissions.Allow)
 	for _, rule := range unenforceable {
-		runtimeLogger.warnf("permissions.allow rule %q is not enforced: only bare tool names and Bash/WebFetch selectors take effect", rule)
+		runtimeLogger.warnf("permissions.allow rule %q is not enforced: only bare tool names and Bash/WebFetch/file-path selectors take effect", rule)
 	}
 	opts.permissionAllow = compiled
 	return opts

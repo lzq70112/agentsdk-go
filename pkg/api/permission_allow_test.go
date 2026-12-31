@@ -33,26 +33,30 @@ func TestAllowRuleFourFormsFreeApproval(t *testing.T) {
 		if len(unenforceable) != 0 {
 			t.Fatalf("%s: rule should be enforceable: %v", tc.name, unenforceable)
 		}
-		if _, hit := matchAllow(compiled, tc.tool, map[string]any{"command": tc.cmd, "url": tc.cmd}); hit != tc.free {
+		if _, hit := matchAllow(compiled, tc.tool, map[string]any{"command": tc.cmd, "url": tc.cmd}, ""); hit != tc.free {
 			t.Errorf("%s: rule %q cmd %q hit=%v want %v", tc.name, tc.rule, tc.cmd, hit, tc.free)
 		}
 	}
 }
 
-// TestAllowBareToolName 裸工具名规则免审批该工具；其他工具的 selector 规则归
-// unenforceable（与 deny 同款口径）。
+// TestAllowBareToolName 裸工具名规则免审批该工具；非 bash/webfetch/文件工具
+// 的 selector 规则归 unenforceable（与 deny 同款口径）。Read 路径规则（票 03）
+// 已可执行，编译为 file-path allow 规则。
 func TestAllowBareToolName(t *testing.T) {
 	compiled, unenforceable := compileAllowRules([]string{"Bash", "Read(~/.ssh/**)", "Bash(ssh"})
-	if len(compiled) != 1 || compiled[0].kind != allowBare {
-		t.Fatalf("expected 1 bare rule, got %+v / unenforceable %v", compiled, unenforceable)
+	if len(compiled) != 2 || compiled[0].kind != allowBare {
+		t.Fatalf("expected 2 compiled rules, got %+v / unenforceable %v", compiled, unenforceable)
 	}
-	if len(unenforceable) != 2 {
-		t.Fatalf("selector rules of non-bash/webfetch tools must be unenforceable: %v", unenforceable)
+	if compiled[1].kind != allowFilePath {
+		t.Errorf("Read(~/.ssh/**) should compile as file-path rule, got kind=%d", compiled[1].kind)
 	}
-	if _, hit := matchAllow(compiled, "bash", nil); !hit {
+	if len(unenforceable) != 1 || unenforceable[0] != "Bash(ssh" {
+		t.Fatalf("malformed selector must stay unenforceable: %v", unenforceable)
+	}
+	if _, hit := matchAllow(compiled, "bash", nil, ""); !hit {
 		t.Fatal("bare Bash rule must allow bash tool calls")
 	}
-	if _, hit := matchAllow(compiled, "write", nil); hit {
+	if _, hit := matchAllow(compiled, "write", nil, ""); hit {
 		t.Fatal("bare Bash rule must not allow write tool")
 	}
 }
@@ -65,11 +69,11 @@ func TestAllowWebFetchDomain(t *testing.T) {
 	}
 	hits := []string{"https://api.example.com/v1", "https://www.example.com/"}
 	for _, u := range hits {
-		if _, ok := matchAllow(compiled, "webfetch", map[string]any{"url": u}); !ok {
+		if _, ok := matchAllow(compiled, "webfetch", map[string]any{"url": u}, ""); !ok {
 			t.Errorf("domain rule should allow %q", u)
 		}
 	}
-	if _, ok := matchAllow(compiled, "webfetch", map[string]any{"url": "https://example.org/"}); ok {
+	if _, ok := matchAllow(compiled, "webfetch", map[string]any{"url": "https://example.org/"}, ""); ok {
 		t.Error("domain rule must not allow other hosts")
 	}
 }
@@ -79,15 +83,15 @@ func TestAllowWebFetchDomain(t *testing.T) {
 func TestAllowCompoundCommandRequiresAllSegments(t *testing.T) {
 	compiled, _ := compileAllowRules([]string{"Bash(echo:*)"})
 	// 单段命中：放行。
-	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo hi"}); !ok {
+	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo hi"}, ""); !ok {
 		t.Fatal("single matching segment should allow")
 	}
 	// 复合命令一段命中一段不命中：不放行（echo ok && curl evil 不能借 echo 放行）。
-	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo ok && curl evil"}); ok {
+	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo ok && curl evil"}, ""); ok {
 		t.Fatal("compound command with a non-matching segment must not be allowed")
 	}
 	// 全段命中：放行。
-	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo a && echo b"}); !ok {
+	if _, ok := matchAllow(compiled, "bash", map[string]any{"command": "echo a && echo b"}, ""); !ok {
 		t.Fatal("compound command with all segments matching should allow")
 	}
 }
@@ -142,10 +146,10 @@ func TestDenyWinsOverAllow(t *testing.T) {
 	compiledAllow, _ := compileAllowRules([]string{"Bash(ssh:*)"})
 	compiledDeny, _ := compileDenyRules([]string{"Bash(ssh:*)"})
 	cmd := map[string]any{"command": "ssh host hostname"}
-	if _, hit := matchDeny(compiledDeny, "bash", cmd); !hit {
+	if _, hit := matchDeny(compiledDeny, "bash", cmd, ""); !hit {
 		t.Fatal("deny must hit")
 	}
-	if _, hit := matchAllow(compiledAllow, "bash", cmd); !hit {
+	if _, hit := matchAllow(compiledAllow, "bash", cmd, ""); !hit {
 		t.Fatal("allow must also hit (conflict scenario)")
 	}
 	// executor 评估顺序测试：完整链路走 TestDenyWinsOverAllowEndToEnd。

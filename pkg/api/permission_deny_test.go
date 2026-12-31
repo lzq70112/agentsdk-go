@@ -28,8 +28,8 @@ func TestCompileDenyRulesKinds(t *testing.T) {
 		"Bash(ssh",
 		"",
 	})
-	if len(compiled) != 4 {
-		t.Fatalf("expected 4 compiled rules, got %d: %+v", len(compiled), compiled)
+	if len(compiled) != 5 {
+		t.Fatalf("expected 5 compiled rules, got %d: %+v", len(compiled), compiled)
 	}
 	if compiled[0].kind != denyPrefix || compiled[0].pattern.MatchSegment("ssh h") != true || compiled[0].pattern.MatchSegment("scp h") {
 		t.Errorf("rule 0 should be prefix ssh, got %+v", compiled[0])
@@ -43,9 +43,13 @@ func TestCompileDenyRulesKinds(t *testing.T) {
 	if compiled[3].kind != denyBare || compiled[3].tool != "bash" {
 		t.Errorf("rule 3 should be bare bash, got %+v", compiled[3])
 	}
-	// 非 bash 工具的 selector 与语法畸形项必须显式上报，不能静默吞掉。
-	if len(unenforceable) != 2 || unenforceable[0] != "Read(~/.ssh/**)" || unenforceable[1] != "Bash(ssh" {
-		t.Fatalf("expected [Read(~/.ssh/**) Bash(ssh)] as unenforceable, got %v", unenforceable)
+	// 语法畸形项必须显式上报，不能静默吞掉；Read 路径规则（票 03）已可执行，
+	// 编译为 file-path deny 规则。
+	if compiled[4].kind != denyFilePath || compiled[4].tool != "read" {
+		t.Errorf("rule 4 should compile as file-path read rule, got %+v", compiled[4])
+	}
+	if len(unenforceable) != 1 || unenforceable[0] != "Bash(ssh" {
+		t.Fatalf("expected [Bash(ssh] as unenforceable, got %v", unenforceable)
 	}
 }
 
@@ -68,7 +72,7 @@ func TestMatchDenyBashPrefix(t *testing.T) {
 		`for ip in 1.1.1.1 2.2.2.2; do printf "%s " $ip; MSYS_NO_PATHCONV=1 ssh root@$ip "hostname"; done`,
 	}
 	for _, cmd := range hits {
-		if _, ok := matchDeny(rules, "bash", map[string]any{"command": cmd}); !ok {
+		if _, ok := matchDeny(rules, "bash", map[string]any{"command": cmd}, ""); !ok {
 			t.Errorf("expected deny hit for %q", cmd)
 		}
 	}
@@ -80,7 +84,7 @@ func TestMatchDenyBashPrefix(t *testing.T) {
 		"echo 'run ssh later'",
 	}
 	for _, cmd := range misses {
-		if _, ok := matchDeny(rules, "bash", map[string]any{"command": cmd}); ok {
+		if _, ok := matchDeny(rules, "bash", map[string]any{"command": cmd}, ""); ok {
 			t.Errorf("expected no deny hit for %q", cmd)
 		}
 	}
@@ -89,19 +93,19 @@ func TestMatchDenyBashPrefix(t *testing.T) {
 func TestMatchDenyBashExactAndWildcard(t *testing.T) {
 	exact := mustCompile(t, "Bash(docker ps)")
 	for _, cmd := range []string{"docker ps", "  docker   ps  ", "FOO=1 docker ps"} {
-		if _, ok := matchDeny(exact, "bash", map[string]any{"command": cmd}); !ok {
+		if _, ok := matchDeny(exact, "bash", map[string]any{"command": cmd}, ""); !ok {
 			t.Errorf("exact rule should hit %q", cmd)
 		}
 	}
 	for _, cmd := range []string{"docker ps -a", "docker psx", "echo docker ps"} {
-		if _, ok := matchDeny(exact, "bash", map[string]any{"command": cmd}); ok {
+		if _, ok := matchDeny(exact, "bash", map[string]any{"command": cmd}, ""); ok {
 			t.Errorf("exact rule should not hit %q", cmd)
 		}
 	}
 
 	wild := mustCompile(t, "Bash(docker * rm)")
 	for _, cmd := range []string{"docker run --rm rm", "docker rm"} {
-		_, hit := matchDeny(wild, "bash", map[string]any{"command": cmd})
+		_, hit := matchDeny(wild, "bash", map[string]any{"command": cmd}, "")
 		if want := cmd == "docker run --rm rm"; hit != want {
 			t.Errorf("wildcard rule hit=%v for %q, want %v", hit, cmd, want)
 		}
@@ -110,13 +114,13 @@ func TestMatchDenyBashExactAndWildcard(t *testing.T) {
 
 func TestMatchDenyBareToolRule(t *testing.T) {
 	rules := mustCompile(t, "WebFetch")
-	if _, ok := matchDeny(rules, "WebFetch", nil); !ok {
+	if _, ok := matchDeny(rules, "WebFetch", nil, ""); !ok {
 		t.Error("bare WebFetch rule should deny the WebFetch tool")
 	}
-	if _, ok := matchDeny(rules, "bash", map[string]any{"command": "ssh x"}); ok {
+	if _, ok := matchDeny(rules, "bash", map[string]any{"command": "ssh x"}, ""); ok {
 		t.Error("bare WebFetch rule must not deny bash")
 	}
-	if _, ok := matchDeny(rules, "bash", nil); ok {
+	if _, ok := matchDeny(rules, "bash", nil, ""); ok {
 		t.Error("bare WebFetch rule must not deny bash even with nil params")
 	}
 }
