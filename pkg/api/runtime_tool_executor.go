@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/lzq70112/agentsdk-go/pkg/guard"
 	"github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/model"
@@ -110,6 +112,11 @@ type runtimeToolExecutor struct {
 	//（票 01，nil = 未配置）：deny 之后、沙箱/权限模式之前评估，命中即免审批
 	// 直通；deny 恒赢（deny 评估点在前，allow 不可解除 deny）。
 	allowRules []allowRule
+	// guardPaths 是安全兜底检测器（票 04，pkg/guard，nil = 未装配）：deny/allow
+	// 之后、mode 之前评估——critical-path rm 与 protected paths 命中即强制转
+	// 审批（allowHit 清零，bypassPermissions 不豁免，官方 permission-modes.md
+	// safety check 先于 allow 求值）。
+	guardPaths *guard.Guard
 	// toolGate 是宿主会话工具门卫回调（nil = 未装配）：deny 评估点旁按会话
 	// 身份拒调，命中走 deniedCallResult。
 	toolGate func(sessionID, toolName string) error
@@ -253,6 +260,50 @@ func (t *runtimeToolExecutor) recordApprovalDenial() {
 		return
 	}
 	t.approvalDenials.Add(1)
+}
+
+// fileToolPathArgNames 是文件工具携带目标路径的参数名（票 02）。
+var fileToolPathArgNames = []string{"file_path", "notebook_path", "path"}
+
+// allowApprovedPath 把被批准调用的目标路径 Allow 进目标工具内置 FS 策略
+//（票 02）：审批通过即该路径进入工具读写边界——否则批准后工具层仍按
+// "path denied" 拒绝，审批通道形同虚设。路径取父目录（目录放行覆盖后续
+// 同目录访问）；工具无 FS 策略或路径为空时零操作。
+func (t *runtimeToolExecutor) allowApprovedPath(call model.ToolCall) {
+	if t == nil || t.executor == nil || t.executor.Registry() == nil {
+		return
+	}
+	impl, err := t.executor.Registry().Get(call.Name)
+	if err != nil || impl == nil {
+		return
+	}
+	type policyGetter interface{ SandboxPolicy() sandbox.FileSystemPolicy }
+	g, ok := impl.(policyGetter)
+	if !ok {
+		return
+	}
+	policy := g.SandboxPolicy()
+	if policy == nil {
+		return
+	}
+	for _, key := range fileToolPathArgNames {
+		raw, _ := call.Arguments[key].(string)
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		candidate := raw
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(t.root, candidate)
+		}
+		dir := filepath.Dir(filepath.Clean(candidate))
+		type allower interface{ Allow(string) }
+		if a, ok := policy.(allower); ok {
+			a.Allow(dir)
+			runtimeLogger.printf("[api:toolExec] audit: approved path %q allowed into tool %q fs policy (session=%s)", dir, call.Name, t.sessionID)
+		}
+		return
+	}
 }
 
 // emitPermissionDenied 发布权限拒绝事件（票 05；旁路，失败仅记日志）。
@@ -409,6 +460,22 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return deniedCallResult(sbErr)
 	}
 
+	// 安全兜底（票 04）：deny/allow 之后、mode 之前评估——critical-path rm 与
+	// protected paths 命中即强制转审批。allowHit 在此清零（官方：safety check
+	// 先于 allow 求值，allow rule 不预批）；bypassPermissions 的 mode 直通也
+	// 不豁免（强制 permissionNeedApproval）；plan 只读门的 denyMode 恒更严，
+	// 保持原判定不放宽。
+	heldDecision := permissionPass
+	if t.guardPaths != nil {
+		if reason, hit := t.guardPaths.Evaluate(call.Name, call.Arguments); hit {
+			allowHit = false
+			runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q (session=%s reason=%s)", call.Name, t.sessionID, reason)
+			if decision := modeDecisionFor(t.effectivePermMode(), call.Name, metadataReadOnly(t.registry, call.Name)); decision != permissionDenyMode {
+				heldDecision = permissionNeedApproval
+			}
+		}
+	}
+
 	// 会话环境白名单落地（长线票子票 B 遗留补接）：会话沙箱策略的
 	// ChildEnvAllowlist 段按会话落到 bash 实例的 per-session 覆盖（nil 段
 	// 清覆盖回落全局名单）；策略未绑定会话恒清覆盖，零行为变化。
@@ -470,6 +537,9 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 对齐官方：plan 模式只读计划，allow 命中也不放行写操作。
 	effectiveMode := t.effectivePermMode()
 	decision := modeDecisionFor(effectiveMode, call.Name, metadataReadOnly(t.registry, call.Name))
+	if heldDecision != permissionPass {
+		decision = heldDecision
+	}
 	if decision == permissionPass && effectiveMode == "bypassPermissions" {
 		// 审计日志（票 04）：bypassPermissions 档位恒放行，落一条含档位、
 		// 工具名与会话的常规诊断，便于事后审计该档位下的全部直通。
@@ -505,7 +575,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 				t.emitPermissionDenied(ctx, call, effectiveMode, "approval_failed")
 				return deniedCallResult(fmt.Errorf("%w: approval failed for %q under mode %q: %v", ErrToolUseDenied, call.Name, effectiveMode, err))
 			case approved:
-				// 宿主批准，放行执行。
+				// 宿主批准，放行执行。票 02：界外路径被批准后把目标 Allow
+				// 进工具内置 FS 策略——否则批准后工具层仍会 "path denied"
+				// 二次拦截，审批通道形同虚设（对齐官方：审批即该路径的
+				// Working Directory 扩张）。
+				t.allowApprovedPath(call)
 			default:
 				t.recordApprovalDenial()
 				t.emitPermissionDenied(ctx, call, effectiveMode, "user_rejected")

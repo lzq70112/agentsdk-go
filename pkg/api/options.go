@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
+	"github.com/lzq70112/agentsdk-go/pkg/guard"
 	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/middleware"
@@ -383,13 +384,13 @@ type Options struct {
 	// SubagentHistoryLoader 仍可从落盘快照回落加载续跑，追问能力不受损。
 	// <=0 回落默认值 defaultSubSessionCacheSize；显式需要无上限时设一个
 	// 足够大的正数。
-	SubSessionCacheSize   int
-	AsyncTaskRetainLimit  int
-	HistoryLoader         func(sessionID string) ([]message.Message, error) // restores persisted session history
-	Tools                 []tool.Tool
-	EnabledBuiltinTools   []string
-	DisallowedTools       []string
-	CustomTools           []tool.Tool
+	SubSessionCacheSize  int
+	AsyncTaskRetainLimit int
+	HistoryLoader        func(sessionID string) ([]message.Message, error) // restores persisted session history
+	Tools                []tool.Tool
+	EnabledBuiltinTools  []string
+	DisallowedTools      []string
+	CustomTools          []tool.Tool
 	// ToolFilter 在每轮模型调用前按回合上下文过滤下发给模型的工具定义：
 	// 入参是运行回合的 ctx 与本轮已组装的工具定义，返回值即模型实际可见的
 	// 列表（返回入参切片表示不过滤）。典型用途：按回合身份隐藏渠道专属
@@ -517,6 +518,11 @@ type Options struct {
 	// 命中即免审批直通，由 runtimeToolExecutor 在 deny 之后、权限模式之前评估
 	//（deny 恒赢）。仅 New() 内部设置，宿主不可见。
 	permissionAllow []allowRule
+	// guardPaths 是 New() 时构造的安全兜底检测器（票 04，pkg/guard）：critical
+	// path rm/rmdir 与 protected paths 判定，任何权限模式（含 bypassPermissions）
+	// 下命中即转审批，allow 规则与 hook 均不可豁免（safety check 先于 allow 求值，
+	// 对齐官方 permission-modes.md）。仅 New() 内部设置，宿主不可见。
+	guardPaths *guard.Guard
 	// plugins 是 New() 时 resolvePlugins 的解析结果（手动注入 + 磁盘发现，
 	// 已应用 DisabledPlugins），供 skills/agents/MCP/commands 四路合并消费。
 	plugins []plugin.Plugin

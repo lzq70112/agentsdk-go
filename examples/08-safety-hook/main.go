@@ -39,7 +39,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) is required")
 	}
 
-	command := "rm -rf /"
+	// 票 04 安全兜底（pkg/guard）落地后，rm -rf / 属 critical path，即使
+	// DisableSafetyHook 也在 guard 层转审批/拒绝——演示 hook 开关差异改用
+	// guard 不覆盖、safety hook 禁断的 mkfs。
+	command := "mkfs.ext4 /dev/sda1"
 
 	blockedOut, blockedToolRuns, err := runOnce(ctx, false, command)
 	if err != nil {

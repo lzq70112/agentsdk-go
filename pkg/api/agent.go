@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
+	"github.com/lzq70112/agentsdk-go/pkg/guard"
 	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
 	"github.com/lzq70112/agentsdk-go/pkg/plugin"
@@ -213,6 +214,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts.plugins = plugins
 
 	sbox, sbRoot := buildSandboxManager(opts, settings)
+	// 安全兜底检测器（票 04）：工作目录取沙箱根（=sbRoot），additionalDirectories
+	// 与官方一致纳入 critical 面。nil 判定在 executor 内短路（直连 Executor 的
+	// 调用方与旧测试零影响）。
+	var additionalDirs []string
+	if settings.Permissions != nil {
+		additionalDirs = settings.Permissions.AdditionalDirectories
+	}
+	opts.guardPaths = guard.New(sbRoot, additionalDirs)
 	// deny 清单用 settings 原文（非 opts.permissionDeny 编译态）：编译态丢掉了
 	// 规则原始拼写，环境段要给模型看的是与 settings.json 一字不差的生效清单。
 	var denyRules []string
