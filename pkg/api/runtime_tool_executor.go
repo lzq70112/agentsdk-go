@@ -195,7 +195,10 @@ func (t *runtimeToolExecutor) requestApproval(ctx context.Context, toolName stri
 	if t.approvals != nil {
 		// ExitPlanMode 的审批事件 reason 体现 plan 语义：报配置默认模式
 		// 会把计划审批误显为普通模式审批（TC-0905）。
-		reason := fmt.Sprintf("权限模式 %q 要求审批", t.permMode)
+		// reason 报会话生效档位（effectivePermMode 口径）：会话档位经
+		// SessionPermModeResolver 生效时静态 t.permMode 与实际判定值不一致，
+		// 审批卡会显示错误模式名（票 11 E2E tc-reason）。
+		reason := fmt.Sprintf("权限模式 %q 要求审批", t.effectivePermMode())
 		if toolName == ExitPlanModeToolName {
 			reason = "plan 模式计划待批准"
 		}
