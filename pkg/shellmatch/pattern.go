@@ -39,6 +39,17 @@ func Compile(raw string) Pattern {
 	case strings.HasSuffix(target, ":*"):
 		return Pattern{raw: raw, mode: ModePrefix, prefix: Fold(strings.TrimSpace(strings.TrimSuffix(target, ":*")))}
 	case strings.ContainsRune(target, '*'):
+		// 尾通配（"npm test *"）官方语义为零或多个参数：Bash(npm test *) 应命中
+		// 剥壳后的 "timeout 30 npm test" → "npm test"（票 01 Wrappers）。
+		// 中间通配（"docker * ps"）保持跨词非空语义不变。
+		if strings.HasSuffix(target, " *") {
+			pattern := "^" + regexp.QuoteMeta(Fold(Normalize(strings.TrimSuffix(target, " *")))) + "( .*)?$"
+			p := Pattern{raw: raw, mode: ModeWildcard}
+			if re, err := regexp.Compile(pattern); err == nil {
+				p.re = re
+			}
+			return p
+		}
 		pattern := "^" + regexp.QuoteMeta(Fold(Normalize(target))) + "$"
 		pattern = strings.ReplaceAll(pattern, `\*`, ".*")
 		p := Pattern{raw: raw, mode: ModeWildcard}
@@ -61,7 +72,7 @@ func (p Pattern) MatchSegment(seg string) bool {
 	if hasIndirectInSegment(seg) {
 		return false
 	}
-	seg = Fold(Normalize(StripEnvPrefixes(seg)))
+	seg = Fold(Normalize(StripWrappers(StripEnvPrefixes(seg))))
 	if seg == "" {
 		return false
 	}
@@ -103,7 +114,7 @@ func (p Pattern) MatchCommandAll(cmd string) bool {
 // matchSegmentNormalized 与 MatchSegment 相同但不含间接执行检查
 // （整条命令级已查过）。
 func (p Pattern) matchSegmentNormalized(seg string) bool {
-	seg = Fold(Normalize(StripEnvPrefixes(seg)))
+	seg = Fold(Normalize(StripWrappers(StripEnvPrefixes(seg))))
 	if seg == "" {
 		return true
 	}
