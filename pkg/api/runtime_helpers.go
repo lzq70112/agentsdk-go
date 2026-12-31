@@ -490,7 +490,7 @@ func (s *historyStore) Get(id string) (*message.History, error) {
 	onEvict := s.onEvict
 	evicted := ""
 	if len(s.data) > s.maxSize {
-		evicted = s.evictOldest()
+		evicted = s.evictOldestExcept(id)
 	}
 	s.mu.Unlock()
 	if evicted != "" {
@@ -535,7 +535,15 @@ func (s *historyStore) Snapshot(id string) ([]message.Message, bool) {
 	return hist.All(), true
 }
 
+// evictOldest 淘汰最久未用条目；keep 非空时跳过该条目（刚写入/刚恢复的会话
+// 不在同一锁窗口内被秒杀淘汰——内存治理 qa-2026-12-31 实测：恢复旧会话触发
+// 容量淘汰，lastUsed 同刻度平局时刚恢复者反被逐出，缓存命中率归零且 loader
+// 每次访问重复加载）。
 func (s *historyStore) evictOldest() string {
+	return s.evictOldestExcept("")
+}
+
+func (s *historyStore) evictOldestExcept(keep string) string {
 	if len(s.data) <= s.maxSize {
 		return ""
 	}
@@ -543,7 +551,15 @@ func (s *historyStore) evictOldest() string {
 	var oldestTime time.Time
 	first := true
 	for id, ts := range s.lastUsed {
-		if first || ts.Before(oldestTime) {
+		if id == keep {
+			continue
+		}
+		// 平局确定性（内存治理 qa-2026-12-31）：Windows 计时粒度内连续写入的
+		// 会话 lastUsed 相等，纯 Before 严格比较时淘汰目标随 map 迭代序漂移
+		//（实测 flaky：同刻度两会话超限，有时淘汰新写入者）。刻度相等时取
+		// id 字典序较小者为"最旧"，淘汰目标确定；被淘汰会话经宿主
+		// HistoryLoader 可从磁盘恢复，正确性不受影响。
+		if first || ts.Before(oldestTime) || (ts.Equal(oldestTime) && id < oldestKey) {
 			oldestKey = id
 			oldestTime = ts
 			first = false

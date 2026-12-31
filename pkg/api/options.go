@@ -378,11 +378,18 @@ type Options struct {
 	StreamStall            StreamStallConfig
 	MaxSessions            int
 	MaxConcurrentSubagents int
-	HistoryLoader          func(sessionID string) ([]message.Message, error) // restores persisted session history
-	Tools                  []tool.Tool
-	EnabledBuiltinTools    []string
-	DisallowedTools        []string
-	CustomTools            []tool.Tool
+	// SubSessionCacheSize 是可追问子会话历史缓存的条数上限（内存治理
+	// qa-2026-12-31）：超限按 LRU 淘汰最旧条目；被淘汰的子会话若宿主配置了
+	// SubagentHistoryLoader 仍可从落盘快照回落加载续跑，追问能力不受损。
+	// <=0 回落默认值 defaultSubSessionCacheSize；显式需要无上限时设一个
+	// 足够大的正数。
+	SubSessionCacheSize   int
+	AsyncTaskRetainLimit  int
+	HistoryLoader         func(sessionID string) ([]message.Message, error) // restores persisted session history
+	Tools                 []tool.Tool
+	EnabledBuiltinTools   []string
+	DisallowedTools       []string
+	CustomTools           []tool.Tool
 	// ToolFilter 在每轮模型调用前按回合上下文过滤下发给模型的工具定义：
 	// 入参是运行回合的 ctx 与本轮已组装的工具定义，返回值即模型实际可见的
 	// 列表（返回入参切片表示不过滤）。典型用途：按回合身份隐藏渠道专属

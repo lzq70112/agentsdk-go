@@ -19,6 +19,33 @@ const subagentToolName = "subagent"
 // defaultSubagentMaxConcurrent 是内置 subagent tool 后台任务的默认并发上限。
 const defaultSubagentMaxConcurrent = 3
 
+// defaultSubSessionCacheSize 是可追问子会话历史缓存的默认条数上限（内存治理
+// qa-2026-12-31）：子会话历史整段驻留内存，不设上限时长寿命进程线性增长。
+// 淘汰安全：被淘汰的子会话经宿主 SubagentHistoryLoader 从落盘快照回落加载。
+const defaultSubSessionCacheSize = 200
+
+// defaultAsyncTaskRetainLimit 是后台任务终态记录（含 output 全文）的默认保留
+// 条数（内存治理 qa-2026-12-31）。在途任务永不淘汰；仅超限的旧终态按结束时间
+// 淘汰。subagent_status/subagent_stop 的查询/停止在终态淘汰后按"找不到"拒绝。
+const defaultAsyncTaskRetainLimit = 100
+
+// subSessionCacheLimit 解析子会话缓存上限：优先取 Options.SubSessionCacheSize，
+// 未设置（<=0）时回落默认值。
+func subSessionCacheLimit(opts Options) int {
+	if opts.SubSessionCacheSize > 0 {
+		return opts.SubSessionCacheSize
+	}
+	return defaultSubSessionCacheSize
+}
+
+// asyncTaskRetainLimit 解析终态任务保留上限：未设置（<=0）时回落默认值。
+func asyncTaskRetainLimit(opts Options) int {
+	if opts.AsyncTaskRetainLimit > 0 {
+		return opts.AsyncTaskRetainLimit
+	}
+	return defaultAsyncTaskRetainLimit
+}
+
 // subagentConcurrencyLimit 解析后台任务并发上限：优先取 Options.MaxConcurrentSubagents，
 // 未设置（<=0）时回落到默认值。上限只约束后台任务；同步派发由 run loop 天然串行。
 func subagentConcurrencyLimit(opts Options) int {
@@ -755,6 +782,9 @@ func (t *subagentTool) loadSubSessionFromDisk(mainSessionID, subSessionID string
 
 // storeSubSession 缓存子会话的历史快照与类型配置。条目发布后不再修改，
 // 同一标识的再次存储以新条目整体替换旧条目，读取方无需额外同步。
+// 缓存有 LRU 上限（Options.SubSessionCacheSize，默认 defaultSubSessionCacheSize）：
+// 超限淘汰最久写入的条目——条目按写入序排队，被淘汰的子会话经宿主
+// SubagentHistoryLoader 回落加载（内存治理 qa-2026-12-31）。
 func (t *subagentTool) storeSubSession(subSessionID string, agentType AgentType, history []message.Message) {
 	if t == nil || subSessionID == "" {
 		return
@@ -768,6 +798,24 @@ func (t *subagentTool) storeSubSession(subSessionID string, agentType AgentType,
 		History:   history,
 		AgentType: agentType,
 		TypeName:  agentType.Name,
+	}
+	t.evictSubSessionsLocked()
+}
+
+// evictSubSessionsLocked 按写入序淘汰最旧条目至上限以内（调用方持有 subMu）。
+func (t *subagentTool) evictSubSessionsLocked() {
+	limit := subSessionCacheLimit(t.opts)
+	for len(t.subSessions) > limit {
+		oldest := ""
+		for id := range t.subSessions {
+			if oldest == "" || id < oldest {
+				oldest = id
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(t.subSessions, oldest)
 	}
 }
 

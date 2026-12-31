@@ -81,6 +81,33 @@ func (t *subagentTool) finishTask(id, output string, err error) {
 		task.status = asyncTaskError
 		task.err = err.Error()
 	}
+	t.evictFinishedTasksLocked()
+}
+
+// evictFinishedTasksLocked 淘汰最旧的终态任务至保留上限以内（调用方持有
+// taskMu）。在途任务永不淘汰（subagent_stop 取消依赖在途登记）；终态淘汰
+// 后 subagent_status 按找不到拒绝——最近 defaultAsyncTaskRetainLimit 条仍可查
+// （内存治理 qa-2026-12-31）。
+func (t *subagentTool) evictFinishedTasksLocked() {
+	limit := asyncTaskRetainLimit(t.opts)
+	var finished []*asyncTask
+	for _, task := range t.tasks {
+		if task.status != asyncTaskRunning {
+			finished = append(finished, task)
+		}
+	}
+	if len(finished) <= limit {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		if !finished[i].finishedAt.Equal(finished[j].finishedAt) {
+			return finished[i].finishedAt.Before(finished[j].finishedAt)
+		}
+		return finished[i].startedAt.Before(finished[j].startedAt)
+	})
+	for _, task := range finished[:len(finished)-limit] {
+		delete(t.tasks, task.id)
+	}
 }
 
 // runningTasks 返回当前会话全部在途任务，按派发时间升序，保证输出稳定。
