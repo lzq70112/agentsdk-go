@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
+	"github.com/lzq70112/agentsdk-go/pkg/model"
 )
 
 // loadSettings resolves settings.json using the new layered SettingsLoader and
@@ -111,8 +112,7 @@ func applyPermissionAllowFromSettings(opts Options, settings *config.Settings) O
 	return opts
 }
 
-// settingsAllowReloader 是票 06 的回合期 allow 现编译器：New 期构造，持有
-// re-loadable 的 settings 来源（显式 SettingsPath 文件 + SettingsLoader 分层
+// settingsAllowReloader 是票 06 的回合期 allow 现编译器：New 期构造，持有// re-loadable 的 settings 来源（显式 SettingsPath 文件 + SettingsLoader 分层
 // loader）。executor 每回合经 currentAllowRules 现读现编译，使 promote /
 // settings.json 删规则不重启、下一回合即生效（对齐官方「规则改动即时生效」）。
 // SettingsOverrides 与 EmbedFS 内嵌层是内存/只读态，不参与现读（它们本就只
@@ -125,7 +125,7 @@ type settingsAllowReloader struct {
 // newSettingsAllowReloader 从 Options 提取 re-loadable 来源。分层 loader 与
 // loadSettings 同构造（宿主未注入时用默认 ProjectRoot loader）——普通项目部
 // 署都有 .agents/settings.json 可读面；ProjectRoot 为空且无显式 SettingsPath
-//（纯内存配置的调用方）返回 nil，executor 回落纯静态 allowRules（零行为变化）。
+// （纯内存配置的调用方）返回 nil，executor 回落纯静态 allowRules（零行为变化）。
 func newSettingsAllowReloader(opts Options) *settingsAllowReloader {
 	r := &settingsAllowReloader{settingsPath: strings.TrimSpace(opts.SettingsPath)}
 	if strings.TrimSpace(opts.ProjectRoot) != "" || opts.SettingsLoader != nil {
@@ -229,4 +229,60 @@ func projectConfigFromSettings(settings *config.Settings) *config.Settings {
 		snapshot.Permissions = &config.PermissionsConfig{}
 	}
 	return snapshot
+}
+
+// applyBehaviorKeysFromSettings 消费方案 B 迁移新键（票 T2）：settings.json
+// 行为键驱动 Runtime Options。宿主显式设置的 Options 值优先（apply* 系列既有
+// 契约：settings 只在宿主未设时填充）。
+//
+// builtinToolsMode/builtinToolsWhitelist 三态语义（spec D4，替代旧
+// agent.enabled_tools 三态）解析为等效 EnabledBuiltinTools 面：
+//   - all（或缺省）→ 不动 opts（nil = 全量，与现状等价）
+//   - none → 非 nil 空切片（filterBuiltinNames 裁剪全部内建工具）
+//   - whitelist → 清单（归一化由 filterBuiltinNames 承担，原文透传）
+//
+// 旧入口 Options.EnabledBuiltinTools 直传仍有效（兼容期）：宿主显式传了
+// 该字段（含显式空切片）时 settings 三态不覆盖。
+//
+// MaxSessions：settings 显式配置（>0）且宿主未设（<=0）时应用；缺省回落
+// withDefaults 兜底（与现状逐字段一致）。
+func applyBehaviorKeysFromSettings(opts Options, settings *config.Settings) Options {
+	if settings == nil {
+		return opts
+	}
+	if opts.EnabledBuiltinTools == nil {
+		switch settings.BuiltinToolsMode {
+		case config.BuiltinToolsModeNone:
+			opts.EnabledBuiltinTools = []string{}
+		case config.BuiltinToolsModeWhitelist:
+			if len(settings.BuiltinToolsWhitelist) > 0 {
+				opts.EnabledBuiltinTools = append([]string(nil), settings.BuiltinToolsWhitelist...)
+			}
+		default:
+			// all / 缺省：保持 nil 全量，零行为变化。
+		}
+	}
+	if opts.MaxSessions <= 0 && settings.MaxSessions != nil && *settings.MaxSessions > 0 {
+		opts.MaxSessions = *settings.MaxSessions
+	}
+	return opts
+}
+
+// applyReasoningEffortFromSettings 消费顶级 reasoningEffort（spec D1，唯一
+// live 新键）：settings 配置进 provider 档位链——对 OpenAI 兼容 provider 经
+// SetReasoningEffort 应用（与主仓 runtime-params 热更链路同源，锁内写并失效
+// 缓存）；其他 provider 无档位概念，静默忽略。宿主经 Request.ReasoningEffort
+// 的回合级覆盖不受影响（不同层次）。
+func applyReasoningEffortFromSettings(opts Options, settings *config.Settings) Options {
+	if settings == nil {
+		return opts
+	}
+	effort := strings.TrimSpace(settings.ReasoningEffort)
+	if effort == "" {
+		return opts
+	}
+	if p, ok := opts.ModelFactory.(*model.OpenAIProvider); ok {
+		p.SetReasoningEffort(effort)
+	}
+	return opts
 }

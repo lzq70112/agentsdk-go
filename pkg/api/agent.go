@@ -194,6 +194,10 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	opts = applyPermissionDenyFromSettings(opts, settings)
 	opts = applyPermissionAllowFromSettings(opts, settings)
 	opts = applyPermissionModeFromSettings(opts, settings)
+	// 票 T2：方案 B 行为键消费接线（builtinToolsMode 三态/MaxSessions）。
+	opts = applyBehaviorKeysFromSettings(opts, settings)
+	// 票 T2：reasoningEffort（live 键）进 provider 档位链。
+	opts = applyReasoningEffortFromSettings(opts, settings)
 	// 票 06：promote 即时生效——settings.allow 的磁盘 re-loadable 面不再
 	// New 期静态编译进 allowRules（否则删规则收不了权），改为 executor 每
 	// 回合经 settingsAllowReloader 现读现编译，promote / 改 settings.json
