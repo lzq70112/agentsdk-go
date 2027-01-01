@@ -37,7 +37,12 @@ func (t *AskUserQuestionTool) Description() string {
 参数确认、授权确认等。调用后当前回合会挂起等待，用户回答后你将收到
 答案文本并继续执行。提问不限时：用户无论过多久回答都有效，无需催促
 或代为决策；仅当你显式传 timeout_seconds 时才会限时。
-有明确候选时务必给出 options（界面会渲染为可点选的选项）。`
+有明确候选时务必给出 options（界面会渲染为可点选的选项）。
+question 必须自包含：用户在卡片上只能看到 question 与 options，看不到当前
+对话上下文。写清「模块-功能-场景」定位 + 要用户决策的问题 + 必要背景/取舍；
+首行用【模块-功能-场景】定位，随后 1-3 行写决策点与背景；上下文不足以定位时
+也写明当前在做什么、为什么需要用户拍板。允许多行，避免让用户只看到孤零零的
+选项被迫盲选。`
 }
 
 // Schema 描述工具入参。
@@ -47,7 +52,7 @@ func (t *AskUserQuestionTool) Schema() *tool.JSONSchema {
 		Properties: map[string]interface{}{
 			"question": map[string]interface{}{
 				"type":        "string",
-				"description": "要问用户的问题，一句话说清需要对方决策什么。",
+				"description": "自包含的问题：首行【模块-功能-场景】定位，随后写清决策点与必要背景（1-3 行，可多行）。避免让用户只看到孤零零的选项。",
 			},
 			"options": map[string]interface{}{
 				"type":        "array",
