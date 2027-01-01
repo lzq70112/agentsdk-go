@@ -51,6 +51,11 @@ type PowerShellTool struct {
 
 	root    string
 	timeout time.Duration
+	// childEnvAllowlist 非空时子进程环境按名单过滤（票 08 / GA-S4-15，
+	// 语义与 BashTool 同：凭据不得经 Get-ChildItem Env: 直读）。
+	childEnvAllowlist []string
+	// networkProxy 非空时子进程环境注入 HTTP(S)_PROXY（票 08，与 bash 同面）。
+	networkProxy string
 }
 
 // NewPowerShellToolWithRoot builds a PowerShell tool rooted at the directory.
@@ -104,6 +109,30 @@ func (p *PowerShellTool) SetCommandLimits(maxBytes, maxArgs int) {
 	p.validator.SetMaxArgs(maxArgs)
 }
 
+// SetChildEnvAllowlist 设置 PS 子进程环境白名单，语义与 BashTool 同
+// （nil = 不启用）。复用 bash 的过滤实现（bashChildEnv，系统必需变量底座）。
+func (p *PowerShellTool) SetChildEnvAllowlist(names []string) {
+	if p == nil {
+		return
+	}
+	filtered := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.ToUpper(strings.TrimSpace(n))
+		if n != "" {
+			filtered = append(filtered, n)
+		}
+	}
+	p.childEnvAllowlist = filtered
+}
+
+// SetNetworkProxy 注入出网代理地址（票 08，与 BashTool.SetNetworkProxy 同语义）。
+func (p *PowerShellTool) SetNetworkProxy(addr string) {
+	if p == nil {
+		return
+	}
+	p.networkProxy = strings.TrimSpace(addr)
+}
+
 func (p *PowerShellTool) Name() string { return PowerShellToolName }
 
 func (p *PowerShellTool) Description() string { return powershellDescription }
@@ -116,6 +145,7 @@ func (p *PowerShellTool) Metadata() tool.Metadata {
 
 // powershellResolver 测试接缝：返回解释器路径与错误（非 Windows 恒报不可用）。
 var powershellResolver = resolvePowerShellExecutable
+
 // powershellEnvOverride 允许部署方显式指定 pwsh 路径，优先级最高。
 const powershellEnvOverride = "AGENTSDK_PWSH_EXECUTABLE"
 
@@ -218,6 +248,20 @@ func (p *PowerShellTool) Execute(ctx context.Context, params map[string]interfac
 
 	cmd := exec.CommandContext(execCtx, psPath, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
 	cmd.Dir = workdir
+	// 票 08 / GA-S4-15：环境白名单 + 出网代理与 bash 同一构造函数
+	// （bashChildEnv 含系统必需变量底座与 PYTHONIOENCODING 兜底）。
+	env := bashChildEnv(os.Environ(), p.childEnvAllowlist)
+	if p.networkProxy != "" {
+		env = bashAppendEnv(env,
+			"HTTP_PROXY="+p.networkProxy,
+			"HTTPS_PROXY="+p.networkProxy,
+			"http_proxy="+p.networkProxy,
+			"https_proxy="+p.networkProxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+			"no_proxy=localhost,127.0.0.1,::1",
+		)
+	}
+	cmd.Env = env
 
 	var outBuf strings.Builder
 	cmd.Stdout = &limitWriter{w: &outBuf, limit: maxBashOutputLen}
@@ -274,6 +318,22 @@ func (p *PowerShellTool) resolveWorkdir(params map[string]interface{}) (string, 
 		dir = filepath.Join(p.root, dir)
 	}
 	dir = filepath.Clean(dir)
+	// 票 02-c：cwd 段句柄化（同 bash ensureDirectory 口径）。
+	if op, ok := p.policy.(sandbox.OpenValidatedPolicy); ok {
+		fh, err := op.OpenValidated(dir, true)
+		if err != nil {
+			return "", err
+		}
+		info, serr := fh.Stat()
+		fh.Close()
+		if serr != nil {
+			return "", fmt.Errorf("workdir stat: %w", serr)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("workdir %s is not a directory", dir)
+		}
+		return dir, nil
+	}
 	if p.policy != nil {
 		if err := p.policy.Validate(dir); err != nil {
 			return "", err
@@ -333,46 +393,3 @@ func (l *limitWriter) Write(buf []byte) (int, error) {
 
 // bashAllowlistMatches 由 bash.go 提供；PS 白名单复用同一段匹配语义。
 var _ = shellmatch.Compile
-	// childEnvAllowlist 非空时子进程环境按名单过滤（票 08 / GA-S4-15，
-	// 语义与 BashTool 同：凭据不得经 Get-ChildItem Env: 直读）。
-	childEnvAllowlist []string
-	// networkProxy 非空时子进程环境注入 HTTP(S)_PROXY（票 08，与 bash 同面）。
-	networkProxy string
-// SetChildEnvAllowlist 设置 PS 子进程环境白名单，语义与 BashTool 同
-// （nil = 不启用）。复用 bash 的过滤实现（bashChildEnv，系统必需变量底座）。
-func (p *PowerShellTool) SetChildEnvAllowlist(names []string) {
-	if p == nil {
-		return
-	}
-	filtered := make([]string, 0, len(names))
-	for _, n := range names {
-		n = strings.ToUpper(strings.TrimSpace(n))
-		if n != "" {
-			filtered = append(filtered, n)
-		}
-	}
-	p.childEnvAllowlist = filtered
-}
-
-// SetNetworkProxy 注入出网代理地址（票 08，与 BashTool.SetNetworkProxy 同语义）。
-func (p *PowerShellTool) SetNetworkProxy(addr string) {
-	if p == nil {
-		return
-	}
-	p.networkProxy = strings.TrimSpace(addr)
-}
-
-	// 票 08 / GA-S4-15：环境白名单 + 出网代理与 bash 同一构造函数
-	// （bashChildEnv 含系统必需变量底座与 PYTHONIOENCODING 兜底）。
-	env := bashChildEnv(os.Environ(), p.childEnvAllowlist)
-	if p.networkProxy != "" {
-		env = bashAppendEnv(env,
-			"HTTP_PROXY="+p.networkProxy,
-			"HTTPS_PROXY="+p.networkProxy,
-			"http_proxy="+p.networkProxy,
-			"https_proxy="+p.networkProxy,
-			"NO_PROXY=localhost,127.0.0.1,::1",
-			"no_proxy=localhost,127.0.0.1,::1",
-		)
-	}
-	cmd.Env = env
