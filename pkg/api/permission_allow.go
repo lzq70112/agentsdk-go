@@ -155,8 +155,9 @@ func matchAllow(rules []allowRule, toolName string, params map[string]any, workd
 				return rule.raw, true
 			}
 		}
-		// MCP 参数级规则（票 04）：命中参数即放行。
-		if rule.kind == allowMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue) {
+		// MCP 参数级规则（票 04）：命中参数即放行。strict=false（票 01 GB-101
+		// 口径对齐）：缺参/复合参数不命中 → 不自动放行，走审批。
+		if rule.kind == allowMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue, false) {
 			return rule.raw, true
 		}
 	}

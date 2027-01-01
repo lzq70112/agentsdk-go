@@ -118,12 +118,15 @@ func parseMCPParamTarget(target string) (param, value string, ok bool) {
 
 // mcpParamMatches 评估 MCP 工具参数是否命中参数级规则：标量（字符串/数字/
 // 布尔）字符串化后过 shellmatch 段匹配（精确 / * 通配 / 尾通配零或多参，官方
-// 通配语义裁剪落表）；缺失参数与复合参数（对象/数组）不匹配——工具侧 schema
-// 校验与执行自会处理缺失参数，规则层不做兜底匹配。
-func mcpParamMatches(params map[string]any, param string, pattern shellmatch.Pattern) bool {
+// 通配语义裁剪落表）。
+// 票 01（GB-101）：strict（deny 路径）对「不可判定」形态从严——参数缺失、
+// 复合参数（对象/数组）一律视为命中（宁严勿漏）；否则 mcp__s__t(cmd:rm *)
+// 可被缺省 cmd 或对象/数组形态逃逸。allow 路径 strict=false：不可判定形态
+// 不命中即走审批（allow 宁缺勿滥，不命中 ≠ 放行）。
+func mcpParamMatches(params map[string]any, param string, pattern shellmatch.Pattern, strict bool) bool {
 	raw, ok := params[param]
 	if !ok || raw == nil {
-		return false
+		return strict
 	}
 	var s string
 	switch v := raw.(type) {
@@ -138,10 +141,10 @@ func mcpParamMatches(params map[string]any, param string, pattern shellmatch.Pat
 	case bool, int, int64, float32:
 		s = fmt.Sprintf("%v", v)
 	default:
-		return false
+		return strict
 	}
 	if strings.TrimSpace(s) == "" {
-		return false
+		return strict
 	}
 	return pattern.MatchSegment(s)
 }
@@ -233,7 +236,9 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 			}
 		}
 		// MCP 参数级规则（票 04）：命中参数即拒并带规则原文。
-		if rule.kind == denyMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue) {
+		// MCP 参数级规则（票 04）：命中参数即拒并带规则原文。strict=true（票 01
+		// GB-101）：缺参/复合参数不可判定即命中，deny 宁严勿漏。
+		if rule.kind == denyMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue, true) {
 			return rule.raw, true
 		}
 	}

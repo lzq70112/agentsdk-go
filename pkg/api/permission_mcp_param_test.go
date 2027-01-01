@@ -39,13 +39,20 @@ func TestMatchDenyMCPParam(t *testing.T) {
 	if _, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{"path": "/home/user/a.txt"}, ""); hit {
 		t.Fatal("expected no deny for non-matching param")
 	}
-	// 缺参数不命中（工具调用会因 schema 校验失败，不构成绕过面）。
-	if _, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{}, ""); hit {
-		t.Fatal("expected no deny when param missing")
+	// 票 01（GB-101）：deny 从严——缺参视为命中。参数缺失时 deny 规则若不匹配
+	// 即放行，mcp__s__t(cmd:rm *) 可被缺省 cmd 的调用逃逸，安全边界失效。
+	if raw, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{}, ""); !hit {
+		t.Fatal("expected deny hit when param missing (deny 宁严勿漏)")
+	} else if raw != "mcp__fs__read_file(path:/etc/*)" {
+		t.Fatalf("deny hit should carry rule raw, got %q", raw)
 	}
-	// 非标量参数（对象）不参与标量匹配。
-	if _, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{"path": map[string]any{"x": 1}}, ""); hit {
-		t.Fatal("expected no deny for non-scalar param")
+	// 票 01（GB-101）：复合参数（对象）不可判定为标量值，按命中从严；否则
+	// {"path":{"x":"/etc/passwd"}} 之类形态可直接绕过 deny 规则。
+	if _, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{"path": map[string]any{"x": 1}}, ""); !hit {
+		t.Fatal("expected deny hit for object param (不可判定即命中)")
+	}
+	if _, hit := matchDeny(rules, "mcp__fs__read_file", map[string]any{"path": []any{"/etc/passwd"}}, ""); !hit {
+		t.Fatal("expected deny hit for array param (不可判定即命中)")
 	}
 	// 裸工具名 deny 对 mcp 工具仍然生效（既有语义不回退）。
 	bare, _ := compileDenyRules([]string{"mcp__fs__read_file"})
@@ -67,6 +74,28 @@ func TestMatchDenyMCPParamExact(t *testing.T) {
 	if _, hit := matchDeny(numRules, "mcp__db__query", map[string]any{"limit": float64(0)}, ""); !hit {
 		t.Fatal("expected numeric scalar param deny hit")
 	}
+	// 票 01（GB-101）：合法标量非命中值仍放行——从严不等于全拒（验收②无过拦）。
+	if _, hit := matchDeny(rules, "mcp__db__query", map[string]any{"table": "orders"}, ""); hit {
+		t.Fatal("non-matching scalar param must not be denied")
+	}
+}
+
+// 票 01（GB-101）验收①：mcp__s__t(cmd:rm *) 三态——cmd 缺省、cmd 为对象、
+// cmd 为数组均被拒；cmd 为合法标量非 rm 放行。
+func TestMatchDenyMCPParamUndecidableShapes(t *testing.T) {
+	rules, _ := compileDenyRules([]string{"mcp__s__t(cmd:rm *)"})
+	for name, params := range map[string]map[string]any{
+		"missing": {},
+		"object":  {"cmd": map[string]any{"raw": "rm -rf /"}},
+		"array":   {"cmd": []any{"rm", "-rf", "/"}},
+	} {
+		if _, hit := matchDeny(rules, "mcp__s__t", params, ""); !hit {
+			t.Fatalf("%s shape must be denied (deny 宁严勿漏)", name)
+		}
+	}
+	if _, hit := matchDeny(rules, "mcp__s__t", map[string]any{"cmd": "ls -la"}, ""); hit {
+		t.Fatal("scalar non-rm cmd must not be denied")
+	}
 }
 
 func TestMatchAllowMCPParam(t *testing.T) {
@@ -79,5 +108,13 @@ func TestMatchAllowMCPParam(t *testing.T) {
 	}
 	if _, hit := matchAllow(rules, "mcp__fs__read_file", map[string]any{"path": "/etc/shadow"}, ""); hit {
 		t.Fatal("expected no allow for non-matching param")
+	}
+	// 票 01（GB-101）：allow 面口径不变——缺参/复合参数不命中即走审批
+	// （allow 宁缺勿滥，不匹配 ≠ 放行，默认仍需人工审批）。
+	if _, hit := matchAllow(rules, "mcp__fs__read_file", map[string]any{}, ""); hit {
+		t.Fatal("missing param must not auto-allow (走审批)")
+	}
+	if _, hit := matchAllow(rules, "mcp__fs__read_file", map[string]any{"path": []any{"/var/log/syslog"}}, ""); hit {
+		t.Fatal("array param must not auto-allow (走审批)")
 	}
 }
