@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -271,7 +270,7 @@ func (t *runtimeToolExecutor) recordApprovalDenial() {
 var fileToolPathArgNames = []string{"file_path", "notebook_path", "path"}
 
 // allowApprovedPath 把被批准调用的目标路径 Allow 进目标工具内置 FS 策略
-//（票 02）：审批通过即该路径进入工具读写边界——否则批准后工具层仍按
+// （票 02）：审批通过即该路径进入工具读写边界——否则批准后工具层仍按
 // "path denied" 拒绝，审批通道形同虚设。路径取父目录（目录放行覆盖后续
 // 同目录访问）；工具无 FS 策略或路径为空时零操作。
 func (t *runtimeToolExecutor) allowApprovedPath(call model.ToolCall) {
@@ -282,7 +281,9 @@ func (t *runtimeToolExecutor) allowApprovedPath(call model.ToolCall) {
 	if err != nil || impl == nil {
 		return
 	}
-	type policyGetter interface{ SandboxPolicy() sandbox.FileSystemPolicy }
+	type policyGetter interface {
+		SandboxPolicy() sandbox.FileSystemPolicy
+	}
 	g, ok := impl.(policyGetter)
 	if !ok {
 		return
@@ -344,10 +345,17 @@ func (t *runtimeToolExecutor) emitNotification(ctx context.Context, message stri
 	}
 }
 
+// measureUsage 返回工具调用的资源用量（票 14 / GB-309 选型：移除虚假限流面）。
+// 旧实现填进程 runtime.MemStats.Alloc——它是本进程堆分配而非工具子进程的
+// 真实用量，CPU/Disk 恒 0：填进 sandbox.Enforce 后 MaxMemoryBytes 限流对
+// 「进程堆恰好超限」误判、对其余真实子进程资源完全无效，限流面形同虚设且
+// 语义误导。工具侧真实可执行的资源约束只有 bash 并发进程上限（bash.go
+// acquireCommandSlot，由 Sandbox.ResourceLimit.MaxProcesses 接线），保留；
+// usage 面返回零值（Enforce 对零值 usage 的资源判定恒通过，行为=无资源限流，
+// 与虚设面等价但不再撒谎）。CPU/内存/磁盘的真实采样需跨平台 cgroup/job
+// object 接线，超出本票范围，TODO(GB-309): 有真实采样源时回填 usage 面。
 func (t *runtimeToolExecutor) measureUsage() sandbox.ResourceUsage {
-	var stats runtime.MemStats
-	runtime.ReadMemStats(&stats)
-	return sandbox.ResourceUsage{MemoryBytes: stats.Alloc}
+	return sandbox.ResourceUsage{}
 }
 
 func (t *runtimeToolExecutor) isAllowed(ctx context.Context, name string) bool {

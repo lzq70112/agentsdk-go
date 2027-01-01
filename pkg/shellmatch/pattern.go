@@ -65,6 +65,48 @@ func Compile(raw string) Pattern {
 // Raw 返回原始模式文本。
 func (p Pattern) Raw() string { return p.raw }
 
+// Enforceable 报告编译产物是否可执行（票 14 / GB-307）：畸形前缀（引号内
+// 前缀 `Bash( "ssh" :*)` 经 TrimSpace 后仍带引号，与归一化段永不相等）或
+// 正则编译失败（re=nil 的通配模式）的规则永不匹配任何段——静默失效会制造
+// 「已配置=已防护」假象。调用方（deny/allow 编译面）对 Enforceable()==false
+// 的规则归 unenforceable 告警。精确/前缀模式的 Enforceable 以 Fold 归一后
+// 非空且不含引号为准。
+func (p Pattern) Enforceable() bool {
+	switch p.mode {
+	case ModePrefix:
+		return p.prefix != "" && !strings.ContainsAny(p.prefix, "'\"")
+	case ModeExact:
+		return p.exact != "" && !strings.ContainsAny(p.exact, "'\"")
+	case ModeWildcard:
+		return p.re != nil
+	}
+	return false
+}
+
+// StripPairedQuotes 去除文本内的成对引号（'...' / "..."），保留引号内内容。
+// 票 09（GB-202）：deny 侧二遍匹配用——`e""val` 拆词后 bash 实际执行 eval，
+// 带引号的段与模式失配即逃逸；剥成对引号后再匹配一次关闭该形态。未成对的
+// 引号原样保留（匹配失败走兜底，不制造额外放行）。
+func StripPairedQuotes(s string) string {
+	if !strings.ContainsAny(s, "'\"") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' {
+			if j := strings.IndexByte(s[i+1:], c); j >= 0 {
+				b.WriteString(s[i+1 : i+1+j])
+				i += j + 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // MatchSegment 报告单个命令段是否命中模式。段先剥环境前缀（VAR=x / export）
 // 再折叠归一化；段内含依赖展开的语法（命令替换/间接变量/重定向）时恒不匹配
 // ——该段的真实行为要到 bash 展开后才确定，字符串层放行等于放走任意命令。
@@ -93,30 +135,6 @@ func (p Pattern) MatchSegment(seg string) bool {
 		return p.re != nil && p.re.MatchString(seg)
 	}
 	return false
-}
-
-// StripPairedQuotes 去除文本内的成对引号（'...' / "..."），保留引号内内容。
-// 票 09（GB-202）：deny 侧二遍匹配用——`e""val` 拆词后 bash 实际执行 eval，
-// 带引号的段与模式失配即逃逸；剥成对引号后再匹配一次关闭该形态。未成对的
-// 引号原样保留（匹配失败走兜底，不制造额外放行）。
-func StripPairedQuotes(s string) string {
-	if !strings.ContainsAny(s, "'\"") {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\'' || c == '"' {
-			if j := strings.IndexByte(s[i+1:], c); j >= 0 {
-				b.WriteString(s[i+1 : i+1+j])
-				i += j + 1
-				continue
-			}
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
 }
 
 // MatchSegmentDeny 票 09（GB-202）deny 专用入口：先按 MatchSegment 原语义

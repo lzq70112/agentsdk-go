@@ -52,6 +52,10 @@ func expandHomePath(pattern string) (string, bool) {
 // parseFilePathPattern 解析 `Tool(target)` 的路径 target：`!` 前缀 = 否定
 // 规则。返回模式（已展开 ~）与是否否定。空 target / 展开失败 / 绝对化失败
 // 返回 false（由调用方归 unenforceable 告警）。
+// 票 14 / GB-302：折出锚定根的 `..` 模式拒绝——相对模式 join workdir 后
+// Clean 折掉 `..` 会把匹配面抬到锚点之外（"../.env" 匹配 workdir 外路径），
+// 配置面可写 out-of-root 匹配。绝对模式只拒绝逃出文件系统根的 `..`
+// （Clean 后 ".." 前缀即畸形），锚点相对性由调用方 workdir 语义决定。
 func parseFilePathPattern(target string) (pattern string, negate bool, ok bool) {
 	target = strings.TrimSpace(target)
 	if strings.HasPrefix(target, "!") {
@@ -65,7 +69,45 @@ func parseFilePathPattern(target string) (pattern string, negate bool, ok bool) 
 	if !ok {
 		return "", false, false
 	}
+	if escapesPatternRoot(expanded) {
+		return "", false, false
+	}
 	return expanded, negate, true
+}
+
+// escapesPatternRoot 报告模式是否含折出锚定根的 `..`：相对模式（无卷符且
+// 非绝对）原始段里出现 `..` 即可能把匹配面抬出 workdir 锚点（"../.env"
+// join workdir 后命中锚点外）；绝对模式原始段里出现 `..` 是越根引用（Windows
+// Clean 会把根外 `..` 静默折掉，必须在 Clean 前的原始段判定），同为畸形。
+// 折回锚点内的相对形态（"src/../.env"）Clean 后 `..` 消失、语义等价单段，
+// 不受影响。glob 通配段（**、*）不参与判定——`..` 与通配混写的形态按字面段
+// 逐段检查。
+func escapesPatternRoot(pattern string) bool {
+	if strings.HasPrefix(pattern, `~`) {
+		return false // 已由 expandHomePath 展开为家目录绝对路径
+	}
+	vol := filepath.VolumeName(pattern)
+	rest := strings.TrimPrefix(pattern, vol)
+	isRel := vol == "" && !strings.HasPrefix(rest, `/`) && !strings.HasPrefix(rest, `\`)
+	if isRel {
+		// 相对模式：Clean 折回锚点内的 `..`（"src/../.env"）不逃逸——按 Clean
+		// 后语义判；Clean 后仍出现的 `..` 段即折出锚点，拒绝。
+		clean := filepath.Clean(pattern)
+		for _, seg := range strings.FieldsFunc(clean, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
+	// 绝对模式：原始段（Clean 前）出现 `..` 即越根引用，一律按畸形拒绝
+	//（宁严勿松；Windows Clean 会静默折掉根外 `..`，丢失逃逸信号）。
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // matchFilePathPattern 判断路径是否命中单条模式（相对模式锚定 workdir）。

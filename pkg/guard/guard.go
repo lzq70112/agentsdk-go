@@ -425,18 +425,25 @@ func (g *Guard) deletionIn(body string) (string, bool) {
 // 路径取「首个非选项段」，多个路径任一落 critical 即命中；找不到路径段则
 // 宁严判 critical（find 无路径不执行，出现即形态异常）。
 func (g *Guard) findCritical(args []string) (string, bool) {
-	// 删除执行体：-delete 直接算；-exec/-execdir 只有后续命令为 rm 才算
-	//（-exec ls 之类不是删除）。-exec 与其命令可能隔一个 token，也可能
-	// 直接相邻。
+	// 删除执行体：-delete 直接算；-exec/-execdir 执行体命令按基名判定
+	// 为 rm 才算（-exec ls 之类不是删除）。-exec 与其命令可能隔一个
+	// token，也可能直接相邻。
 	isDeleteExec := false
 	for i, f := range args {
 		if strings.EqualFold(f, "-delete") {
 			isDeleteExec = true
 			continue
 		}
-		if (strings.EqualFold(f, "-exec") || strings.EqualFold(f, "-execdir")) &&
-			i+1 < len(args) && strings.EqualFold(strings.Trim(args[i+1], `"'`), "rm") {
-			isDeleteExec = true
+		// 票 14 / GB-310：-exec 执行体按基名判定——/bin/rm、/usr/bin/rm、
+		// ./rm 与裸 rm 同为删除命令，只认下一 token 恰为 "rm" 会漏
+		// find . -exec /bin/rm -rf {} ;。
+		if strings.EqualFold(f, "-exec") || strings.EqualFold(f, "-execdir") {
+			if i+1 < len(args) {
+				execTok := strings.Trim(args[i+1], `"'`)
+				if base := execTok[strings.LastIndexAny(execTok, `/\`)+1:]; strings.EqualFold(base, "rm") {
+					isDeleteExec = true
+				}
+			}
 		}
 	}
 	if !isDeleteExec {
@@ -639,6 +646,12 @@ func (g *Guard) cleanTokenPath(tok string) string {
 		}
 		return tok
 	}
+	// 票 14 / GB-304：~user 形态（~root、~www 等其他用户家目录）不可在
+	// 本进程内展开（无对应用户目录可查），但 rm -rf ~root/.ssh 的破坏
+	// 面与 ~ 同级——整棵按家目录树从严判定（宁严勿松）。
+	if strings.HasPrefix(tok, "~") && (len(tok) == 1 || tok[1] == '/' || tok[1] == filepath.Separator) {
+		return tok
+	}
 	// Unix 形态路径（/usr、/etc/nginx）不做 Clean——Windows 的 Clean 会把它
 	// 错折成 \usr 丢掉"根"语义；原样交给 isCriticalPath 按 slash 判定。
 	if strings.HasPrefix(tok, "/") {
@@ -665,7 +678,19 @@ func (g *Guard) isCriticalPath(path string) bool {
 		return !strings.Contains(rest, string(filepath.Separator))
 	}
 	// Unix 形态绝对路径（bash on Windows 场景）：filepath.IsAbs 认不出，
-	// slash 前缀即绝对，不做 Join 折叠。
+	// slash 前缀即绝对，不做 Join 折叠。票 14 / GB-304：~user 形态与
+	// GB-303：卷相对形态（C:Windows）也不是 filepath 语义的相对路径，
+	// 都不能被 Join 进 workdir——提前短路处理。
+	if strings.HasPrefix(path, "~") {
+		return true // ~user 树：其他用户家目录，整棵从严
+	}
+	if vol := filepath.VolumeName(path); vol != "" && len(path) > len(vol) &&
+		path[len(vol)] != '\\' && path[len(vol)] != '/' {
+		rest := path[len(vol):]
+		if !strings.Contains(rest, "\\") && !strings.Contains(rest, "/") {
+			return true // C:Windows 卷相对盘一级，从严
+		}
+	}
 	if !filepath.IsAbs(path) && !strings.HasPrefix(path, "/") {
 		if g.workdir == "" {
 			// 无法定位基准：相对路径不可判，宁严按 critical。
@@ -674,6 +699,11 @@ func (g *Guard) isCriticalPath(path string) bool {
 		path = filepath.Join(g.workdir, path)
 	}
 	path = strings.ToLower(path)
+	// 票 14 / GB-304：~user 形态按其他用户家目录树从严——根一级（~root）
+	// 与其子路径（~root/.ssh/authorized_keys）都判 critical。
+	if strings.HasPrefix(path, "~") && (len(path) == 1 || path[1] == '/' || path[1] == filepath.Separator) {
+		return true
+	}
 	// 家目录本身与家目录一级子目录（/usr /etc 的家目录对应物，官方清单口径；
 	// 更深层为用户日常文件区，整棵拦会误伤工作区在家目录下的普通 rm）。
 	if g.home != "" {
@@ -700,15 +730,18 @@ func (g *Guard) isCriticalPath(path string) bool {
 			return true
 		}
 	}
-	// 盘根与盘一级（C:\、C:\Windows）：Windows 盘符形态。
+	// 盘根与盘一级（C:\、C:\Windows）：Windows 盘符形态。票 14 / GB-303：
+	// 卷相对形态（C:Windows、C:Users——盘符后无分隔符，Windows 语义为该盘
+	// 当前目录相对路径，实际常解析到盘根一级）同样按盘一级从严判定。
 	if vol := filepath.VolumeName(path); vol != "" {
 		rest := strings.TrimPrefix(path, strings.ToLower(vol))
 		rest = strings.TrimPrefix(rest, string(filepath.Separator))
+		rest = strings.TrimPrefix(rest, string('/'))
 		if rest == "" {
-			return true // 盘根
+			return true // 盘根（含 C: 裸盘符）
 		}
-		if !strings.Contains(rest, string(filepath.Separator)) {
-			return true // 盘一级（C:\Windows）
+		if !strings.Contains(rest, string(filepath.Separator)) && !strings.Contains(rest, "/") {
+			return true // 盘一级（C:\Windows 与卷相对 C:Windows）
 		}
 	}
 	// 工作目录本身及其父链（rm -rf . / .. / ../..）。
@@ -717,12 +750,26 @@ func (g *Guard) isCriticalPath(path string) bool {
 		if path == workLower || strings.HasPrefix(workLower, path+string(filepath.Separator)) {
 			return true
 		}
+		// 票 14 / GB-303：8.3 短名全量折叠——rm 目标可能以短名拼写基准
+		//（PROGRA~1 形态），按长名前缀比对会漏。把工作目录短名形态也
+		// 参与比对（家目录短名已在上分支覆盖）。
+		if sp := strings.ToLower(shortPath(g.workdir)); sp != "" && sp != workLower {
+			if path == sp || strings.HasPrefix(sp, path+string(filepath.Separator)) {
+				return true
+			}
+		}
 	}
 	// additionalDirectories 及其内部。
 	for _, dir := range g.additional {
 		dirLower := strings.ToLower(dir)
 		if path == dirLower || strings.HasPrefix(path, dirLower+string(filepath.Separator)) {
 			return true
+		}
+		// 票 14 / GB-303：短名形态同判（见上）。
+		if sp := strings.ToLower(shortPath(dir)); sp != "" && sp != dirLower {
+			if path == sp || strings.HasPrefix(path, sp+string(filepath.Separator)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -835,12 +882,59 @@ func redirectTargets(cmd string) []string {
 				k++
 			}
 			target := cmd[j:k]
-			if strings.EqualFold(target, "/dev/null") || target == "" {
-				continue
+			// 票 14 / GB-301：黑洞口径与 shellmatch（只认小写 /dev/null，
+			// bash 路径大小写敏感）对齐——EqualFold 会把 >/DEV/NUL 当黑洞
+			// 跳过，而执行层它是真实文件 DEV/NUL，guard 视角黑洞、盘上落
+			// 实文件。仅小写形态跳过，其余大小写变体按真实路径走保护判定。
+			if target != "" && target != "/dev/null" {
+				out = append(out, target)
 			}
-			out = append(out, target)
 			i = k - 1
 		}
 	}
 	return out
+}
+
+// writerCommands 是以目标路径为写面的兜底命令族（票 07 / GB-209）：tee/cp/
+// mv/ln 落保护路径与重定向写同罪；sed -i 与 chmod 原地改写保护文件同罪。
+var writerCommands = map[string]bool{
+	"tee": true, "cp": true, "mv": true, "ln": true,
+	"sed": true, "chmod": true,
+}
+
+// segmentWriterTarget 判定单个段内的写命令族目标是否落保护路径。目标抽取：
+// 跳过命令自身的 flag（含 -i/-i.bak/--target=x 等，-= 形态取值判），位置参数
+// 逐一过 isProtectedPath；cp/mv/ln 的来源参数不写盘，但 mv 是移动、且从严
+// 口径下保护面不容变量模糊，全量判定。引号内目标已由段级保留原样；变量/
+// 命令替换目标（$VAR、`...`、$(...)）字符串层不可判权，按命中处理（宁严勿松，
+// 与 critical 路径 rm 的变量目标口径一致）。
+func (g *Guard) segmentWriterTarget(seg string) (string, bool) {
+	base := strings.TrimSpace(shellmatch.StripEnvPrefixes(seg))
+	base = strings.TrimPrefix(base, "(")
+	base = strings.TrimSuffix(base, ")")
+	words := strings.Fields(shellmatch.Normalize(shellmatch.StripWrappers(base)))
+	if len(words) == 0 || !writerCommands[strings.ToLower(words[0])] {
+		return "", false
+	}
+	name := strings.ToLower(words[0])
+	for _, w := range words[1:] {
+		if strings.HasPrefix(w, "-") {
+			// flag（含 -i、-i.bak、--backup、--target=x 等）：-= 形态取值判。
+			if eq := strings.IndexByte(w, '='); eq >= 0 {
+				w = w[eq+1:]
+				if w == "" {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		if strings.HasPrefix(w, "$") || strings.HasPrefix(w, "`") || strings.HasPrefix(w, "$(") {
+			return "bash 写命令族 " + name + " 变量目标不可判权（宁严勿松）", true
+		}
+		if g.isProtectedPath(w) {
+			return "bash 写命令族 " + name + " 落保护文件 " + w, true
+		}
+	}
+	return "", false
 }

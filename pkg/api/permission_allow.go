@@ -60,7 +60,14 @@ func compileAllowRules(rules []string) (compiled []allowRule, unenforceable []st
 			continue
 		}
 		if tool == "bash" {
-			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowKindFor(target), pattern: shellmatch.Compile(target)})
+			pattern := shellmatch.Compile(target)
+			// 票 14 / GB-307：畸形前缀（引号内前缀等）编译产物永不匹配——
+			// 静默失效会制造「已配置=已放行」假象，归 unenforceable 告警。
+			if !pattern.Enforceable() {
+				unenforceable = append(unenforceable, rule)
+				continue
+			}
+			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowKindFor(target), pattern: pattern})
 			continue
 		}
 		if tool == "webfetch" && webFetchDenyTargetValid(target) {
