@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>实现笔记 — alignment-top-gaps（票 03）</title></head>
+<body>
+<h1>实现笔记 — 自定义命令三缺（票 03）</h1>
+<h2>设计决策</h2>
+<ul>
+<li><b>!cmd 语法形态</b>：官方文档口径是 `` !`cmd` ``（反引号包裹）。为降低 markdown 模板转义负担，同时接受 <code>!{cmd}</code> 花括号形态；两种均经 <code>hooks.SafetyCheck</code>（复用既有守卫，不另造轮子），30s 超时，工作目录优先会话 cwd 回落项目根。</li>
+<li><b>拒绝语义</b>：!cmd 被 SafetyCheck 拒绝 / @file 越界时，渲染为内联错误标记 <code>[!cmd 执行失败: …]</code> / <code>[@path 读取失败: …]</code>，不静默吞掉也不中断命令执行（与官方行为一致——展开结果进入 prompt）。</li>
+<li><b>优先级口径</b>：项目级 <code>.claude/commands/</code> &gt; 用户级 <code>~/.claude/commands/</code> &gt; 插件内 <code>commands/</code>，同名先到先得（<code>plugin.MergeCommands</code>，对齐官方 slash-commands 文档"离项目更近的定义优先"）。宿主还可经 <code>Options.CommandDirs</code> 注入更高优先级目录。</li>
+<li><b>纯 Render 保持字面</b>：<code>Command.Render</code> 维持既有纯参数替换语义（不执行 !cmd、不读 @file）；执行语义走新增 <code>RenderContext</code>——避免既有调用方（installer/admin 列表投影等）意外触发命令执行。</li>
+<li><b>frontmatter 消费位置</b>：SDK 只解析透传（<code>Command.AllowedTools/Model</code> + <code>Runtime.RenderCommandReport</code> 投影），收窄/切模型由宿主回合请求执行（<code>Request.ToolWhitelist/ModelName</code>），命令元数据不落盘、回合结束即失效。</li>
+</ul>
+<h2>偏离之处</h2>
+<ul>
+<li>票面写"模板 <code>!command</code>"，实现为 `` !`cmd` `` / <code>!{cmd}</code> 两种形态：裸 <code>!cmd</code> 会与正文中的感叹号冲突（如 "hello!" 后接单词），不安全；官方文档同样是反引号形态。</li>
+<li>allowed-tools 的 YAML 列表块形式（<code>- Tool</code> 逐行）未支持（简单解析器只吃单行），逗号/空白分隔的单行形式生效。</li>
+</ul>
+<h2>权衡取舍</h2>
+<ul>
+<li>!cmd 执行选 <code>cmd /C</code>（Windows）/<code>/bin/sh -c</code>（Unix），复用 hooks 包的平台 shell 口径而非 bash 工具的脚本物化通道——命令模板片段通常极短，物化脚本收益为零且复杂度高。</li>
+<li>命令回合工具收窄取「命令清单优先于会话 agent 白名单」的简单口径：命令是显式窄化声明，两者同时存在时以命令为准（不做交集合并，避免语义复杂化）。</li>
+</ul>
+<h2>待定问题</h2>
+<ul>
+<li>官方 frontmatter 另有 <code>context: fork</code> 等扩展键，票面未要求，未实现。</li>
+<li>allowed-tools 收窄仅作用于本回合主会话工具面，子代理派发的白名单继承走 SDK 既有 subagentToolWhitelist 链，未因命令而额外收窄——如需命令级子代理收窄，待用户定口径。</li>
+</ul>
+</body></html>

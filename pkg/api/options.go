@@ -460,6 +460,13 @@ type Options struct {
 	// 插件而非单资源），随 buildSubOptions 经 BaseOptions 继承给子 runtime。
 	DisabledPlugins []string
 
+	// CommandDirs 宿主显式注入的散置命令目录（每个目录下的 *.md 作为一个
+	// /command，票 03 缺口 1）。优先级最高的层：CommandDirs > 项目级
+	// <ProjectRoot>/.claude/commands > 用户级 ~/.claude/commands > 插件内
+	// commands/（同名先到先得，对齐官方 slash-commands 覆盖口径）。目录缺失
+	// 静默跳过。
+	CommandDirs []string
+
 	TypedHooks             []hooks.ShellHook
 	HookMiddleware         []hooks.Middleware
 	HookTimeout            time.Duration

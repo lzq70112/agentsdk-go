@@ -1,10 +1,24 @@
 package plugin
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"time"
 	"unicode"
+
+	"github.com/lzq70112/agentsdk-go/pkg/hooks"
+	"github.com/lzq70112/agentsdk-go/pkg/sysproc"
 )
+
+// bashExecTimeout 是 !command 内联执行的超时上限（票 03 风险条款）。
+const bashExecTimeout = 30 * time.Second
 
 // Command is one commands/<name>.md definition: YAML frontmatter metadata plus
 // a prompt template body. The SDK only stores and renders commands; deciding
@@ -14,10 +28,20 @@ type Command struct {
 	Description  string
 	ArgumentHint string
 	Template     string
+	// AllowedTools 与 Model 对齐官方 frontmatter：allowed-tools 在命令回合
+	// 内收窄工具面，model 指定命令回合使用的模型。解析为逗号分隔清单/裸名，
+	// 空串 = 不收窄/不切模型（由宿主消费，SDK 只存取）。
+	AllowedTools []string
+	Model        string
+	// Source 记录命令来源目录（plugin root / 项目 .claude / 用户 home），
+	// 供宿主展示与优先级排查；SDK 侧仅透传。
+	Source string
 }
 
 // Render substitutes $ARGUMENTS (whole argument string) and $1..$9 (positional
 // arguments split on whitespace; out-of-range becomes empty) in the template.
+// It never executes `!cmd` or reads `@file` — callers with execution semantics
+// use RenderContext.
 func (c Command) Render(args string) string {
 	out := strings.ReplaceAll(c.Template, "$ARGUMENTS", args)
 	fields := strings.Fields(args)
@@ -32,9 +56,145 @@ func (c Command) Render(args string) string {
 	return out
 }
 
+// RenderContext renders the template with argument substitution plus `!cmd`
+// inline execution (SafetyCheck guarded, 30s timeout, run in projectRoot cwd;
+// refused commands render as an inline error marker, never silently dropped)
+// and `@path` file reads (relative to projectRoot; paths escaping the root are
+// refused). projectRoot 为空时 @file 相对当前工作目录、!cmd 在当前目录执行。
+func (c Command) RenderContext(args, projectRoot, cwd string) string {
+	out := strings.ReplaceAll(c.Template, "$ARGUMENTS", args)
+	fields := strings.Fields(args)
+	for i := 0; i < 9; i++ {
+		token := "$" + fmt.Sprint(i+1)
+		val := ""
+		if i < len(fields) {
+			val = fields[i]
+		}
+		out = strings.ReplaceAll(out, token, val)
+	}
+	out = expandBashRefs(out, projectRoot, cwd)
+	out = expandFileRefs(out, projectRoot)
+	return out
+}
+
+var bashRefRe = regexp.MustCompile(`!\{([^}]+)\}|` + "`" + `!([^` + "`" + `]+)` + "`")
+
+// expandBashRefs replaces !{cmd} / `!cmd` inline bash invocations with their
+// stdout.官方文档口径是 `` !`cmd` `` 内联执行；这里同时接受 !{cmd} 花括号形态
+// 以避免反引号在 markdown 模板中的转义负担。
+func expandBashRefs(template, projectRoot, cwd string) string {
+	if !strings.Contains(template, "!") {
+		return template
+	}
+	return bashRefRe.ReplaceAllStringFunc(template, func(m string) string {
+		var cmd string
+		if groups := bashRefRe.FindStringSubmatch(m); len(groups) == 3 {
+			if groups[1] != "" {
+				cmd = groups[1]
+			} else {
+				cmd = groups[2]
+			}
+		}
+		out, err := execBashCommand(cmd, projectRoot, cwd)
+		if err != nil {
+			return fmt.Sprintf("[!cmd 执行失败: %v]", err)
+		}
+		return out
+	})
+}
+
+// execBashCommand 运行一条内联命令取 stdout：先过 hooks.SafetyCheck（危险
+// 命令拒绝，复用既有守卫不另造轮子），30s 超时，工作目录优先 cwd（会话 cwd）
+// 回落 projectRoot。平台 shell 选择复用 hooks.newShellCommand 的口径。
+func execBashCommand(command, projectRoot, cwd string) (string, error) {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return "", fmt.Errorf("empty command")
+	}
+	if err := hooks.SafetyCheck("bash", map[string]any{"command": command}); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), bashExecTimeout)
+	defer cancel()
+	cmd := newPluginShellCommand(ctx, command)
+	dir := strings.TrimSpace(cwd)
+	if dir == "" {
+		dir = strings.TrimSpace(projectRoot)
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = nil
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(stdout.String(), "\n"), nil
+}
+
+// expandFileRefs replaces @path references with file contents read relative to
+// projectRoot. Paths that escape the root (absolute paths, `..` traversal) are
+// refused with an inline marker rather than silently dropped.
+func expandFileRefs(template, projectRoot string) string {
+	if !strings.Contains(template, "@") {
+		return template
+	}
+	return fileRefRe.ReplaceAllStringFunc(template, func(m string) string {
+		path := strings.TrimSpace(fileRefRe.FindStringSubmatch(m)[1])
+		if path == "" {
+			return m
+		}
+		content, err := readCommandFileRef(path, projectRoot)
+		if err != nil {
+			return fmt.Sprintf("[@%s 读取失败: %v]", path, err)
+		}
+		return content
+	})
+}
+
+var fileRefRe = regexp.MustCompile(`@([^\s@]+)`)
+
+// readCommandFileRef reads one @file reference: relative to projectRoot (or
+// cwd when root is empty), absolute paths and any resolution escaping the root
+// are rejected so a command template cannot pull arbitrary host files.
+func readCommandFileRef(path, projectRoot string) (string, error) {
+	if filepath.IsAbs(path) {
+		return "", fmt.Errorf("absolute path not allowed")
+	}
+	base := strings.TrimSpace(projectRoot)
+	if base == "" {
+		var err error
+		base, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(filepath.Join(absBase, path))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBase, abs)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path escapes project root")
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(data), "\n"), nil
+}
+
 // parseCommandFile splits a commands/*.md file into frontmatter metadata and
-// template body. Frontmatter is optional for commands; only the description
-// and argument-hint keys are consumed.
+// template body. Frontmatter is optional for commands; description,
+// argument-hint, allowed-tools and model keys are consumed.
 func parseCommandFile(content string) (Command, error) {
 	trimmed := strings.TrimPrefix(content, "\uFEFF")
 	if !strings.HasPrefix(strings.TrimSpace(trimmed), "---") {
@@ -63,12 +223,50 @@ func parseCommandFile(content string) (Command, error) {
 	return Command{
 		Description:  meta["description"],
 		ArgumentHint: meta["argument-hint"],
+		AllowedTools: splitCommandToolList(meta["allowed-tools"]),
+		Model:        meta["model"],
 		Template:     body,
 	}, nil
 }
 
+// splitCommandToolList parses allowed-tools frontmatter: comma or whitespace
+// separated tool names; YAML list form (`allowed-tools:` line then `- Tool`)
+// is not supported by the simple parser and yields whatever the single-line
+// value carries. Empty value yields nil.
+func splitCommandToolList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	raw = strings.Trim(raw, "[]")
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func newPluginShellCommand(ctx context.Context, command string) *exec.Cmd {
+	trimmed := strings.TrimSpace(command)
+	if runtime.GOOS == "windows" {
+		cmd := exec.CommandContext(ctx, "cmd", "/C", trimmed)
+		sysproc.HideConsole(cmd)
+		return cmd
+	}
+	return exec.CommandContext(ctx, "/bin/sh", "-c", trimmed)
+}
+
 // splitYAMLSimple parses "key: value" / "key:" lines without pulling in a YAML
-// dependency for the two string keys commands use.
+// dependency for the string keys commands use.
 func splitYAMLSimple(line string) (string, string, bool) {
 	idx := strings.Index(line, ":")
 	if idx <= 0 {

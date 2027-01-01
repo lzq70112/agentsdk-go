@@ -145,12 +145,60 @@ func loadPluginCommands(pluginDir string) ([]Command, error) {
 			return nil, fmt.Errorf("plugin: %s: %w", path, err)
 		}
 		cmd.Name = strings.ToLower(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		cmd.Source = pluginDir
 		out = append(out, cmd)
 	}
 	sortCommands(out)
 	return out, nil
 }
 
+// LoadStandaloneCommands 从目录下的 *.md 加载散置命令（项目 .claude/commands/
+// 与用户 ~/.claude/commands/ 共用）：目录不存在返回空切片不报错（用户级目录
+// 跨项目，加载失败静默跳过——票 03 风险条款）。
+func LoadStandaloneCommands(dir string) ([]Command, error) {
+	files, err := listFilesByExt(dir, ".md")
+	if err != nil {
+		return nil, err
+	}
+	var out []Command
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("plugin: read %s: %w", path, err)
+		}
+		cmd, err := parseCommandFile(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("plugin: %s: %w", path, err)
+		}
+		cmd.Name = strings.ToLower(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		cmd.Source = dir
+		out = append(out, cmd)
+	}
+	sortCommands(out)
+	return out, nil
+}
+
+// MergeCommands 按官方优先级合并命令清单：项目级 > 用户级 > 插件（同名取
+// 先到先得，调用方按优先级顺序传入；与官方 slash-commands 文档的覆盖口径
+// 一致——离用户更近的定义不覆盖项目内定义）。
+func MergeCommands(layers ...[]Command) []Command {
+	seen := map[string]struct{}{}
+	var out []Command
+	for _, layer := range layers {
+		for _, cmd := range layer {
+			key := strings.ToLower(cmd.Name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, cmd)
+		}
+	}
+	sortCommands(out)
+	return out
+}
+
+// sortCommands sorts by command name.
 func sortCommands(cmds []Command) {
 	sort.Slice(cmds, func(i, j int) bool { return cmds[i].Name < cmds[j].Name })
 }

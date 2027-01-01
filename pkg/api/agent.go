@@ -401,7 +401,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		subagent:      subagent,
 		bash:          bash,
 		reminders:     newReminderEngine(),
-		commands:      pluginCommands(plugins),
+		commands:      resolveStandaloneCommands(opts),
 		fileStates:    fileStates,
 		prunes:        prunes,
 		modelSwitches: newSessionModelSwitches(),
