@@ -149,7 +149,7 @@ func ensureNoSymlink(path string) error {
 		return fmt.Errorf("sandbox: lstat failed for %s: %w", path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("sandbox: symlink rejected %s", path)
+		return fmt.Errorf("sandbox: symlink rejected %s: %w", path, ErrSymlinkDetected)
 	}
 	return openNoFollow(path)
 }

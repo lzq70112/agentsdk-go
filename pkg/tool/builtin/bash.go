@@ -114,7 +114,7 @@ const claudeEnvFileVar = "CLAUDE_ENV_FILE"
 // bashClaudeEnvFileEntries 读取 CLAUDE_ENV_FILE 指向的 env 文件并解析为
 // 环境条目：每行 KEY=VALUE（去引号），# 注释与空行忽略；变量未设置、文件
 // 缺失或解析失败均静默跳过（返回 nil）——注入是尽力而为，不阻断命令。
-func bashClaudeEnvFileEntries(env []string) []string {
+func bashClaudeEnvFileEntries(env []string, policy sandbox.FileSystemPolicy) []string {
 	filePath := ""
 	for _, entry := range env {
 		if k, v, ok := strings.Cut(entry, "="); ok && k == claudeEnvFileVar {
@@ -125,7 +125,20 @@ func bashClaudeEnvFileEntries(env []string) []string {
 	if filePath == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filePath)
+	// 票 02-c：env file 读取句柄化——policy 实现 OpenValidatedPolicy 时以
+	// OpenValidated 原子打开（校验+打开合一）；文件缺失/越界按既有口径静默
+	// 跳过（注入是尽力而为，不阻断命令）。旧策略回落 os.ReadFile。
+	data, err := func() ([]byte, error) {
+		if op, ok := policy.(sandbox.OpenValidatedPolicy); ok {
+			fh, herr := op.OpenValidated(filePath, false)
+			if herr != nil {
+				return nil, herr
+			}
+			defer fh.Close()
+			return io.ReadAll(fh)
+		}
+		return os.ReadFile(filePath)
+	}()
 	if err != nil {
 		return nil
 	}
@@ -292,7 +305,7 @@ func (b *BashTool) childEnv(ctx context.Context, env []string) []string {
 	out := bashChildEnv(env, allowlist)
 	// 票 05 子项 5：CLAUDE_ENV_FILE 指向的 env 文件在白名单过滤之后注入
 	// （hooks 注入通道不经名单）；文件缺失/未设置静默跳过。
-	if entries := bashClaudeEnvFileEntries(env); len(entries) > 0 {
+	if entries := bashClaudeEnvFileEntries(env, b.policy); len(entries) > 0 {
 		out = bashAppendEnv(out, entries...)
 	}
 	if b.networkProxy != "" {
@@ -732,6 +745,26 @@ func (b *BashTool) resolveWorkdir(params map[string]interface{}) (string, error)
 }
 
 func (b *BashTool) ensureDirectory(path string) (string, error) {
+	// 票 02-c：cwd 段句柄化——策略实现 OpenValidatedPolicy 时以
+	// OpenValidated(dir=true) 原子打开目录句柄（校验+打开合一，检查后被换
+	// symlink 的 W1/W2 残窗在读时刻拒绝）；Windows 无 chdir-by-handle，句柄
+	// 交付后即关（校验语义已收口，执行期残窗按设计 §4.2 已裁定口径接受）。
+	// 旧策略/测试桩回落 Validate+Stat（行为不劣于现状）。
+	if op, ok := b.policy.(sandbox.OpenValidatedPolicy); ok {
+		fh, err := op.OpenValidated(path, true)
+		if err != nil {
+			return "", err
+		}
+		info, serr := fh.Stat()
+		fh.Close()
+		if serr != nil {
+			return "", fmt.Errorf("workdir stat: %w", serr)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("workdir %s is not a directory", path)
+		}
+		return path, nil
+	}
 	if b.policy != nil {
 		if err := b.policy.Validate(path); err != nil {
 			return "", err
