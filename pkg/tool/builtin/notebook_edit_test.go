@@ -2,6 +2,7 @@ package toolbuiltin
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,10 +74,10 @@ func TestNotebookEditReplacePreservesOtherCellsByteForByte(t *testing.T) {
 	if !strings.Contains(text, `"print('replaced')\n"`) || !strings.Contains(text, `"print('line2')"`) {
 		t.Fatalf("source not replaced:\n%s", text)
 	}
-	// 其余 cell 语义不变：outputs、markdown cell、metadata 原样（写回保留原文件
-	// 的 1 空格缩进风格，按行内容断言而非原文空白形态）。
-	if !strings.Contains(text, `"hello\n"`) || !strings.Contains(text, `"# title\n"`) {
-		t.Fatalf("outputs/markdown cell lost:\n%s", text)
+	// 官方细节①（票07-补）：目标 code cell 的 outputs 已被清除，markdown cell、
+	// metadata 原样（写回保留原文件的 1 空格缩进风格，按行内容断言而非原文空白形态）。
+	if strings.Contains(text, `"hello\n"`) || !strings.Contains(text, `"# title\n"`) {
+		t.Fatalf("outputs not cleared / markdown cell lost:\n%s", text)
 	}
 	// 键序保持：原文件 metadata 在 nbformat 之前。
 	if strings.Index(text, `"metadata"`) > strings.Index(text, `"nbformat"`) {
@@ -95,8 +96,8 @@ func TestNotebookEditReplacePreservesOtherCellsByteForByte(t *testing.T) {
 		t.Fatalf("cells = %d, want 2", len(cellsArr))
 	}
 	cellA := cellsArr[0].(*jsonObject)
-	if outs, _ := cellA.get("outputs"); outs == nil {
-		t.Fatalf("outputs lost on target cell")
+	if _, ok := cellA.get("outputs"); ok {
+		t.Fatalf("outputs not cleared on target cell")
 	}
 }
 
@@ -231,6 +232,129 @@ func TestNotebookEditCompactInputStaysCompact(t *testing.T) {
 	}
 	if !strings.Contains(text, `"x=2"`) {
 		t.Fatalf("source not replaced:\n%s", text)
+	}
+}
+
+// 票07-官方细节①：replace code cell 后，写回 JSON 中该 cell 的
+// execution_count 与 outputs 被清除，其余 cell 的 outputs 不动。
+func TestNotebookEditReplaceCodeCellClearsExecutionState(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := writeTestNotebook(t, dir, "nb.ipynb")
+	tool := NewNotebookEditToolWithRoot(dir)
+
+	res, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": path,
+		"cell_id":       "cell-a",
+		"new_source":    "print('replaced')",
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("not success: %v", res.Output)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	root, derr := decodeJSONOrdered(updated)
+	if derr != nil {
+		t.Fatalf("re-decode: %v", derr)
+	}
+	cells, _ := root.(*jsonObject).get("cells")
+	cellsArr := cells.([]interface{})
+	cellA := cellsArr[0].(*jsonObject)
+	if _, has := cellA.get("execution_count"); has {
+		t.Fatalf("execution_count not cleared on replaced code cell")
+	}
+	if _, has := cellA.get("outputs"); has {
+		t.Fatalf("outputs not cleared on replaced code cell")
+	}
+	// 其余 cell 不动：markdown cell（cell-b）无 outputs/execution_count，此校验
+	// 改用一个带 outputs 的第二个 code cell 验证不被波及。
+	src := `{"cells":[{"cell_type":"code","id":"c1","execution_count":1,"outputs":[{"output_type":"stream"}],"source":["a=1\n"]},{"cell_type":"code","id":"c2","execution_count":7,"outputs":[{"output_type":"stream"}],"source":["b=2\n"]}],"metadata":{},"nbformat":4}`
+	path2 := filepath.Join(dir, "nb2.ipynb")
+	if err := os.WriteFile(path2, []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	if _, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": path2,
+		"cell_id":       "c1",
+		"new_source":    "a=3",
+	}); err != nil {
+		t.Fatalf("execute2: %v", err)
+	}
+	updated2, _ := os.ReadFile(path2)
+	root2, derr := decodeJSONOrdered(updated2)
+	if derr != nil {
+		t.Fatalf("re-decode2: %v", derr)
+	}
+	cells2, _ := root2.(*jsonObject).get("cells")
+	c2 := cells2.([]interface{})[1].(*jsonObject)
+	if ec, ok := c2.get("execution_count"); !ok || ec != json.Number("7") {
+		t.Fatalf("other cell execution_count disturbed: %v", ec)
+	}
+	if _, ok := c2.get("outputs"); !ok {
+		t.Fatalf("other cell outputs lost")
+	}
+}
+
+// 票07-官方细节②：insert 无 cell_id 时插到 cells[0]（官方语义），原首 cell 顺移。
+func TestNotebookEditInsertWithoutCellIDPrepends(t *testing.T) {
+	dir := cleanTempDir(t)
+	path := writeTestNotebook(t, dir, "nb.ipynb")
+	tool := NewNotebookEditToolWithRoot(dir)
+
+	if _, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": path,
+		"new_source":    "print('head')",
+		"cell_type":     "code",
+		"edit_mode":     "insert",
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	updated, _ := os.ReadFile(path)
+	root, derr := decodeJSONOrdered(updated)
+	if derr != nil {
+		t.Fatalf("re-decode: %v", derr)
+	}
+	cells, _ := root.(*jsonObject).get("cells")
+	cellsArr := cells.([]interface{})
+	if len(cellsArr) != 3 {
+		t.Fatalf("cells = %d, want 3", len(cellsArr))
+	}
+	first := cellsArr[0].(*jsonObject)
+	if src, ok := first.get("source"); !ok {
+		t.Fatal("first cell source missing")
+	} else if arr, ok := src.([]interface{}); !ok || arr[0] != "print('head')" {
+		t.Fatalf("new cell not at head: %v", src)
+	}
+	second := cellsArr[1].(*jsonObject)
+	if id, _ := second.getString("id"); id != "cell-a" {
+		t.Fatalf("original first cell not shifted: %v", id)
+	}
+}
+
+// 票07-官方细节③：非 UTF-8（GBK）notebook 拒改且报错清晰提示转码。
+func TestNotebookEditRejectsNonUTF8(t *testing.T) {
+	dir := cleanTempDir(t)
+	// 直接构造含非法 UTF-8 字节序列的 notebook（0xB1 单独出现不是合法 UTF-8）。
+	raw := []byte(`{"cells":[{"cell_type":"markdown","id":"c1","metadata":{},"source":["` + "\xB1\xEA" + `"]}],"metadata":{},"nbformat":4}`)
+	path := filepath.Join(dir, "gbk.ipynb")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	tool := NewNotebookEditToolWithRoot(dir)
+	_, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": path,
+		"cell_id":       "c1",
+		"new_source":    "ok",
+	})
+	if err == nil {
+		t.Fatal("expected error for non-UTF-8 notebook")
+	}
+	if !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("error should mention UTF-8: %v", err)
 	}
 }
 

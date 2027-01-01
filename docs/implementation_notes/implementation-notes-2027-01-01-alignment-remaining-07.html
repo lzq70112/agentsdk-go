@@ -1,0 +1,23 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>实现笔记 alignment-remaining-07</title></head><body>
+<h1>实现笔记 · 2027-01-01 · alignment-remaining 票 07（NotebookEdit 官方细节 + ToolSearch 正则）</h1>
+<h2>设计决策</h2>
+<ul>
+<li>ToolSearch 正则语义：票面给了「编译失败回落子串」与「报错」两个选项。核实官方 Claude Code ToolSearch 描述为「正则或模糊匹配」，选<b>regexp.Compile 失败回落子串匹配</b>（错误提示落进 schema description），保证非法正则不 panic 且行为可用。</li>
+<li>NotebookEdit 非 UTF-8 拒绝：用 <code>utf8.Valid(raw)</code>（字节级，覆盖 JSON 转义外层），错误文案与票 05 的 Edit 同构（"...is not valid UTF-8; convert ... to UTF-8 encoding before editing"）。票面允许两票共享 helper，但探测本身是一行标准库调用，抽 helper 反而过度设计——两票各自直接调用，票内声明等效同构。</li>
+<li>replace 清执行态条件：cell_type == "code" 才删 execution_count/outputs；markdown cell 本无这两键，delete 为 no-op。</li>
+</ul>
+<h2>偏离之处</h2>
+<ul>
+<li>旧测试 TestNotebookEditReplacePreservesOtherCellsByteForByte 原断言「目标 cell outputs 保留」，与新官方语义冲突，按票面风险项预告同步改为断言「outputs 被清除、markdown cell 保留」。</li>
+<li>本包存在其他并行线程 WIP（web_fetch.go 未完成、edit.go 缺 import、mcp_reconnect.go 新文件、pkg/api 票 06 WIP），本票未触碰；测试通过 GOFLAGS overlay 临时隔离这些 WIP 文件运行，工作树未做任何 reset/checkout/stash。</li>
+</ul>
+<h2>权衡取舍</h2>
+<ul>
+<li>insert 无 cell_id 由「追加末尾」改为「插到开头」：官方基线行为修正，既有按 append 语义写的用例仅上述一处，已同步。</li>
+<li>正则匹配作用于 name 与 description（均保持原 canonical 小写口径），开销可忽略（候选取仅延迟工具清单）。</li>
+</ul>
+<h2>待定问题</h2>
+<ul>
+<li>无。唯一已知失败 TestGlobToolExecuteValidatePathRejectsSymlinkMatch 为 Windows symlink 基线失败，不追。</li>
+</ul>
+</body></html>

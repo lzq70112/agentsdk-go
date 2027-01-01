@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -17,7 +18,7 @@ var toolSearchSchema = &tool.JSONSchema{
 	Properties: map[string]any{
 		"query": map[string]any{
 			"type":        "string",
-			"description": "Tool name or capability to search for among deferred tools.",
+			"description": "Tool name or capability to search for among deferred tools. Treated as a regular expression (invalid patterns fall back to substring matching).",
 		},
 		"names": map[string]any{
 			"type":        "array",
@@ -144,14 +145,23 @@ func toolSearchQuery(params map[string]any) (string, error) {
 	return query, nil
 }
 
+// matches 对 query 先按正则语义匹配（官方 ToolSearch 支持正则，票07）；正则
+// 编译失败时回落子串匹配，保证 query 非法不 panic、行为可用。
 func (t *ToolSearchTool) matches(query string, deferred []tool.Tool) []tool.Tool {
 	if len(deferred) == 0 {
 		return nil
 	}
+	re, reErr := regexp.Compile(query)
 	var matches []tool.Tool
 	for _, impl := range deferred {
 		name := canonicalNameKey(impl.Name())
 		desc := strings.ToLower(strings.TrimSpace(impl.Description()))
+		if reErr == nil {
+			if re.MatchString(name) || re.MatchString(desc) {
+				matches = append(matches, impl)
+			}
+			continue
+		}
 		if strings.Contains(name, query) || strings.Contains(desc, query) {
 			matches = append(matches, impl)
 		}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	crand "crypto/rand"
 
@@ -25,8 +26,8 @@ import (
 const notebookEditDescription = `Edits a cell of a Jupyter notebook (.ipynb) within the configured sandbox.
 Usage:
 - edit_mode: replace (default), insert, or delete.
-- replace: replaces the source of the cell identified by cell_id with new_source.
-- insert: inserts a new cell (cell_type + new_source required) AFTER the cell identified by cell_id; if cell_id is omitted the new cell is appended.
+- replace: replaces the source of the cell identified by cell_id with new_source; for code cells the stored execution_count and outputs are cleared (the cell is marked un-executed, matching the official NotebookEdit).
+- insert: inserts a new cell (cell_type + new_source required) AFTER the cell identified by cell_id; if cell_id is omitted the new cell is inserted at the beginning of the notebook.
 - delete: removes the cell identified by cell_id.
 - cell_id must match an existing cell id; the error lists available ids when it does not.
 - The notebook JSON structure (key order, metadata, outputs of other cells) is preserved, and the original indentation style is kept.`
@@ -40,7 +41,7 @@ var notebookEditSchema = &tool.JSONSchema{
 		},
 		"cell_id": map[string]interface{}{
 			"type":        "string",
-			"description": "The id of the cell to edit (insert: inserts after this cell; omitted on insert appends at the end).",
+			"description": "The id of the cell to edit (insert: inserts after this cell; omitted on insert prepends at the beginning).",
 		},
 		"new_source": map[string]interface{}{
 			"type":        "string",
@@ -163,6 +164,10 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
+	// 官方细节③：非 UTF-8 notebook 拒改（错误提示转码）。
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%s is not valid UTF-8; convert the notebook to UTF-8 encoding before editing", displayPath(path, n.base.root))
+	}
 	root, derr := decodeJSONOrdered(raw)
 	if derr != nil {
 		return nil, fmt.Errorf("%s is not a valid notebook (invalid JSON): %v", displayPath(path, n.base.root), derr)
@@ -194,6 +199,12 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 		}
 		cell := cells[idx].(*jsonObject)
 		cell.set("source", sourceLines(newSource))
+		// 官方细节①：replace code cell 清执行态——删 execution_count 与
+		// outputs，其余键与键序不动（对齐官方 NotebookEdit 标记未执行）。
+		if ct, ok := cell.getString("cell_type"); ok && ct == "code" {
+			cell.delete("execution_count")
+			cell.delete("outputs")
+		}
 	case notebookEditInsert:
 		newCell := &jsonObject{
 			keys: []string{"cell_type", "id", "metadata", "source"},
@@ -205,7 +216,8 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 			},
 		}
 		if cellID == "" {
-			cells = append(cells, newCell)
+			// 官方细节②：无 cell_id 插到开头（行为修正，原实现为追加末尾）。
+			cells = append([]interface{}{newCell}, cells...)
 		} else {
 			idx, err := findCellIndex(cells, cellID)
 			if err != nil {
@@ -433,6 +445,20 @@ func (o *jsonObject) getString(key string) (string, bool) {
 	}
 	s, ok := v.(string)
 	return s, ok
+}
+
+// delete 移除键且不破坏其余键序；键不存在时为 no-op。
+func (o *jsonObject) delete(key string) {
+	if _, exists := o.vals[key]; !exists {
+		return
+	}
+	delete(o.vals, key)
+	for i, k := range o.keys {
+		if k == key {
+			o.keys = append(o.keys[:i], o.keys[i+1:]...)
+			break
+		}
+	}
 }
 
 // decodeJSONOrdered 把 JSON 文本解析为保序结构（对象 *jsonObject、数组
