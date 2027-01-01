@@ -202,6 +202,13 @@ func classifySegment(seg string) ReadOnlyVerdict {
 			return ReadOnlyDangerous
 		}
 		if !gitReadOnlySubcommands[strings.ToLower(words[1])] {
+			// 票 07 / GB-208：`git config` 可写 .git/config、~/.gitconfig（如
+			// `git config core.fsmonitor <命令>` 借 fsmonitor 钩子写盘+执行），
+			// 不入无条件只读面；仅无 value 的查询形态（--get/--get-all/
+			// --get-regexp/--list 等只读 flag）直通，带 value/unset 转审批。
+			if strings.EqualFold(words[1], "config") && isGitConfigQuery(words[2:]) {
+				return ReadOnlyYes
+			}
 			return ReadOnlyDangerous
 		}
 		// git -C other status：切仓执行，官方 "git in another repository" prompt。
@@ -220,6 +227,29 @@ func classifySegment(seg string) ReadOnlyVerdict {
 	return ReadOnlyYes
 }
 
+// isGitConfigQuery 报告 git config 的参数是否全为只读查询形态：查询 flag
+//（--get/--get-all/--get-regexp/--list/--show-origin 等展示类）或裸 key
+//（不含 value 的位置参数至多一个，且不得是 --unset/--set 等 flag）。有 value
+// 或写 flag → 非查询。
+func isGitConfigQuery(args []string) bool {
+	// 位置参数（key/value）：key 之外再多一个即 value，写形态。
+	positionals := 0
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			switch strings.ToLower(strings.TrimLeft(a, "-")) {
+			case "get", "get-all", "get-regexp", "list", "show-origin", "show-scope", "show-names", "null", "z", "includes", "no-includes", "default", "url", "type", "name-only":
+				continue
+			default:
+				return false // --unset/--file/--edit/--set 等
+			}
+		}
+		positionals++
+		if positionals > 1 {
+			return false
+		}
+	}
+	return true
+}
 
 // dangerousFlag 按官方逐条清单检查只读命令的危险 flag。
 func dangerousFlag(name string, args []string) bool {

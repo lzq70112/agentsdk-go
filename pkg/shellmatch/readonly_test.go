@@ -98,3 +98,31 @@ func repeat(t *testing.T, s string, n int) string {
 	}
 	return string(b)
 }
+
+// 票 07 / GB-208：git config 可写 .git/config 与 ~/.gitconfig（如
+// `git config core.fsmonitor <命令>` 借 hooks 实现写盘+执行逃逸），不再是
+// 无条件只读形态。仅无 value 的查询形态（--get / --get-all / --get-regexp、
+// 以及不落 value 的裸 key 查询）保持直通；带 value 的写形态转审批。
+func TestClassifyReadOnlyGitConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want ReadOnlyVerdict
+	}{
+		{"config set", "git config core.fsmonitor touch /tmp/pwn", ReadOnlyDangerous},
+		{"config set plain", "git config user.name a", ReadOnlyDangerous},
+		{"config get flag", "git config --get user.name", ReadOnlyYes},
+		{"config get-all", "git config --get-all user.name", ReadOnlyYes},
+		{"config get-regexp", "git config --get-regexp '^core\\.'", ReadOnlyYes},
+		{"config unset", "git config --unset user.name", ReadOnlyDangerous},
+		{"config list", "git config --list", ReadOnlyYes},
+		{"config file write", "git config --file .git/config x y", ReadOnlyDangerous},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyReadOnly(c.cmd); got != c.want {
+				t.Fatalf("ClassifyReadOnly(%q) = %v, want %v", c.cmd, got, c.want)
+			}
+		})
+	}
+}
