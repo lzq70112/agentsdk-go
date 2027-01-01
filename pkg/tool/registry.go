@@ -1453,6 +1453,18 @@ func (r *remoteTool) Execute(ctx context.Context, params map[string]interface{})
 			output = string(payload)
 		}
 	}
+	// 票 13 GA-S3-02：isError=true 是 MCP 的业务失败语义（非 transport 错误），
+	// 包装成 Success:true 会让模型把失败当成功继续推进。修后透传失败语义，
+	// 错误文本仍留在 Output 供模型诊断。
+	if res.IsError {
+		err := fmt.Errorf("mcp tool %s returned an error result: %s", remoteName, output)
+		return &ToolResult{
+			Success: false,
+			Output:  output,
+			Error:   err,
+			Data:    res.Content,
+		}, nil
+	}
 	return &ToolResult{
 		Success: true,
 		Output:  output,
