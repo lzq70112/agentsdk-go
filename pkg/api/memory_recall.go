@@ -452,6 +452,14 @@ func (rt *Runtime) beginLLMRecall(prep *preparedRun, llm memoryLLMSelector, quer
 	sessionID := strings.TrimSpace(prep.normalized.SessionID)
 	rt.memory.recallMu.Lock()
 	reuse := rt.memory.recallReuse[sessionID]
+	// 票 19 / B-DEF-21：额度消耗延迟到「选择结果可用」确认之后——先探查
+	// filterSurfacedMemories 结果，全滤空（本回合无可注入记忆）时不动 turns
+	// 也不删缓存条目。否则每次全滤空回合都在烧沿用期，一次选择服务
+	// memoryRecallReuseTurns 条**合格**消息的降频意图名存实亡。
+	if reuse != nil && len(filterSurfacedMemories(reuse.selected, surfaced)) == 0 {
+		rt.memory.recallMu.Unlock()
+		return
+	}
 	if reuse != nil {
 		reuse.turns++
 		if reuse.turns >= memoryRecallReuseTurns {

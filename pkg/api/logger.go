@@ -37,6 +37,9 @@ var emptyAPILogConfig = &apiLogConfig{}
 type apiLogger struct {
 	mu  sync.Mutex
 	cfg atomic.Pointer[apiLogConfig]
+	// capture 非空时启用内存 sink（测试注入）：printf/warnf 把日志追加进
+	// 切片而不落文件，便于断言日志同构性。
+	capture *[]string
 }
 
 // config 返回当前配置快照；未 init 时返回默认空配置（语义同原初始实例）。
@@ -89,6 +92,12 @@ func (l *apiLogger) warnf(format string, args ...any) {
 }
 
 func (l *apiLogger) writeToFile(cfg *apiLogConfig, msg string) {
+	if l.capture != nil {
+		l.mu.Lock()
+		*l.capture = append(*l.capture, msg)
+		l.mu.Unlock()
+		return
+	}
 	if cfg.path == "" {
 		return
 	}

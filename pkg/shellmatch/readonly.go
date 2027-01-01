@@ -41,7 +41,7 @@ var gitReadOnlySubcommands = map[string]bool{
 	"status": true, "log": true, "diff": true, "show": true, "branch": true,
 	"ls-files": true, "ls-remote": true, "rev-parse": true, "blame": true,
 	"describe": true, "shortlog": true, "reflog": true,
-	"help": true, "config": true,
+	"help": true,
 }
 
 // ClassifyReadOnly 对整条复合命令做 read-only 语义判定。规则基准为官方
@@ -133,12 +133,9 @@ func compoundHazards(segs []string) bool {
 			if len(words) > 1 && words[1] != "." && words[1] != ".." && !strings.HasPrefix(words[1], "-") {
 				// 官方："A cd into a path inside your working directories ...
 				// is also read-only"。字符串层无法判路径是否在沙箱内，一律按
-				// 切目录处理（宁严勿松，`cd packages/api && ls` 的相对单级
-				// 目录用无 / 前缀判定放行）。
-				if !strings.HasPrefix(words[1], "/") && !strings.Contains(words[1], "/") {
-					// 同目录相对形态（cd doc 类单级目录名）仍视为切目录，
-					// 但 ls 等只读命令组合不触发；只有 git/重定向组合触发。
-				}
+				// 切目录处理（宁严勿松）。相对单级目录名（cd doc，票 19 删除
+				// 此前的空 if 残留分支）同样视为切目录——但 ls 等只读命令组合
+				// 不触发，只有 git/重定向组合触发。
 				sawNonLocalCd = true
 			}
 		case "git":
@@ -222,6 +219,7 @@ func classifySegment(seg string) ReadOnlyVerdict {
 	}
 	return ReadOnlyYes
 }
+
 
 // dangerousFlag 按官方逐条清单检查只读命令的危险 flag。
 func dangerousFlag(name string, args []string) bool {

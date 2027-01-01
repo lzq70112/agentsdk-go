@@ -76,5 +76,10 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	c.notifyArchive(sessionID, CompactTriggerReactive, snapshot[:cut], snapshot[cut:])
 	// 票 12 P2：PostCompact 事件（reactive 触发）。
 	c.emitPostCompact(sessionID, CompactTriggerReactive, len(summary))
+	// 票 19 / GB-401：reactive 压缩与 manual/threshold 路径同构的 before/after
+	// 观测日志——prompt too long 兜底压缩是爆窗自愈行为，缺日志时宿主无法事后
+	// 定位上下文断崖回收（threshold 路径见 compact.go executed、manual 见
+	// slash_commands.go）。
+	runtimeLogger.printf("[compact] reactive: before=%d after=%d summaryChars=%d session=%s", len(snapshot), len(out), len(summary), sessionID)
 	return true, nil
 }
