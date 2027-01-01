@@ -39,14 +39,19 @@ func TestCompactSessionManualCompactsBelowThreshold(t *testing.T) {
 	}
 }
 
+// 票 12 ②：历史无可压缩区间改为幂等成功（compacted=false、无错）——并发 /
+// 先行请求已压缩过属正常成功路径；宿主不再回「没有可压缩」误导文案。
 func TestCompactSessionNothingToCompact(t *testing.T) {
 	rt := newTestRuntime(t, staticModel{content: "<summary>ok</summary>"}, CompactConfig{Enabled: true, PreserveCount: 5})
 	hist, _ := rt.histories.Get("s")
 	hist.Append(msgWithTokens("user", 5))
 
-	_, _, err := rt.CompactSession(context.Background(), "s")
-	if !errors.Is(err, ErrCompactNothingToCompact) {
-		t.Fatalf("expected ErrCompactNothingToCompact, got %v", err)
+	compacted, _, err := rt.CompactSession(context.Background(), "s")
+	if err != nil {
+		t.Fatalf("expected idempotent success, got err %v", err)
+	}
+	if compacted {
+		t.Fatalf("expected compacted=false, got true")
 	}
 }
 

@@ -16,8 +16,9 @@ import (
 // 触发判断从「token 水位」换成「无条件 + 最小条数守卫」。
 //
 // 守卫：会话忙（在途回合）拒绝——压缩改写 History，与在途回合的写入互踩；
-// 历史条数不足（≤ PreserveCount，即无可压缩区间）拒绝——把会话压空不是
-// 压缩，语义上应明确告知「无事可压」而非静默成功。
+// 历史没有可压缩区间（未加载或条数不足，含已被并发请求压过）时按票 12 ②
+// 幂等成功返回（compacted=false、无错），宿主据此回「当前上下文没有可压缩
+// 的历史」之外的成功态文案（实际未执行压缩）。
 
 // CompactSession 手动压缩指定会话的历史：无论 token 水位是否达到阈值，只要
 // 存在可压缩区间就执行一次压缩（摘要 + 保留最近 PreserveCount 条 + 归档 +
@@ -25,7 +26,7 @@ import (
 //
 // 返回的错误（errors.Is 可判别）：
 //   - ErrSessionBusy：会话有在途回合；
-//   - ErrCompactNothingToCompact：历史没有可压缩区间（条数不足）；
+//   - ErrCompactNothingToCompact：会话未加载；
 //   - 其他：摘要模型调用失败等。
 func (rt *Runtime) CompactSession(ctx context.Context, sessionID string) (compacted bool, summaryChars int, err error) {
 	if rt == nil || rt.compactor == nil {
@@ -60,6 +61,10 @@ func (c *compactor) manualCompact(ctx context.Context, hist *message.History, md
 
 // manualCompactWithFocus 是 manualCompact 的 focus 变体（票 01）：focus 非空时
 // 拼入摘要 prompt 的侧重指令段；其余链路与 manualCompact 逐行同构。
+//
+// 票 12 ② 幂等语义：历史已无可压缩区间（条数不足，或已被并发/先行请求压缩
+// 过）时返回 (false, 0, nil)——幂等成功而非 ErrCompactNothingToCompact。后者的
+// 语义收窄为「会话未加载」（Runtime.CompactSession 入口处仍会报）。
 func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.History, mdl model.Model, sessionID, focus string) (bool, int, error) {
 	if c == nil || hist == nil || !c.cfg.Enabled {
 		return false, 0, errors.New("api: compaction is not enabled")
@@ -75,8 +80,13 @@ func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.Hi
 
 	snapshot := hist.All()
 	preserve := c.cfg.PreserveCount
+	// 票 12 ②：manualCompactWithFocus 全程持 compactor.mu，同会话并发两次
+	// /compact 在此天然串行——后到者看到的已是压缩后历史（无可压区间），按
+	// 幂等成功返回（compacted=false、无错），不误报 ErrCompactNothingToCompact：
+	// 「本次已被先行请求压过」是正常成功路径，宿主不应回「没有可压缩」误导
+	// 用户，也不得对已压缩历史再压一次（双倍模型成本）。
 	if preserve >= len(snapshot) {
-		return false, 0, fmt.Errorf("%w: only %d messages, nothing to compact", ErrCompactNothingToCompact, len(snapshot))
+		return false, 0, nil
 	}
 
 	cut := len(snapshot) - preserve
@@ -87,7 +97,7 @@ func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.Hi
 		}
 	}
 	if cut <= 0 {
-		return false, 0, fmt.Errorf("%w: nothing to compact", ErrCompactNothingToCompact)
+		return false, 0, nil
 	}
 
 	// 触发方式 manual：与 threshold 同链路、不同标记，宿主归档与事件侧可区分。

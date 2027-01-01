@@ -57,12 +57,20 @@ func (s *sessionThrashingStates) recordFailure(sessionID string) {
 	st.failures++
 }
 
-// notifyOnce 在熔断生效后发一次用户可见反馈（重复触发不再发）。
+// notifyOnce 在熔断生效后发一次用户可见反馈（重复触发不再发）。是否通知与
+// 熔断状态（state）在同一锁窗口内判定（票 12 ①）：若 recordSuccess 已先清零
+// 该会话（恢复），这里直接放弃发送——恢复后的会话不得再收到「熔断」通知，
+// 避免「判定在锁内、发送在锁外」的竞态窗口错发。
 func (s *sessionThrashingStates) notifyOnce(sessionID string, h *runtimeHookAdapter) {
 	if s == nil || h == nil {
 		return
 	}
 	s.mu.Lock()
+	if st, ok := s.state[sessionID]; !ok || st == nil || st.failures <= 0 {
+		// 已恢复（state 被清）或从未熔断：不发通知。
+		s.mu.Unlock()
+		return
+	}
 	already := s.notified[sessionID]
 	s.notified[sessionID] = true
 	s.mu.Unlock()
