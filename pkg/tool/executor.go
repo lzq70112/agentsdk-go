@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 )
@@ -93,8 +94,10 @@ func (e *Executor) Execute(ctx context.Context, call Call) (*CallResult, error) 
 }
 
 // ExecuteAll runs the provided calls concurrently and preserves ordering in the
-// returned slice. Each call is isolated with its own parameter copy. Execution
-// stops early when the context is cancelled; tools observe ctx directly.
+// returned slice. Each call is isolated with its own parameter copy. A call
+// whose context is already cancelled before launch is skipped with ctx.Err();
+// cancellation during a running call is only observed if the tool itself
+// watches ctx (ExecuteAll does not abort running tools mid-flight).
 func (e *Executor) ExecuteAll(ctx context.Context, calls []Call) []CallResult {
 	results := make([]CallResult, len(calls))
 	var wg sync.WaitGroup
@@ -171,5 +174,9 @@ func applyOutputLimit(tool Tool, result *ToolResult, fallback int) {
 		return
 	}
 	originalSize := len(result.Output)
-	result.Output = result.Output[:limit] + "\n... [truncated, showing first " + strconv.Itoa(limit) + " of " + strconv.Itoa(originalSize) + " bytes]"
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(result.Output[cut]) {
+		cut--
+	}
+	result.Output = result.Output[:cut] + "\n... [truncated, showing first " + strconv.Itoa(cut) + " of " + strconv.Itoa(originalSize) + " bytes]"
 }

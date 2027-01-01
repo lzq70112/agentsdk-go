@@ -10,6 +10,16 @@ type JSONSchema struct {
 	Minimum    *float64               `json:"minimum,omitempty"`
 	Maximum    *float64               `json:"maximum,omitempty"`
 	Items      *JSONSchema            `json:"items,omitempty"`
+
+	// 下方约束键不在校验子集内（GA-S4-05），仅在验证时用于告警留痕。
+	MinLength int `json:"minLength,omitempty"`
+	MaxLength int `json:"maxLength,omitempty"`
+	MinItems  int `json:"minItems,omitempty"`
+}
+
+// hasUnenforcedConstraints 报告 schema 是否携带了校验器尚未实现的约束键。
+func (s *JSONSchema) hasUnenforcedConstraints() bool {
+	return s.MinLength > 0 || s.MaxLength > 0 || s.MinItems > 0
 }
 
 // ToolSchema defines the structure for tool definitions passed to LLM.

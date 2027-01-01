@@ -3,6 +3,7 @@ package tool
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"reflect"
 	"regexp"
@@ -83,6 +84,12 @@ func (v DefaultValidator) validateValue(value any, schema *JSONSchema, path stri
 		}
 	}
 
+	// 本仓库 JSONSchema 子集未实现 minLength/maxLength/minItems 等约束；
+	// 静默忽略会让调用方误以为已被校验，记告警留痕（GA-S4-05）。
+	if schema.hasUnenforcedConstraints() {
+		log.Printf("tool validator: schema constraints (minLength/maxLength/minItems) ignored at %q: not implemented", path)
+	}
+
 	switch expectedType {
 	case "object":
 		obj, ok := value.(map[string]interface{})
@@ -91,7 +98,7 @@ func (v DefaultValidator) validateValue(value any, schema *JSONSchema, path stri
 		}
 		for _, field := range schema.Required {
 			if _, exists := obj[field]; !exists {
-				return fmt.Errorf("missing required field: %s", joinPath(path, field))
+				return wrapFieldError(path, fmt.Errorf("missing required field: %s", field))
 			}
 		}
 		for key, child := range obj {

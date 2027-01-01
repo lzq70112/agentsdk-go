@@ -34,7 +34,7 @@ func TestValidatorNestedObjectValidation(t *testing.T) {
 	err := v.Validate(map[string]any{
 		"user": map[string]any{"age": 30},
 	}, schema)
-	if err == nil || !strings.Contains(err.Error(), "missing required field: user.name") {
+	if err == nil || !strings.Contains(err.Error(), "field user: missing required field: name") {
 		t.Fatalf("expected missing nested required error, got %v", err)
 	}
 }
@@ -76,7 +76,7 @@ func TestValidatorArrayItemsValidation(t *testing.T) {
 			map[string]any{"name": "b"},
 		},
 	}, schema)
-	if err == nil || !strings.Contains(err.Error(), "missing required field: people[1].role") {
+	if err == nil || !strings.Contains(err.Error(), "field people[1]: missing required field: role") {
 		t.Fatalf("expected missing required error for array item, got %v", err)
 	}
 }
