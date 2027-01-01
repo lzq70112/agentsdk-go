@@ -1600,6 +1600,10 @@ func (v *bashCommandValidator) SetMaxCommandBytes(n int) {
 	if v == nil {
 		return
 	}
+	// 0/负值会静默关闭长度校验（GA-S4-18），归一化回默认值。
+	if n <= 0 {
+		n = 32768
+	}
 	v.mu.Lock()
 	v.maxCommandBytes = n
 	v.mu.Unlock()
@@ -1608,6 +1612,9 @@ func (v *bashCommandValidator) SetMaxCommandBytes(n int) {
 func (v *bashCommandValidator) SetMaxArgs(n int) {
 	if v == nil {
 		return
+	}
+	if n <= 0 {
+		n = 512
 	}
 	v.mu.Lock()
 	v.maxArgs = n

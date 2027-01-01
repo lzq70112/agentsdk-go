@@ -94,6 +94,13 @@ func (g *GrepTool) searchDirectory(ctx context.Context, root string, re *regexp.
 		}
 
 		if d.IsDir() {
+			// VCS 元数据目录硬剪枝（票 18 GA-S4-08）：对齐 glob 的
+			// vcsPruningFS——.git 等体量巨大且无搜索价值，无论是否 respect
+			// gitignore 都不进入。根目录本身是 VCS 目录时不剪（显式指定即信任）。
+			if path != root {
+				if _, banned := excludedVCSDirsSet[d.Name()]; banned {
+					return filepath.SkipDir
+				}
 			}
 			if relativeDepth(root, path) > g.maxDepth {
 				// 深度剪枝标记（票 13 GA-S3-05）：静默 SkipDir 会让模型把
@@ -325,21 +332,24 @@ func surroundingLines(lines []string, idx, before, after int) ([]string, []strin
 	return beforeLines, afterLines
 }
 
-func applyWindow[T any](items []T, offset, head int) ([]T, bool) {
+func applyWindow[T any](items []T, offset, head int) ([]T, bool, bool) {
 	if len(items) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	if offset >= len(items) {
-		return nil, true
+		// offset 越界（纯翻页超尾）不标 truncated（票 18 GA-S4-07）：结果集
+		// 完整（为空），标 truncated 会误导模型以为还有更多命中。
+		return nil, false, true
 	}
 	end := len(items)
 	if head > 0 && offset+head < end {
 		end = offset + head
 	}
 	truncated := offset > 0 || end < len(items)
-	return items[offset:end], truncated
+	return items[offset:end], truncated, false
 }
 
+const grepNoMoreResultsNote = "no more results (offset beyond available matches)"
 
 func uniqueFiles(matches []GrepMatch) []string {
 	seen := make(map[string]struct{})
@@ -445,32 +455,36 @@ func appendTruncatedNote(output string, truncated bool, shown int) string {
 }
 
 func formatGrepOutput(mode string, matches []GrepMatch, lineNumbers bool, headLimit, offset int, searchTruncated bool) formattedGrepResult {
+	// pastEnd：offset 越界（纯翻页超尾）——结果完整为空，输出「无更多结果」
+	// 提示且不标 truncated（票 18 GA-S4-07）；正常窗口内翻页仍标 truncated。
+	pastEnd := len(matches) > 0 && offset >= len(matches)
+	truncated := searchTruncated
 	switch mode {
 	case "content":
-		window, paginated := applyWindow(matches, offset, headLimit)
-		truncated := searchTruncated || paginated
+		window, paginated, _ := applyWindow(matches, offset, headLimit)
+		truncated = truncated || paginated
 		return formattedGrepResult{
-			output:       appendTruncatedNote(formatContentOutput(window, lineNumbers), truncated, len(window)),
+			output:       formatPagedOutput(formatContentOutput(window, lineNumbers), truncated, pastEnd, len(window)),
 			matches:      window,
 			displayCount: len(window),
 			truncated:    truncated,
 		}
 	case "count":
 		counts := collectFileCounts(matches)
-		window, paginated := applyWindow(counts, offset, headLimit)
-		truncated := searchTruncated || paginated
+		window, paginated, _ := applyWindow(counts, offset, headLimit)
+		truncated = truncated || paginated
 		return formattedGrepResult{
-			output:       appendTruncatedNote(formatCountOutput(window), truncated, len(window)),
+			output:       formatPagedOutput(formatCountOutput(window), truncated, pastEnd, len(window)),
 			counts:       countsToMap(window),
 			displayCount: len(window),
 			truncated:    truncated,
 		}
 	default:
 		files := uniqueFiles(matches)
-		window, paginated := applyWindow(files, offset, headLimit)
-		truncated := searchTruncated || paginated
+		window, paginated, _ := applyWindow(files, offset, headLimit)
+		truncated = truncated || paginated
 		return formattedGrepResult{
-			output:       appendTruncatedNote(formatFilesOutput(window), truncated, len(window)),
+			output:       formatPagedOutput(formatFilesOutput(window), truncated, pastEnd, len(window)),
 			files:        window,
 			displayCount: len(window),
 			truncated:    truncated,
@@ -478,3 +492,11 @@ func formatGrepOutput(mode string, matches []GrepMatch, lineNumbers bool, headLi
 	}
 }
 
+// formatPagedOutput 统一翻页输出：越界给「无更多结果」，窗口内裁剪给
+// truncated 注记，其余原样。
+func formatPagedOutput(output string, truncated, pastEnd bool, shown int) string {
+	if pastEnd {
+		return grepNoMoreResultsNote
+	}
+	return appendTruncatedNote(output, truncated, shown)
+}

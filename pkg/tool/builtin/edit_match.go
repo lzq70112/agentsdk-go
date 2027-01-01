@@ -185,10 +185,7 @@ func buildRuneText(content string) *runeText {
 	rt.byteOff = append(rt.byteOff, len(content))
 	rt.norm = make([]rune, len(rt.byteOff)-1)
 	for k := range rt.norm {
-		r, width := utf8.DecodeRuneInString(content[rt.byteOff[k]:])
-		if r == utf8.RuneError && width <= 1 {
-			r = utf8.RuneError
-		}
+		r, _ := utf8.DecodeRuneInString(content[rt.byteOff[k]:])
 		rt.norm[k] = normalizeRune(r)
 	}
 	return rt

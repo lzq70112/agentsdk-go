@@ -65,6 +65,9 @@ type webFetchCacheEntry struct {
 	content   string
 	finalURL  string
 	expiresAt time.Time
+	// truncated 记录正文是否被上限裁剪（票 18 GA-S4-11）：缓存命中路径
+	// 须同样透出截断标记，否则被截断页面二次读取静默显示为完整正文。
+	truncated bool
 }
 
 // webFetchCache 是实例级缓存：同一 Runtime 的工具实例共享，跨实例隔离
@@ -84,13 +87,14 @@ func (c *webFetchCache) get(rawURL string) (webFetchCacheEntry, bool) {
 	return e, true
 }
 
-func (c *webFetchCache) set(rawURL, finalURL, content string) {
+func (c *webFetchCache) set(rawURL, finalURL, content string, truncated bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries[rawURL] = webFetchCacheEntry{
 		content:   content,
 		finalURL:  finalURL,
 		expiresAt: time.Now().Add(webFetchCacheTTL),
+		truncated: truncated,
 	}
 }
 
@@ -125,6 +129,20 @@ func NewWebFetchToolWithOptions(opts WebFetchOptions) *WebFetchTool {
 	}
 	w.client = &http.Client{
 		Timeout: webFetchTimeout,
+		// 票 08 / GB-205：transport 级 Dial Control——解析出的 IP 落内网
+		// （loopback/私网/链路本地）而目标域名策略未放行该内网面时拒绝连接
+		// （DNS rebinding 复核）。loopback 直抓豁免维持既有口径：host 字面
+		// 量本身是 localhost/loopback IP 时放行（本地明文服务是默认白名单
+		// 唯一放行面），仅拦截「公网域名解析进内网」的形态。
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if err := checkWebFetchDialAddr(addr); err != nil {
+					return nil, err
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			},
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("too many redirects (max %d)", maxRedirects)
@@ -277,32 +295,46 @@ func (w *WebFetchTool) Execute(ctx context.Context, params map[string]interface{
 			Data:    map[string]interface{}{"url": finalURL, "error": "http_error"},
 		}, nil
 	}
-	w.cache.set(fetchURL, finalURL, content)
-	return w.result(content, finalURL, false), nil
+	w.cache.set(fetchURL, finalURL, content, bodyTruncated)
+	return w.result(content, finalURL, false, bodyTruncated), nil
 }
 
-func (w *WebFetchTool) result(content, finalURL string, cached bool) *tool.ToolResult {
+func (w *WebFetchTool) result(content, finalURL string, cached, bodyTruncated bool) *tool.ToolResult {
+	data := map[string]interface{}{
+		"url":            finalURL,
+		"cached":         cached,
+		"body_truncated": bodyTruncated,
+	}
+	output := content
+	if bodyTruncated {
+		// 截断标记（票 18 GA-S4-11）：模型需能区分「页面就这么多」与「被截断」。
+		// 标记替换输出尾部等长内容，保证 Output 总量不超正文上限（既有
+		// 上限断言依赖）。
+		note := "\n[note] body truncated at size limit"
+		if len(output) >= len(note) {
+			output = output[:len(output)-len(note)] + note
+		} else {
+			output = note
+		}
+	}
 	return &tool.ToolResult{
 		Success: true,
-		Output:  content,
-		Data: map[string]interface{}{
-			"url":    finalURL,
-			"cached": cached,
-		},
+		Output:  output,
+		Data:    data,
 	}
 }
 
-func (w *WebFetchTool) fetch(ctx context.Context, fetchURL string) (string, string, error) {
+func (w *WebFetchTool) fetch(ctx context.Context, fetchURL string) (string, string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
-		return "", "", fmt.Errorf("webfetch: cannot build request: %w", err)
+		return "", "", false, fmt.Errorf("webfetch: cannot build request: %w", err)
 	}
 	req.Header.Set("User-Agent", "agentsdk-go/1.0 (WebFetch tool)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5")
 
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("webfetch: request failed: %w", err)
+		return "", "", false, fmt.Errorf("webfetch: request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -310,17 +342,27 @@ func (w *WebFetchTool) fetch(ctx context.Context, fetchURL string) (string, stri
 	if w.opts.MaxBodyBytes > 0 {
 		bodyCap = w.opts.MaxBodyBytes
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap))
-	if err != nil {
-		return "", "", fmt.Errorf("webfetch: read response: %w", err)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyCap))
+	if readErr != nil {
+		return "", "", false, fmt.Errorf("webfetch: read response: %w", readErr)
+	}
+	// 截断检测（票 18 GA-S4-11）：LimitReader 恰好读满 bodyCap 且响应体还有
+	// 剩余时，正文被裁剪——透出截断标记，模型才能区分「页面就这么多」与
+	// 「被截断」。
+	bodyTruncated := false
+	if int64(len(body)) == bodyCap {
+		var probe [1]byte
+		if n, _ := io.ReadFull(resp.Body, probe[:]); n > 0 {
+			bodyTruncated = true
+		}
 	}
 	finalURL := resp.Request.URL.String()
 	content := webFetchBodyToText(body, resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode >= 400 {
-		return "", finalURL, fmt.Errorf("webfetch: HTTP %d: %s\n\n%s", resp.StatusCode, resp.Status, content)
+		return "", finalURL, false, fmt.Errorf("webfetch: HTTP %d: %s\n\n%s", resp.StatusCode, resp.Status, content)
 	}
-	return content, finalURL, nil
+	return content, finalURL, bodyTruncated, nil
 }
 
 func parseWebFetchURL(params map[string]interface{}) (string, error) {
@@ -427,6 +469,8 @@ func webFetchHTMLToText(html string) string {
 }
 
 func webFetchRemoveTagBlock(html, tag string) string {
+	// ToLower 只做一次（票 13 GA-S3-06：循环内对剩余串反复 ToLower 是 O(n²)）；
+	// 小写视图与原文按下标一一对应，切分用下标、拼装用原文。
 	lower := strings.ToLower(html)
 	open := "<" + tag
 	close := "</" + tag + ">"
@@ -438,14 +482,14 @@ func webFetchRemoveTagBlock(html, tag string) string {
 			break
 		}
 		sb.WriteString(html[:start])
-		rest := lower[start:]
-		end := strings.Index(rest, close)
+		// 无闭合（截断的 HTML 流很常见）：fail-closed 丢弃 start 之后全部内容
+		// （票 13 GA-S3-06）——脚本正文不进文本管道，而不是原样泄漏。
+		end := strings.Index(lower[start:], close)
 		if end < 0 {
-			sb.WriteString(html)
 			break
 		}
 		html = html[start+end+len(close):]
-		lower = strings.ToLower(html)
+		lower = lower[start+end+len(close):]
 	}
 	return sb.String()
 }

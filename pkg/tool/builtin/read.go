@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/media"
 	"github.com/lzq70112/agentsdk-go/pkg/pdfextract"
@@ -466,6 +468,30 @@ func (r *ReadTool) readNotebook(path string, state *tool.FileState) (*tool.ToolR
 // readRawFile 多模态分支共用的原始字节读取：目录拒绝、大小防呆（与文本读
 // 的 1MiB 上限独立——图片/PDF 有各自的模型输入约束）。
 func (r *ReadTool) readRawFile(path string, maxBytes int64) ([]byte, error) {
+	// 票 02-b：句柄化读取（OpenValidated 原子打开，W1/W2 消除）；旧策略回落
+	// 路径级 os.ReadFile。
+	if op, ok := r.base.SandboxPolicy().(sandbox.OpenValidatedPolicy); ok {
+		fh, herr := op.OpenValidated(path, false)
+		if herr != nil {
+			return nil, herr
+		}
+		defer fh.Close()
+		info, err := fh.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat file: %w", err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s is a directory", path)
+		}
+		if info.Size() > maxBytes {
+			return nil, fmt.Errorf("file exceeds %d bytes limit", maxBytes)
+		}
+		data, err := io.ReadAll(fh)
+		if err != nil {
+			return nil, fmt.Errorf("read file: %w", err)
+		}
+		return data, nil
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat file: %w", err)
@@ -567,8 +593,12 @@ func (r *ReadTool) formatLines(lines []string, offset, limit int) (string, int, 
 		lineNumber := i + 1
 		formatted, lineTruncated := r.applyLineTruncation(strings.TrimRight(lines[i], "\r"))
 		if lineTruncated {
+			// 行内截断只计数，不置视图 truncated（票 18 GA-S4-09）：视图区间
+			// 已覆盖该行全文（超长行编辑走 bash，与视图是否读全无关），置
+			// truncated 会把「末尾行有行内截断」的整读降级为部分视图，模型
+			// 重复读烧上下文。行内截断经 line_truncations 与 ...(truncated)
+			// 后缀透出，模型可感知。
 			truncatedLines++
-			truncated = true
 		}
 		b.WriteString(formatNumberedLine(lineNumber, formatted))
 		returned++
@@ -704,6 +734,11 @@ func (r *ReadTool) applyLineTruncation(line string) (string, bool) {
 	if cutoff < 0 {
 		cutoff = 0
 	}
+	// 按字节切会在 CJK 等多字节字符中间断开，产生半个 UTF-8 字符的乱码并
+	// 带偏 token 估算（票 13 GA-S3-06）：截断点回退到 rune 边界。
+	for cutoff > 0 && !utf8.RuneStart(line[cutoff]) {
+		cutoff--
+	}
 	return line[:cutoff] + suffix, true
 }
 
@@ -803,28 +838,3 @@ func coerceInt(value interface{}) (int, error) {
 		return 0, fmt.Errorf("unsupported type %T", value)
 	}
 }
-	"io"
-	// 票 02-b：句柄化读取（OpenValidated 原子打开，W1/W2 消除）；旧策略回落
-	// 路径级 os.ReadFile。
-	if op, ok := r.base.SandboxPolicy().(sandbox.OpenValidatedPolicy); ok {
-		fh, herr := op.OpenValidated(path, false)
-		if herr != nil {
-			return nil, herr
-		}
-		defer fh.Close()
-		info, err := fh.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("stat file: %w", err)
-		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("%s is a directory", path)
-		}
-		if info.Size() > maxBytes {
-			return nil, fmt.Errorf("file exceeds %d bytes limit", maxBytes)
-		}
-		data, err := io.ReadAll(fh)
-		if err != nil {
-			return nil, fmt.Errorf("read file: %w", err)
-		}
-		return data, nil
-	}

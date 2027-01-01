@@ -66,6 +66,11 @@ var notebookEditSchema = &tool.JSONSchema{
 // NotebookEditTool applies cell-level edits to .ipynb notebooks.
 type NotebookEditTool struct {
 	base *fileSandbox
+
+	// warnDuplicates 本轮编辑发现的重复 cell id（逗号分隔）；非空时随结果
+	// 透出告警（票 18 GA-S4-13）。工具单实例并发复用，字段仅作提示透出，
+	// 不参与判定，竞态无危害。
+	warnDuplicates string
 }
 
 // NewNotebookEditTool builds a NotebookEditTool rooted at the current directory.
@@ -206,6 +211,12 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 		}
 	}
 
+	// 重复 cell id 告警（票 18 GA-S4-13）：两个同名 id 只会命中第一个，
+	// 编辑结果可能与模型意图不符——操作前显式列出重复项。
+	if dups := duplicateCellIDs(cells); len(dups) > 0 {
+		n.warnDuplicates = strings.Join(dups, ", ")
+	}
+
 	switch editMode {
 	case notebookEditReplace:
 		idx, err := findCellIndex(cells, cellID)
@@ -273,9 +284,16 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 			state.CommitWrite(path, tool.FingerprintFromFileInfo(newInfo), lineCountLF(updated))
 		}
 	}
+	output := fmt.Sprintf("applied %s to notebook cell", editMode)
+	if n.warnDuplicates != "" {
+		// 重复 cell id 告警（票 18 GA-S4-13）：显式列出，模型可改用精确
+		// 手段定位目标 cell。
+		output += fmt.Sprintf("\n[warning] duplicate cell ids detected: %s (first match was edited)", n.warnDuplicates)
+		n.warnDuplicates = ""
+	}
 	return &tool.ToolResult{
 		Success: true,
-		Output:  fmt.Sprintf("applied %s to notebook cell", editMode),
+		Output:  output,
 		Data: map[string]interface{}{
 			"path":      displayPath(path, n.base.root),
 			"edit_mode": editMode,
@@ -285,7 +303,37 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 	}, nil
 }
 
+// collectCellIDs 收集全部 cell id（用于重复检测与提示列出）。
+func collectCellIDs(cells []interface{}) []string {
+	var ids []string
+	for _, c := range cells {
+		if cell, ok := c.(*jsonObject); ok {
+			if id, ok := cell.getString("id"); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// duplicateCellIDs 返回 notebook 中出现多于一次的 cell id（票 18 GA-S4-13）。
+func duplicateCellIDs(cells []interface{}) []string {
+	counts := map[string]int{}
+	for _, id := range collectCellIDs(cells) {
+		counts[id]++
+	}
+	var dups []string
+	for _, id := range collectCellIDs(cells) {
+		if counts[id] > 1 {
+			dups = append(dups, id)
+			counts[id] = 0 // 每个重复 id 只报一次
+		}
+	}
+	return dups
+}
+
 // findCellIndex 按 id 定位 cell；未命中时报错并列出全部可用 cell id（票 07）。
+// 存在重复 cell id 时告警（写入警告上下文由调用方透出，票 18 GA-S4-13）。
 func findCellIndex(cells []interface{}, cellID string) (int, error) {
 	if strings.TrimSpace(cellID) == "" {
 		return 0, fmt.Errorf("cell_id is required; available cell ids: %s", listCellIDs(cells))
@@ -334,6 +382,9 @@ func sourceLines(source string) []interface{} {
 	return out
 }
 
+// newCellIDMaxRandomAttempts 随机 id 碰撞重试上限，超限后序号兜底。
+const newCellIDMaxRandomAttempts = 8
+
 // newCellID 生成不与既有 cell 冲突的 8 位 hex id。
 func newCellID(cells []interface{}) string {
 	taken := map[string]struct{}{}
@@ -344,12 +395,22 @@ func newCellID(cells []interface{}) string {
 			}
 		}
 	}
-	for {
-		var rnd [4]byte
-		if _, err := crand.Read(rnd[:]); err != nil {
-			return "cell"
+	for attempt := 0; ; attempt++ {
+		var id string
+		if attempt < newCellIDMaxRandomAttempts {
+			var rnd [4]byte
+			if _, err := crand.Read(rnd[:]); err != nil {
+				// 随机源失败不返回固定 "cell"（票 18 GA-S4-14）：恒值必与
+				// 既有 cell 撞 id；退化为按 attempt 序号衍生的确定性 id，
+				// 去重循环继续保证不撞。
+				id = fmt.Sprintf("cell-r%d-%x", attempt, len(taken))
+			} else {
+				id = fmt.Sprintf("%x", rnd)
+			}
+		} else {
+			// 随机碰撞超限：序号兜底，循环条件保证不撞 taken。
+			id = fmt.Sprintf("cell-%08x-%d", len(taken), attempt)
 		}
-		id := fmt.Sprintf("%x", rnd)
 		if _, clash := taken[id]; !clash {
 			return id
 		}

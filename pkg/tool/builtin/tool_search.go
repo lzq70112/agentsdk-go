@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -142,8 +143,16 @@ func toolSearchQuery(params map[string]any) (string, error) {
 	if query == "" {
 		return "", errors.New("query cannot be empty")
 	}
+	// 长度上限（票 18 GA-S4-17）：query 会被当正则编译匹配，超长模式是
+	// 回溯型耗时面；限长拒绝而非放任编译。
+	if len(query) > toolSearchQueryMaxLen {
+		return "", fmt.Errorf("query too long: %d bytes (max %d)", len(query), toolSearchQueryMaxLen)
+	}
 	return query, nil
 }
+
+// toolSearchQueryMaxLen 是 tool_search query 的字节上限。
+const toolSearchQueryMaxLen = 512
 
 // matches 对 query 先按正则语义匹配（官方 ToolSearch 支持正则，票07）；正则
 // 编译失败时回落子串匹配，保证 query 非法不 panic、行为可用。

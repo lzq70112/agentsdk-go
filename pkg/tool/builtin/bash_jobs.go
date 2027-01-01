@@ -487,6 +487,13 @@ func (b *BashTool) notifyJobDone(job *bashJob) {
 		return
 	}
 	status, exitCode, errMsg, duration := job.snapshot()
+	// 时序加固（票 18 GA-S4-19）：抑制位检查与快照之间存在窗口，若终态已
+	// 写入但抑制位被并发清除，仍不应发出事件（快照守卫兜底：仅终态分发）。
+	switch status {
+	case bashJobCompleted, bashJobFailed, bashJobStopped:
+	default:
+		return
+	}
 	var outputBytes int64
 	if info, err := os.Stat(job.outputPath); err == nil {
 		outputBytes = info.Size()
@@ -571,8 +578,14 @@ func (b *BashTool) foregroundResultFromJob(job *bashJob, timeout time.Duration) 
 		result.Success = false
 		return result, errors.New(errMsg)
 	default:
+		// stopped 透出 errMsg 细节（票 18 GA-S4-19）：统一文案丢失失败原因
+		//（如磁盘超限/超时路径标注），模型排障需要细节。
+		detail := errMsg
+		if detail == "" {
+			detail = "command stopped before completion"
+		}
 		result.Success = false
-		return result, errors.New("command stopped before completion")
+		return result, errors.New(detail)
 	}
 }
 
