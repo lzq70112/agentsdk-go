@@ -38,6 +38,12 @@ func (g *bashWriteGuard) Check(command, root string) error {
 }
 
 func (g *bashWriteGuard) checkPath(target, root string) error {
+	// 含变量/命令替换的目标（票 13 GA-S3-10）：字面量校验被绕过——$(pwd)、
+	// 反引号、$VAR 解析后的真实路径从未被检查。fail-closed 一律拒绝（与
+	// guard 侧 segmentWriterTarget 对替换目标的宁严口径一致）。
+	if bashTargetHasSubstitution(target) {
+		return fmt.Errorf("bash: sandbox denied write to %s: redirect/write target contains variable or command substitution, which cannot be statically validated", target)
+	}
 	candidate := target
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(root, candidate)
@@ -47,6 +53,28 @@ func (g *bashWriteGuard) checkPath(target, root string) error {
 		return fmt.Errorf("bash: sandbox denied write to %s: %w", target, err)
 	}
 	return nil
+}
+
+// bashTargetHasSubstitution 判定写目标是否含未引号包裹语义下的变量/命令替换：
+// $(...)、反引号、$VAR/$VAR、${VAR}。目标提取层（bashRedirectTargets / 参数
+// 扫描）本身跳过引号内内容，落到这里的替换形态即为解释期会展开的形态。
+func bashTargetHasSubstitution(target string) bool {
+	if strings.Contains(target, "$(") || strings.Contains(target, "`") {
+		return true
+	}
+	// $VAR / ${VAR}：$ 后跟字母或 { 即视为变量引用（$1 位置参数同理拦不住
+	// 也不必拦——数字参数同样不可静态校验，一并从严）。
+	for i := 0; i < len(target); i++ {
+		if target[i] != '$' || i+1 >= len(target) {
+			continue
+		}
+		next := target[i+1]
+		if next == '{' || next == '_' ||
+			(next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 // bashWriteTargets 从单个命令段提取显式写目标路径。识别的形态（白名单式，
