@@ -4,8 +4,10 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/hooks"
+	"github.com/lzq70112/agentsdk-go/pkg/message"
 )
 
 // sessionModelSwitches 记录会话 → 最近一次选中的模型标识。ModelSwitch hooks
@@ -117,6 +119,8 @@ func (rt *Runtime) emitTurnCompletedNotification(ctx context.Context, adapter *r
 // emitTurnEntryHooks 发布回合入口两事件（票 05）：UserPromptSubmit（用户
 // 消息落盘后、首次模型调用前，载荷携带原始 prompt）与 Setup（会话首回合
 // 一次性，账记在 setupEmitted）。旁路事件，失败仅记日志。
+// 票 01 三缺之三：UserPromptSubmit hook 返回的 additionalContext 以
+// system-reminder 合成 user 消息注入历史（首模型调用前，KV cache 只追加）。
 func (rt *Runtime) emitTurnEntryHooks(ctx context.Context, adapter *runtimeHookAdapter, prep preparedRun) {
 	if adapter == nil {
 		return
@@ -127,10 +131,31 @@ func (rt *Runtime) emitTurnEntryHooks(ctx context.Context, adapter *runtimeHookA
 	}
 	sessionID := strings.TrimSpace(prep.normalized.SessionID)
 	prompt := strings.TrimSpace(prep.prompt)
-	if err := adapter.publish(hooks.Event{Type: hooks.UserPromptSubmit, Payload: hooks.UserPromptSubmitPayload{
-		Prompt: prompt,
-	}}); err != nil {
-		runtimeLogger.warnf("agentsdk: UserPromptSubmit hook failed: session=%s err=%v", sessionID, err)
+	var extraContext []string
+	if adapter.executor != nil {
+		results, err := adapter.executor.Execute(emitCtx, hooks.Event{Type: hooks.UserPromptSubmit, Payload: hooks.UserPromptSubmitPayload{
+			Prompt: prompt,
+		}})
+		if err != nil {
+			runtimeLogger.warnf("agentsdk: UserPromptSubmit hook failed: session=%s err=%v", sessionID, err)
+		}
+		for _, res := range results {
+			if res.Output == nil {
+				continue
+			}
+			if hso := res.Output.HookSpecificOutput; hso != nil && hso.AdditionalContext != "" {
+				extraContext = append(extraContext, hso.AdditionalContext)
+			}
+		}
+	}
+	// 录制不依赖 executor：无 hooks 配置的会话事件仍要进响应载荷（票 12）。
+	adapter.record(hooks.Event{Type: hooks.UserPromptSubmit, Payload: hooks.UserPromptSubmitPayload{Prompt: prompt}})
+	if len(extraContext) > 0 && prep.history != nil {
+		prep.history.Append(message.Message{
+			Role:     "user",
+			Content:  "<system-reminder>\n" + strings.Join(extraContext, "\n\n") + "\n</system-reminder>",
+			Metadata: map[string]any{metadataTimestamp: time.Now().UnixMilli(), metadataSynthetic: true},
+		})
 	}
 	if rt.setupEmitted == nil {
 		rt.setupEmitted = map[string]bool{}

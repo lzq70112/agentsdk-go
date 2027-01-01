@@ -523,7 +523,7 @@ func TestModelFactoryFuncNil(t *testing.T) {
 
 func TestRuntimeHookAdapterRecordsEvents(t *testing.T) {
 	rec := defaultHookRecorder()
-	exec := newHookExecutor(Options{}, nil)
+	exec := newHookExecutor(Options{}, nil, nil)
 	adapter := &runtimeHookAdapter{executor: exec, recorder: rec}
 
 	if _, err := adapter.PreToolUse(context.Background(), hooks.ToolUsePayload{Name: "t"}); err != nil {
@@ -562,7 +562,7 @@ func TestNewHookExecutorRegistersTypedHooks(t *testing.T) {
 		Command: "true", // Always succeeds
 		Name:    "test-hook",
 	}
-	exec := newHookExecutor(Options{TypedHooks: []hooks.ShellHook{hook}}, nil)
+	exec := newHookExecutor(Options{TypedHooks: []hooks.ShellHook{hook}}, nil, nil)
 	evt := hooks.Event{Type: hooks.PreToolUse, Payload: hooks.ToolUsePayload{Name: "echo"}}
 	if err := exec.Publish(evt); err != nil {
 		t.Fatalf("publish: %v", err)

@@ -533,6 +533,42 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		return res, err
 	}
 
+	// 会话 ID 必须在 hooks 之前注入：memoryWriteGuard 的 origin_session_id
+	// 溯源补写在 PreToolUse 内从 ctx 解析当前会话，晚注入会让主对话自写记忆
+	// 时解析不到 ID、溯源键丢失。
+	ctx = WithToolSessionID(ctx, t.sessionID)
+	// 会话工具门卫：宿主按会话身份拒调，与 deny 同在 hooks 之前评估——被拒
+	// 的调用不应触发 hook 副作用；命中走 deniedCallResult。
+	if t.toolGate != nil {
+		if gateErr := t.toolGate(t.sessionID, call.Name); gateErr != nil {
+			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, gateErr))
+		}
+	}
+	// 票 01 三缺之二：PreToolUse 评估点前移到权限模式判定之前——hook 的
+	// allow（免审批直通）/ ask（转审批桥）决议要先于 mode 审批分支产出才有
+	// 意义。deny 规则、沙箱、安全兜底、toolGate 仍在本评估点之前（被拒的
+	// 调用不触发 hook 副作用，与既有注释一致）。决议经 hookRunCarrier 回传。
+	carrier := &hookRunCarrier{}
+	if t.approval != nil {
+		carrier.approval = func(toolName string, params map[string]any) (bool, error) {
+			return t.approval(t.sessionID, toolName, params)
+		}
+	}
+	ctx = withHookCarrier(ctx, carrier)
+	var (
+		params map[string]any
+		preErr error
+	)
+	if t.hooks != nil {
+		params, preErr = t.hooks.PreToolUse(ctx, coreToolUsePayload(call))
+	}
+	if preErr != nil {
+		return deniedCallResult(preErr)
+	}
+	if params != nil {
+		call.Arguments = params
+	}
+
 	// 权限模式拦截（票 01）：deny 之后、toolGate/PreToolUse 之前——deny >
 	// mode 的优先级在这里体现；需审批走 approval 桥（票 02 通道），无桥则拒。
 	// 票 09：会话 plan 态经 effectivePermMode 覆盖配置模式。
@@ -551,7 +587,19 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		// 工具名与会话的常规诊断，便于事后审计该档位下的全部直通。
 		runtimeLogger.printf("[api:toolExec] audit: tool %q passed through under permission mode %q (session=%s)", call.Name, effectiveMode, t.sessionID)
 	}
-	if decision != permissionPass && !(decision == permissionNeedApproval && allowHit) {
+	// 票 01 三缺之二：PreToolUse hook 决议消费。豁免边界分两支：
+	// - askApproved（hook ask → 审批桥已批）：用户已经由审批桥人工批准过本次
+	//   调用，属用户授权落地，不再二次审批——包括 guardPaths 的强制审批
+	//  （heldDecision），否则用户刚批完又被同一道门拦回，审批桥形同虚设；
+	//   安全语义未破（批准动作本身就是 safety 决议），对齐官方「ask = 询问
+	//   用户，用户答允即放行」语义。
+	// - allow（hook allow 直通）：只豁免 mode 档位的 needApproval，且 guardPaths
+	//   强制审批（heldDecision ≠ pass）与 plan 只读门 denyMode 不豁免——allow
+	//   是 hook 的自动判定，没有用户人工授权背书，safety 先于 hook（官方
+	//   permission-modes.md）。
+	// hook deny 已在前移评估点内拒绝，不落此分支。
+	hookApproved := carrier.askApproved || (carrier.allow && heldDecision == permissionPass)
+	if decision != permissionPass && !(decision == permissionNeedApproval && (allowHit || hookApproved)) {
 		// 票 12 遗留接线：工具需审批/被权限模式拦下 → Notification 事件
 		//（对照官方 Notification face 的 permission 面语义；旁路，失败仅记日志）。
 		if decision == permissionNeedApproval {
@@ -609,19 +657,8 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, gateErr))
 		}
 	}
-	var (
-		params map[string]any
-		preErr error
-	)
-	if t.hooks != nil {
-		params, preErr = t.hooks.PreToolUse(ctx, coreToolUsePayload(call))
-	}
-	if preErr != nil {
-		return deniedCallResult(preErr)
-	}
-	if params != nil {
-		call.Arguments = params
-	}
+	// 票 01：PreToolUse 评估点已前移至权限模式判定之前（hook allow/ask 决议
+	// 先于 mode 审批分支产出）；此处只消费决议。
 
 	// 票 05：写类工具落盘前自动快照（旁路，失败仅记日志）。
 	t.snapshotBeforeWrite(call.Name, call.Arguments)
@@ -759,6 +796,11 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 
 	appendToolResult(content)
+	// 票 01 三缺之三：PostToolUse hook 的 additionalContext 以 system-reminder
+	// 附在 tool result 末尾（下一轮上下文可见）。
+	if len(carrier.additionalContext) > 0 {
+		appendToolResult("<system-reminder>\n" + strings.Join(carrier.additionalContext, "\n\n") + "\n</system-reminder>")
+	}
 	t.appendImageInjection(call, result)
 	t.activateDeferredTools(call, result)
 	return result, err

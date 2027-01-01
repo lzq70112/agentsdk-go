@@ -16,6 +16,26 @@ import (
 
 const subagentToolName = "subagent"
 
+// dispatchHookAgent 是 agent 型 hook（票 01 回炉项①）的编程式派发入口：
+// 以默认通用型 agent 类型、无 AllowedTools 收窄、无身份定制起一个真子代理
+//（隔离上下文，buildSubOptions 硬阻断孙派生），hook prompt + 事件载荷 JSON
+// 作为任务指令；返回子代理输出文本。未启用 subagent 工具（EnabledBuiltinTools
+// 未含 subagent 或宿主自定义工具面）时返回可诊断错误——不静默退化为 prompt 型。
+func (t *subagentTool) dispatchHookAgent(ctx context.Context, hookName, instruction string) (string, error) {
+	if t == nil || t.disabled {
+		return "", fmt.Errorf("hooks: agent hook %q requires the subagent tool to be enabled", hookName)
+	}
+	sessionID, ok := ToolSessionIDFromContext(ctx)
+	if !ok || strings.TrimSpace(sessionID) == "" {
+		sessionID = "hook-agent"
+	}
+	agentType := t.lookupAgentType("")
+	subSessionID := newSubSessionID(sessionID)
+	subOpts := t.buildSubOptions(agentType, nil)
+	start := time.Now()
+	return t.dispatch(ctx, sessionID, subSessionID, "hook:"+hookName, buildDelegationMessage("hook:"+hookName, instruction), agentType, start, subOpts)
+}
+
 // defaultSubagentMaxConcurrent 是内置 subagent tool 后台任务的默认并发上限。
 const defaultSubagentMaxConcurrent = 3
 

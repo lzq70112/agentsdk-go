@@ -53,6 +53,13 @@ func (m *recordingMockModel) Complete(ctx context.Context, req model.Request) (*
 	}, nil
 }
 
+// snapshotCalls 返回已记录模型请求的克隆切片（供并发断言安全读取）。
+func (m *recordingMockModel) snapshotCalls() []model.Request {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]model.Request(nil), m.calls...)
+}
+
 func (m *recordingMockModel) CompleteStream(ctx context.Context, req model.Request, cb model.StreamHandler) error {
 	resp, err := m.Complete(ctx, req)
 	if err != nil {

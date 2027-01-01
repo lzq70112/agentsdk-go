@@ -1,20 +1,53 @@
 package api
 
 import (
+	"context"
 	"strings"
 	"time"
 
 	"github.com/lzq70112/agentsdk-go/pkg/config"
 	hooks "github.com/lzq70112/agentsdk-go/pkg/hooks"
+	"github.com/lzq70112/agentsdk-go/pkg/model"
 )
 
-func newHookExecutor(opts Options, settings *config.Settings) *hooks.Executor {
+func newHookExecutor(opts Options, settings *config.Settings, subagent *subagentTool) *hooks.Executor {
 	execOpts := []hooks.ExecutorOption{
 		hooks.WithMiddleware(opts.HookMiddleware...),
 		hooks.WithTimeout(opts.HookTimeout),
 	}
 	if opts.ProjectRoot != "" {
 		execOpts = append(execOpts, hooks.WithWorkDir(opts.ProjectRoot))
+	}
+	// 票 01 三缺之一：prompt 型 hook 的模型执行器。以 hook prompt + 事件载荷
+	// 发起一次轻量模型调用（无工具面，杜绝 hook 触发工具→再触发 hook 的递归），
+	// 输出按 hook JSON 解析。宿主未配置 Model 时 prompt 型 hook 触发报可诊断
+	// 错误（不再静默 skip）。
+	if opts.Model != nil {
+		mdl := opts.Model
+		execOpts = append(execOpts, hooks.WithPromptRunner(func(ctx context.Context, hookPrompt, eventPayloadJSON, modelHint string) (string, error) {
+			req := model.Request{
+				Messages: []model.Message{{
+					Role:    "user",
+					Content: hookPrompt + "\n\nEvent payload (JSON):\n" + eventPayloadJSON +
+						"\n\nRespond with a single JSON object only. For PreToolUse decisions use {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow|deny|ask\",\"permissionDecisionReason\":\"...\"}}. For context injection use {\"hookSpecificOutput\":{\"additionalContext\":\"...\"}}.",
+				}},
+			}
+			resp, err := mdl.Complete(ctx, req)
+			if err != nil {
+				return "", err
+			}
+			return resp.Message.Content, nil
+		}))
+	}
+	// 票 01 回炉项①：agent 型 hook 的子代理执行器——经 subagentTool 编程式
+	// 派发一个真子代理（隔离上下文、孙派生硬阻断），hook prompt + 事件载荷
+	// 作为任务指令，子代理输出按 hook JSON 解析进决议链。未启用 subagent
+	// 工具时 dispatchHookAgent 返回可诊断错误（不静默退化为 prompt 型）。
+	if subagent != nil {
+		execOpts = append(execOpts, hooks.WithAgentRunner(func(ctx context.Context, hookPrompt, eventPayloadJSON string) (string, error) {
+			return subagent.dispatchHookAgent(ctx, "agent-hook", hookPrompt+"\n\nEvent payload (JSON):\n"+eventPayloadJSON+
+				"\n\nRespond with a single JSON object only. For PreToolUse decisions use {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow|deny|ask\",\"permissionDecisionReason\":\"...\"}}. For context injection use {\"hookSpecificOutput\":{\"additionalContext\":\"...\"}}.")
+		}))
 	}
 	exec := hooks.NewExecutor(execOpts...)
 	if len(opts.TypedHooks) > 0 {
@@ -77,7 +110,26 @@ func buildSettingsHooks(settings *config.Settings, projectRoot string) []hooks.S
 						StatusMessage: hookDef.StatusMessage,
 					})
 				case "prompt", "agent":
-					runtimeLogger.warnf("hooks: skipping %s hook type %q (not yet supported)", prefix, hookDef.Type)
+					if hookDef.Prompt == "" {
+						continue
+					}
+					timeout := time.Duration(0)
+					if hookDef.Timeout > 0 {
+						timeout = time.Duration(hookDef.Timeout) * time.Second
+					}
+					out = append(out, hooks.ShellHook{
+						Event:         event,
+						HookType:      hookDef.Type,
+						Prompt:        hookDef.Prompt,
+						Model:         hookDef.Model,
+						Selector:      sel,
+						Timeout:       timeout,
+						Env:           env,
+						Name:          "settings:" + prefix + ":" + normalizedMatcher,
+						Async:         hookDef.Async,
+						Once:          hookDef.Once,
+						StatusMessage: hookDef.StatusMessage,
+					})
 				}
 			}
 		}

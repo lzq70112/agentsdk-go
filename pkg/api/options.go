@@ -1216,8 +1216,32 @@ func (h *runtimeHookAdapter) PreToolUse(ctx context.Context, evt hooks.ToolUsePa
 			if hso.UpdatedInput != nil {
 				params = hso.UpdatedInput
 			}
-			if hso.PermissionDecision == "deny" {
+			switch hso.PermissionDecision {
+			case "deny":
 				return nil, fmt.Errorf("%w: %s", ErrToolUseDenied, evt.Name)
+			case "ask":
+				// 票 01 三缺之二：ask 决议走既有审批桥。无载具（直连 adapter）
+				// 或无审批回调即拒——不静默放行、不直接 deny。
+				carrier := hookCarrierFromContext(ctx)
+				if carrier == nil || carrier.approval == nil {
+					return nil, fmt.Errorf("%w: PreToolUse hook asked for approval of %s but no approval bridge is available", ErrToolUseDenied, evt.Name)
+				}
+				approved, err := carrier.approval(evt.Name, params)
+				if err != nil {
+					return nil, fmt.Errorf("%w: PreToolUse hook approval failed for %s: %v", ErrToolUseDenied, evt.Name, err)
+				}
+				if !approved {
+					return nil, fmt.Errorf("%w: PreToolUse hook approval rejected for %s", ErrToolUseDenied, evt.Name)
+				}
+				carrier.ask = true
+				carrier.askApproved = true
+			case "allow":
+				// 票 01 三缺之二：allow 决议 = 本次调用免审批直通，经载具
+				// 传给 tool executor（豁免 mode 档位 needApproval；guardPaths
+				// 强制审批与 plan 只读门不豁免——safety 先于 hook）。
+				if carrier := hookCarrierFromContext(ctx); carrier != nil {
+					carrier.allow = true
+				}
 			}
 		}
 	}
@@ -1245,6 +1269,15 @@ func (h *runtimeHookAdapter) PostToolUse(ctx context.Context, evt hooks.ToolResu
 	for _, res := range results {
 		if res.Output != nil && res.Output.Continue != nil && !*res.Output.Continue {
 			return fmt.Errorf("hooks: PostToolUse hook requested stop: %s", res.Output.StopReason)
+		}
+		// 票 01 三缺之三：收集 additionalContext，经载具落为 tool result 末尾
+		// 的 system-reminder（下一轮上下文可见）。
+		if res.Output != nil {
+			if hso := res.Output.HookSpecificOutput; hso != nil && hso.AdditionalContext != "" {
+				if carrier := hookCarrierFromContext(ctx); carrier != nil {
+					carrier.additionalContext = append(carrier.additionalContext, hso.AdditionalContext)
+				}
+			}
 		}
 	}
 	return nil

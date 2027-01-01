@@ -125,6 +125,16 @@ type ShellHook struct {
 	Async         bool   // fire-and-forget execution
 	Once          bool   // execute only once per session
 	StatusMessage string // status message shown during execution
+
+	// HookType 是 settings hook 的类型（"command"（默认）/ "prompt" /
+	// "agent"）：prompt/agent 型不走 shell，经 PromptRunner 以模型调用产出
+	// 决议（票 01 三缺之一）。
+	HookType string
+	// Prompt 是 prompt/agent 型 hook 的判定提示词（settings hook.prompt）。
+	Prompt string
+	// Model 是 prompt/agent 型 hook 的模型覆盖提示（settings hook.model），
+	// 仅作标注透传给 PromptRunner（模型实例由宿主装配）。
+	Model string
 }
 
 type Executor struct {
@@ -140,6 +150,14 @@ type Executor struct {
 
 	// onceTracker tracks which Once hooks have already executed per session.
 	onceTracker sync.Map // key: "sessionID:hookName" -> struct{}
+
+	// promptRunner 是 prompt 型 hook 的模型执行器（票 01 三缺之一，
+	// nil = 未装配）：以 hook prompt + 事件载荷发起一次轻量模型调用，产出
+	// JSON 决议（与 command 型 stdout JSON 同构）。
+	promptRunner PromptRunner
+	// agentRunner 是 agent 型 hook 的子代理执行器（票 01 回炉项①，nil =
+	// 未装配）：以 hook prompt + 事件载荷起一个真子代理，返回其输出。
+	agentRunner AgentRunner
 }
 
 type ExecutorOption func(*Executor)
@@ -176,6 +194,32 @@ func WithCommand(cmd string) ExecutorOption {
 func WithWorkDir(dir string) ExecutorOption {
 	return func(e *Executor) {
 		e.workDir = dir
+	}
+}
+
+// PromptRunner 以 prompt/agent 型 hook 的判定提示词与事件载荷 JSON 发起一次
+// 轻量模型调用，返回模型原始文本输出（票 01 三缺之一）。宿主装配（模型实例
+// 在 api 层），SDK 不绑死具体模型实现。
+type PromptRunner func(ctx context.Context, hookPrompt, eventPayloadJSON, modelHint string) (string, error)
+
+// WithPromptRunner 装配 prompt/agent 型 hook 的模型执行器；未装配时 prompt/
+// agent 型 hook 仍会注册并触发，但返回可诊断错误（不再静默 skip）。
+func WithPromptRunner(runner PromptRunner) ExecutorOption {
+	return func(e *Executor) {
+		e.promptRunner = runner
+	}
+}
+
+// AgentRunner 以 agent 型 hook 的判定提示词与事件载荷 JSON 起一个子代理执行
+//（票 01 回炉项①），返回子代理最终输出。与 PromptRunner 分离：agent 型走
+// 真子代理编排，prompt 型走单次模型调用；未装配 AgentRunner 而 hook 配置为
+// agent 型时返回可诊断错误（不静默退化为 prompt 型）。
+type AgentRunner func(ctx context.Context, hookPrompt, eventPayloadJSON string) (string, error)
+
+// WithAgentRunner 装配 agent 型 hook 的子代理执行器。
+func WithAgentRunner(runner AgentRunner) ExecutorOption {
+	return func(e *Executor) {
+		e.agentRunner = runner
 	}
 }
 
@@ -242,11 +286,15 @@ func (e *Executor) runHooks(ctx context.Context, evt Event) ([]Result, error) {
 
 	results := make([]Result, 0, len(hooks))
 	for _, hook := range hooks {
-		// Check Once constraint. Use hook name as key; fall back to command string.
+		// Check Once constraint. Use hook name as key; fall back to command
+		// string, then prompt (prompt/agent 型 hook 无 Command，票 01）。
 		if hook.Once {
 			onceKey := hook.Name
 			if onceKey == "" {
 				onceKey = hook.Command
+			}
+			if onceKey == "" {
+				onceKey = hook.Prompt
 			}
 			if onceKey != "" {
 				key := evt.SessionID + ":" + onceKey
@@ -254,6 +302,38 @@ func (e *Executor) runHooks(ctx context.Context, evt Event) ([]Result, error) {
 					continue
 				}
 			}
+		}
+
+		// prompt/agent 型 hook：prompt 型经 PromptRunner 以单次模型调用产出
+		// 决议；agent 型经 AgentRunner 起真子代理（票 01 回炉项①）。输出与
+		// command 型 stdout JSON 同构，复用同一解析通道；未装配对应 runner
+		// 时报可诊断错误（不再静默 skip、不静默互退化）。
+		switch hook.HookType {
+		case "prompt", "agent":
+			if hook.HookType == "agent" {
+				if e.agentRunner == nil {
+					e.report(evt.Type, fmt.Errorf("hooks: agent hook %q configured but no agent runner registered", hook.Name))
+					return nil, fmt.Errorf("hooks: agent hook %q requires an agent runner (not registered)", hook.Name)
+				}
+				res, err := e.executeAgentHook(ctx, hook, payload)
+				if err != nil {
+					e.report(evt.Type, err)
+					return nil, err
+				}
+				results = append(results, res)
+				continue
+			}
+			if e.promptRunner == nil {
+				e.report(evt.Type, fmt.Errorf("hooks: %s hook %q configured but no prompt runner registered", hook.HookType, hook.Name))
+				return nil, fmt.Errorf("hooks: %s hook %q requires a prompt runner (not registered)", hook.HookType, hook.Name)
+			}
+			res, err := e.executePromptHook(ctx, hook, payload)
+			if err != nil {
+				e.report(evt.Type, err)
+				return nil, err
+			}
+			results = append(results, res)
+			continue
 		}
 
 		// Async hooks: fire-and-forget
@@ -296,6 +376,55 @@ func (e *Executor) matchingHooks(evt Event) []ShellHook {
 		matches = append(matches, ShellHook{Event: evt.Type, Command: e.defaultCommand})
 	}
 	return matches
+}
+
+// executePromptHook 以 PromptRunner 执行 prompt/agent 型 hook：模型文本输出
+// 按 command 型 stdout 同构解析（exit 0 语义），失败按 blocking error 处理。
+func (e *Executor) executePromptHook(ctx context.Context, hook ShellHook, payload []byte) (Result, error) {
+	var res Result
+	deadline := effectiveTimeout(hook.Timeout, e.timeout)
+	runCtx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+	out, err := e.promptRunner(runCtx, hook.Prompt, string(payload), hook.Model)
+	if err != nil {
+		return res, fmt.Errorf("hooks: %s hook %q prompt run failed: %w", hook.HookType, hook.Name, err)
+	}
+	res.Stdout = out
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		// 空输出 = 无决议（allow 语义，非阻断）。
+		return res, nil
+	}
+	output, parseErr := decodeHookOutput(trimmed)
+	if parseErr != nil {
+		return res, fmt.Errorf("hooks: %s hook %q output is not valid hook JSON: %w", hook.HookType, hook.Name, parseErr)
+	}
+	res.Output = output
+	return res, nil
+}
+
+// executeAgentHook 以 AgentRunner 执行 agent 型 hook（票 01 回炉项①）：子代理
+// 文本输出按 command 型 stdout 同构解析，解析语义与 prompt 型一致。
+func (e *Executor) executeAgentHook(ctx context.Context, hook ShellHook, payload []byte) (Result, error) {
+	var res Result
+	deadline := effectiveTimeout(hook.Timeout, e.timeout)
+	runCtx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+	out, err := e.agentRunner(runCtx, hook.Prompt, string(payload))
+	if err != nil {
+		return res, fmt.Errorf("hooks: agent hook %q agent run failed: %w", hook.Name, err)
+	}
+	res.Stdout = out
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return res, nil
+	}
+	output, parseErr := decodeHookOutput(trimmed)
+	if parseErr != nil {
+		return res, fmt.Errorf("hooks: agent hook %q output is not valid hook JSON: %w", hook.Name, parseErr)
+	}
+	res.Output = output
+	return res, nil
 }
 
 func (e *Executor) executeHook(ctx context.Context, hook ShellHook, payload []byte, evt Event) (Result, error) {
