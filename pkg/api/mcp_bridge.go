@@ -21,6 +21,9 @@ type mcpServer struct {
 	// Deferred 来自 MCPServerConfig.Deferred（票11）：server 级 deferred 标志，
 	// withToolSearch 据此决定是否附加 tool_search，wrapper 据此报告 ShouldDefer。
 	Deferred bool
+	// TrustReadOnlyHint 是票 11 的信任面覆写（默认 false=不信任 server 自报
+	// readOnlyHint，MCP 工具一律按非只读走审批面）。
+	TrustReadOnlyHint bool
 }
 
 // collectMCPServers merges explicit API inputs, settings.json entries, project
@@ -124,6 +127,7 @@ func mcpServerFromConfig(name string, cfg config.MCPServerConfig) mcpServer {
 		DisabledTools:      cfg.DisabledTools,
 		ToolTimeoutSeconds: cfg.ToolTimeoutSeconds,
 		Deferred:           cfg.Deferred,
+		TrustReadOnlyHint:  cfg.TrustReadOnlyHint,
 	}
 }
 
@@ -198,4 +202,21 @@ func mcpRuleURLMatches(ruleURL, target string) bool {
 		return false
 	}
 	return normRule == normTarget
+}
+
+func normalizeMCPRuleURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" {
+		switch {
+		case u.Scheme == "https" && port == "443":
+		case u.Scheme == "http" && port == "80":
+		default:
+			host += ":" + port
+		}
+	}
+	return u.Scheme + "://" + host + strings.TrimRight(u.Path, "/"), true
 }

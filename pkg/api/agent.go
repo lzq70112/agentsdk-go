@@ -892,11 +892,12 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 	}
 
 	opts := tool.MCPServerOptions{
-		Headers:       cfg.Headers,
-		Env:           cfg.Env,
-		EnabledTools:  cfg.EnabledTools,
-		DisabledTools: cfg.DisabledTools,
-		Deferred:      cfg.Deferred,
+		Headers:           cfg.Headers,
+		Env:               cfg.Env,
+		EnabledTools:      cfg.EnabledTools,
+		DisabledTools:     cfg.DisabledTools,
+		Deferred:          cfg.Deferred,
+		TrustReadOnlyHint: cfg.TrustReadOnlyHint,
 	}
 	if cfg.TimeoutSeconds > 0 {
 		opts.Timeout = time.Duration(cfg.TimeoutSeconds) * time.Second

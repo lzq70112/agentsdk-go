@@ -88,11 +88,22 @@ func registerTools(registry *tool.Registry, opts Options, settings *config.Setti
 				if entry == EntryPointCLI {
 					bash.AllowShellMetachars(true)
 				}
+				// 票 08 / GA-S4-15：powershell 与 bash 同一环境白名单与出网
+				// 代理接线——凭据经 Get-ChildItem Env: 直读的通道与 bash
+				// printenv 同罪；网络出口同一判定面。
+				psTool := toolbuiltin.NewPowerShellToolWithRoot(opts.ProjectRoot)
+				psTool.SetChildEnvAllowlist(opts.Sandbox.ChildEnvAllowlist)
+				if !sandboxDisabled && opts.sandboxNetProxy != nil && opts.sandboxNetProxy.addr != "" {
+					psTool.SetNetworkProxy("http://" + opts.sandboxNetProxy.addr)
+				}
+				if entry == EntryPointCLI {
+					psTool.AllowShellMetachars(true)
+				}
 				tools = append(tools, bash,
 					toolbuiltin.NewBashJobOutputTool(bash),
 					toolbuiltin.NewBashJobStopTool(bash),
 					toolbuiltin.NewMonitorTool(bash),
-					toolbuiltin.NewPowerShellToolWithRoot(opts.ProjectRoot))
+					psTool)
 				continue
 			}
 			// memory_review/memory_save 依赖 Memory 配置（桶目录解析闭包由
@@ -410,11 +421,12 @@ func registerMCPServers(ctx context.Context, registry *tool.Registry, manager *s
 			continue
 		}
 		opts := tool.MCPServerOptions{
-			Headers:       server.Headers,
-			Env:           server.Env,
-			EnabledTools:  server.EnabledTools,
-			DisabledTools: server.DisabledTools,
-			Deferred:      server.Deferred,
+			Headers:           server.Headers,
+			Env:               server.Env,
+			EnabledTools:      server.EnabledTools,
+			DisabledTools:     server.DisabledTools,
+			Deferred:          server.Deferred,
+			TrustReadOnlyHint: server.TrustReadOnlyHint,
 		}
 		if server.TimeoutSeconds > 0 {
 			opts.Timeout = time.Duration(server.TimeoutSeconds) * time.Second
@@ -448,7 +460,8 @@ func hasMCPServerOptions(opts tool.MCPServerOptions) bool {
 		len(opts.DisabledTools) > 0 ||
 		opts.ToolTimeout > 0 ||
 		// Deferred 单独存在也必须走 WithOptions 路径，否则标志在注册时丢失。
-		opts.Deferred
+		opts.Deferred ||
+		opts.TrustReadOnlyHint
 }
 
 func enforceSandboxHost(manager *sandbox.Manager, server string) error {
@@ -491,14 +504,3 @@ func defaultSessionID(entry EntryPoint) string {
 	}
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
-				// 票 08 / GA-S4-15：powershell 与 bash 同一环境白名单与出网
-				// 代理接线——凭据经 Get-ChildItem Env: 直读的通道与 bash
-				// printenv 同罪；网络出口同一判定面。
-				psTool := toolbuiltin.NewPowerShellToolWithRoot(opts.ProjectRoot)
-				psTool.SetChildEnvAllowlist(opts.Sandbox.ChildEnvAllowlist)
-				if !sandboxDisabled && opts.sandboxNetProxy != nil && opts.sandboxNetProxy.addr != "" {
-					psTool.SetNetworkProxy("http://" + opts.sandboxNetProxy.addr)
-				}
-				if entry == EntryPointCLI {
-					psTool.AllowShellMetachars(true)
-				}
