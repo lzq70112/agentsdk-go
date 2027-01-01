@@ -16,11 +16,19 @@ import (
 
 const subagentToolName = "subagent"
 
+// hookAgentAllowedTools 是 agent 型 hook 子代理（dispatchHookAgent）的工具
+// 白名单默认集：hook 子代理的职责是按 hook prompt 产出 JSON 决议，任务本身
+// 只需只读检索类工具即可完成；收窄到只读最小集，避免 hook agent 以全量工具面
+// （含写/执行类）运行。清单经 dispatch 写入子请求 ToolWhitelist（与类型
+// AllowedTools 同一既有机制），清单外工具不下发、调用被拒。
+var hookAgentAllowedTools = []string{"read", "glob", "grep", "webfetch", "websearch"}
+
 // dispatchHookAgent 是 agent 型 hook（票 01 回炉项①）的编程式派发入口：
-// 以默认通用型 agent 类型、无 AllowedTools 收窄、无身份定制起一个真子代理
-//（隔离上下文，buildSubOptions 硬阻断孙派生），hook prompt + 事件载荷 JSON
-// 作为任务指令；返回子代理输出文本。未启用 subagent 工具（EnabledBuiltinTools
-// 未含 subagent 或宿主自定义工具面）时返回可诊断错误——不静默退化为 prompt 型。
+// 以默认通用型 agent 类型、只读最小工具白名单（hookAgentAllowedTools）、无身份
+// 定制起一个真子代理（隔离上下文，buildSubOptions 硬阻断孙派生），hook prompt +
+// 事件载荷 JSON 作为任务指令；返回子代理输出文本。未启用 subagent 工具
+// （EnabledBuiltinTools 未含 subagent 或宿主自定义工具面）时返回可诊断错误
+// ——不静默退化为 prompt 型。
 func (t *subagentTool) dispatchHookAgent(ctx context.Context, hookName, instruction string) (string, error) {
 	if t == nil || t.disabled {
 		return "", fmt.Errorf("hooks: agent hook %q requires the subagent tool to be enabled", hookName)
@@ -32,6 +40,8 @@ func (t *subagentTool) dispatchHookAgent(ctx context.Context, hookName, instruct
 	agentType := t.lookupAgentType("")
 	subSessionID := newSubSessionID(sessionID)
 	subOpts := t.buildSubOptions(agentType, nil)
+	// hook agent 工具面收窄：覆盖类型继承的子请求面，收窄到只读最小集。
+	subOpts.subagentToolWhitelist = append([]string(nil), hookAgentAllowedTools...)
 	start := time.Now()
 	return t.dispatch(ctx, sessionID, subSessionID, "hook:"+hookName, buildDelegationMessage("hook:"+hookName, instruction), agentType, start, subOpts)
 }
@@ -481,7 +491,7 @@ func (t *subagentTool) dispatch(ctx context.Context, sessionID, subSessionID, na
 // subagentFailureOutput 构造派发失败时返回给模型的工具结果文本。除错误原因外
 // 一并透出 sub_session_id 与续跑指引：失败（含到达迭代上限被截断）的子会话历史
 // 已进缓存与宿主落盘，模型凭 ID 追问即可带完整工作记忆续跑，无需从零重派
-//（对齐 Claude Code 的 maxTurns→partial 语义：到限子 agent 标记未完成且可续）。
+// （对齐 Claude Code 的 maxTurns→partial 语义：到限子 agent 标记未完成且可续）。
 // 取消的子会话不缓存历史、续跑指引对其无意义，单列明确文案且不给 ID 指引。
 func subagentFailureOutput(err error, subSessionID string) string {
 	if errors.Is(err, context.Canceled) {

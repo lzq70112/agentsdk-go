@@ -46,7 +46,7 @@ func (rt *Runtime) CompactSession(ctx context.Context, sessionID string) (compac
 	if mdl == nil {
 		return false, 0, errors.New("api: compaction enabled but model is nil")
 	}
-	compacted, chars, err := rt.compactor.manualCompact(ctx, hist, mdl, sessionID)
+	compacted, chars, err := rt.compactor.manualCompactWithFocus(ctx, hist, mdl, sessionID, "")
 	return compacted, chars, err
 }
 
@@ -55,6 +55,12 @@ func (rt *Runtime) CompactSession(ctx context.Context, sessionID string) (compac
 // 保留窗口）与阈值路径逐行同构。锁语义同 maybeCompact（compactor.mu 串行化，
 // 与回合内压缩互斥）。
 func (c *compactor) manualCompact(ctx context.Context, hist *message.History, mdl model.Model, sessionID string) (bool, int, error) {
+	return c.manualCompactWithFocus(ctx, hist, mdl, sessionID, "")
+}
+
+// manualCompactWithFocus 是 manualCompact 的 focus 变体（票 01）：focus 非空时
+// 拼入摘要 prompt 的侧重指令段；其余链路与 manualCompact 逐行同构。
+func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.History, mdl model.Model, sessionID, focus string) (bool, int, error) {
 	if c == nil || hist == nil || !c.cfg.Enabled {
 		return false, 0, errors.New("api: compaction is not enabled")
 	}
@@ -86,7 +92,7 @@ func (c *compactor) manualCompact(ctx context.Context, hist *message.History, md
 
 	// 触发方式 manual：与 threshold 同链路、不同标记，宿主归档与事件侧可区分。
 	c.emitPreCompact(sessionID, CompactTriggerManual)
-	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
+	summary, err := compressMessagesWithExtra(ctx, mdl, stripToolIO(snapshot[:cut]), buildCompactExtraPrompt(focus, c.compactInstructions))
 	if err != nil {
 		return false, 0, err
 	}
@@ -94,6 +100,9 @@ func (c *compactor) manualCompact(ctx context.Context, hist *message.History, md
 	if summary == "" {
 		return false, 0, errors.New("api: manual compaction produced an empty summary")
 	}
+	// 票 06：手动压缩成功即清零该会话的连续失败计数并解除熔断——手动通道
+	// 本身不受熔断限制（保留用户主动权），成功则说明压缩链路恢复可用。
+	c.thrashings.recordSuccess(sessionID)
 
 	out := make([]message.Message, 0, 1+preserve)
 	out = append(out, compactSummaryMessage(summary))

@@ -33,6 +33,11 @@ type CompactConfig struct {
 	// SafetyBufferTokens 是 token 粗估误差的安全缓冲，安全窗口按它扣减（默认 13000，
 	// 对齐 comate/CC 的 autoCompact 缓冲）。
 	SafetyBufferTokens int `json:"safety_buffer_tokens"`
+	// ThrashingLimit 是自动压缩连续失败 N 次后的熔断阈值（默认 3）：达到阈值后
+	// 本会话禁用自动压缩并发一次性 Notification 告知用户；成功压缩（自动或手动）
+	// 清零计数。零值取默认，负值视为未配置同样取默认。手动 CompactSession 不受
+	// 熔断限制。
+	ThrashingLimit int `json:"thrashing_limit"`
 }
 
 const (
@@ -42,6 +47,8 @@ const (
 
 	defaultOutputReservationTokens = 20000
 	defaultSafetyBufferTokens      = 13000
+
+	defaultThrashingLimit = 3
 )
 
 func (c CompactConfig) withDefaults() CompactConfig {
@@ -67,6 +74,12 @@ func (c CompactConfig) withDefaults() CompactConfig {
 	if cfg.SafetyBufferTokens == 0 {
 		cfg.SafetyBufferTokens = defaultSafetyBufferTokens
 	}
+	if cfg.ThrashingLimit == 0 {
+		cfg.ThrashingLimit = defaultThrashingLimit
+	}
+	if cfg.ThrashingLimit < 0 {
+		cfg.ThrashingLimit = defaultThrashingLimit
+	}
 	return cfg
 }
 
@@ -84,6 +97,13 @@ type compactor struct {
 	// compactHooks 是票 12 P2 的 Pre/PostCompact 事件出口（nil = 不发事件，
 	// 行为与旧版一致）。失败仅记日志：事件是旁路能力，不影响压缩提交。
 	compactHooks *runtimeHookAdapter
+	// thrashings 是会话 → 连续压缩失败计数（票 06 熔断）：达到 ThrashingLimit
+	// 后自动压缩短路并一次性发 Notification；成功压缩清零；手动压缩不受限。
+	thrashings *sessionThrashingStates
+	// compactInstructions 是压缩侧重指令（票 01，来源：CLAUDE.md "Compact
+	// Instructions" 段或宿主构造）：手动与阈值自动两条压缩路径的摘要 prompt
+	// 均注入；空串 = 不注入（行为与旧版一致）。
+	compactInstructions string
 }
 
 func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
@@ -95,7 +115,7 @@ func newCompactor(cfg CompactConfig, tokenLimit int) *compactor {
 	if limit <= 0 {
 		limit = defaultClaudeContextLimit
 	}
-	return &compactor{cfg: cfg, limit: limit, idles: newSessionIdleTimes()}
+	return &compactor{cfg: cfg, limit: limit, idles: newSessionIdleTimes(), thrashings: newSessionThrashingStates()}
 }
 
 // withPrunes 注入修剪状态账本（nil = 不参与修剪），返回自身以支持链式构造。
@@ -236,6 +256,11 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	if !c.shouldCompact(msgCount, tokenCount, overhead) {
 		return false, nil
 	}
+	// 票 06 熔断：连续失败达阈值的会话短路自动压缩，给兜底反馈而非反复空转。
+	if c.thrashings != nil && c.thrashings.tripped(sessionID, c.cfg.ThrashingLimit) {
+		c.thrashings.notifyOnce(sessionID, c.compactHooks)
+		return false, nil
+	}
 	if mdl == nil {
 		return false, errors.New("api: compaction enabled but model is nil")
 	}
@@ -266,14 +291,21 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 	// 由本路径的断崖式水位下降兜底。
 	// 票 12 P2：PreCompact 事件（threshold 触发）。
 	c.emitPreCompact(sessionID, CompactTriggerThreshold)
-	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
+	summary, err := compressMessagesWithExtra(ctx, mdl, stripToolIO(snapshot[:cut]), buildCompactExtraPrompt("", c.compactInstructions))
 	if err != nil {
-		return false, err
+		c.thrashings.recordFailure(sessionID)
+		// 票 06 熔断口径：压缩失败不阻断回合（回合继续、下次预检再试）；
+		// 连续失败计数达阈值后由熔断短路（上方 tripped 分支）。
+		runtimeLogger.warnf("[compact] failed: session=%s failures=%d/%d err=%v",
+			sessionID, c.failureCount(sessionID), c.cfg.ThrashingLimit, err)
+		return false, nil
 	}
 	summary = strings.TrimSpace(summary)
 	if summary == "" {
+		c.thrashings.recordFailure(sessionID)
 		return false, nil
 	}
+	c.thrashings.recordSuccess(sessionID)
 
 	out := make([]message.Message, 0, 1+preserve)
 	out = append(out, compactSummaryMessage(summary))
@@ -440,6 +472,13 @@ Start your response immediately with <summary>, with no preamble, markdown fence
 Do not end your turn without writing the <summary> block.`
 
 func compressMessages(ctx context.Context, mdl model.Model, msgs []message.Message) (string, error) {
+	return compressMessagesWithExtra(ctx, mdl, msgs, "")
+}
+
+// compressMessagesWithExtra 是 compressMessages 的侧重指令变体（票 01）：
+// extra 非空时拼在摘要系统提示词尾部（focus / CLAUDE.md Compact Instructions
+// 的侧重指令段）；空串时与 compressMessages 逐字节一致。
+func compressMessagesWithExtra(ctx context.Context, mdl model.Model, msgs []message.Message, extra string) (string, error) {
 	if mdl == nil {
 		return "", errors.New("api: compressMessages: model is nil")
 	}
@@ -449,6 +488,12 @@ func compressMessages(ctx context.Context, mdl model.Model, msgs []message.Messa
 		Content: "Compress the above conversation into a short summary.",
 	}
 	prompt := compactSummaryPrompt
+	if extra := strings.TrimSpace(extra); extra != "" {
+		prompt += extra
+	}
+	// basePrompt 含注入后的侧重指令段：加严重试必须保留 extra（票 01）——
+	// 重试恰恰是模型不听话的时刻，focus/CompactInstructions 不能丢。
+	basePrompt := prompt
 	lastText := ""
 	for attempt := 1; attempt <= compactSummaryRetryAttempts; attempt++ {
 		req := model.Request{
@@ -467,13 +512,13 @@ func compressMessages(ctx context.Context, mdl model.Model, msgs []message.Messa
 		text := resp.Message.Content
 		if len(resp.Message.ToolCalls) > 0 || strings.TrimSpace(text) == "" {
 			// 模型把摘要请求当对话回合去调工具或空回复：加严禁调工具提示词重试。
-			prompt = compactSummaryPrompt + compactSummaryNoToolsRetryTrailer
+			prompt = basePrompt + compactSummaryNoToolsRetryTrailer
 			continue
 		}
 		if !strings.Contains(text, "<summary>") {
 			// 输出非空但缺 <summary> 块：定向重试；留作耗尽后的回退候选。
 			lastText = text
-			prompt = compactSummaryPrompt + compactSummaryOnlyRetryTrailer
+			prompt = basePrompt + compactSummaryOnlyRetryTrailer
 			continue
 		}
 		return extractCompactSummary(text), nil

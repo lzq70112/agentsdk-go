@@ -335,6 +335,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 
 	hookExec := newHookExecutor(opts, settings, subagent)
 	compactor := newCompactor(opts.AutoCompact, opts.TokenLimit).withArchiver(opts.CompactArchiver)
+	// 票 01：从 CLAUDE.md 家族提取 "Compact Instructions" 段注入压缩侧重。
+	// 家族文本复用 loadAgentsMDCached 的解析结果（含 @import 展开），解析失败
+	// 仅跳过注入——侧重指令是增强能力，不应阻断 New。
+	if memory, merr := loadAgentsMDCached(&opts, fsLayer); merr == nil && strings.TrimSpace(memory) != "" {
+		if instr := compactInstructionsFromClaudeMd(memory); instr != "" {
+			compactor = compactor.withCompactInstructions(instr)
+		}
+	}
 	// 票 12 P2：Pre/PostCompact 事件出口——compactor 生命周期先于回合级
 	// runtimeHookAdapter，专用实例仅指 hooks executor（无录制、无安全钩）。
 	compactor = compactor.withCompactHooks(&runtimeHookAdapter{executor: hookExec})

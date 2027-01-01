@@ -55,7 +55,10 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 	// prompt too long 兜底压缩更要断崖回收——它触发时上下文已经爆窗。
 	// 微压缩（记账式修剪）不挂在反应式路径上：它是热事件，修剪只走空闲
 	// 边界事件（票 04），爆窗空间回收由本路径的裁头断崖兜底。
-	summary, err := compressMessages(ctx, mdl, stripToolIO(snapshot[:cut]))
+	// 票 01 验收后小修（L1）：兜底压缩同样注入 CLAUDE.md "Compact
+	// Instructions" 侧重——本 compactor（reactiveCompactor 兜底构造）已携带
+	// compactInstructions，消费入口必须与阈值路径同通道，否则声明与实现不符。
+	summary, err := compressMessagesWithExtra(ctx, mdl, stripToolIO(snapshot[:cut]), buildCompactExtraPrompt("", c.compactInstructions))
 	if err != nil {
 		return false, err
 	}

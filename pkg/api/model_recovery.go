@@ -221,9 +221,24 @@ func (rt *Runtime) reactiveCompactor() *compactor {
 		cfg = rt.opts.AutoCompact
 	}
 	cfg.Enabled = true
-	// 兜底构造的 compactor 同样要携带归档回调：prompt-too-long 兜底压缩
-	// （AutoCompact 未配置时）与阈值压缩走同一条归档通道。
-	return newCompactor(cfg, defaultTokenLimit(rt)).withArchiver(rt.opts.CompactArchiver)
+	// 兜底构造的 compactor 同样要携带归档回调与 CLAUDE.md "Compact
+	// Instructions" 侧重（票 01）：prompt-too-long 兜底压缩（AutoCompact 未
+	// 配置时）与阈值压缩走同一条归档/侧重通道。此处 rt.compactor==nil 说明
+	// New 未装配 compactor（opts.agentsMD 亦未缓存家族文本），兜底重读一次。
+	instr := ""
+	if rt != nil && rt.opts.agentsMD != nil {
+		instr = compactInstructionsFromClaudeMd(*rt.opts.agentsMD)
+	}
+	if instr == "" && rt != nil && strings.TrimSpace(rt.opts.ProjectRoot) != "" {
+		if family, err := loadAgentsMDCached(&rt.opts, nil); err == nil {
+			instr = compactInstructionsFromClaudeMd(family)
+		}
+	}
+	bottom := newCompactor(cfg, defaultTokenLimit(rt)).withArchiver(rt.opts.CompactArchiver)
+	if instr != "" {
+		bottom = bottom.withCompactInstructions(instr)
+	}
+	return bottom
 }
 
 func defaultTokenLimit(rt *Runtime) int {

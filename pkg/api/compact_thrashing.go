@@ -1,0 +1,111 @@
+package api
+
+import (
+	"context"
+	"sync"
+
+	"github.com/lzq70112/agentsdk-go/pkg/hooks"
+)
+
+// sessionThrashingStates 记录会话 → 连续自动压缩失败计数（票 06 熔断）。
+// 语义：连续失败 N 次（ThrashingLimit，默认 3）后本会话禁用自动压缩，并
+// 一次性发 Notification 告知用户「压缩连续失败已暂停，建议 /clear 或手动
+// 检查」；任何一次成功压缩（自动或手动）清零计数并解除熔断。手动
+// CompactSession 不受熔断限制。表随 compactor 生命周期存在，不做跨重启
+// 持久化——熔断是「本进程内连续失败」的运行时保护，重启后重新计数。
+type sessionThrashingStates struct {
+	mu     sync.Mutex
+	state  map[string]*thrashingState
+	notified map[string]bool
+}
+
+type thrashingState struct {
+	failures int
+}
+
+func newSessionThrashingStates() *sessionThrashingStates {
+	return &sessionThrashingStates{
+		state:    map[string]*thrashingState{},
+		notified: map[string]bool{},
+	}
+}
+
+// tripped 报告该会话是否已达熔断阈值（只读，不推进计数）。
+func (s *sessionThrashingStates) tripped(sessionID string, limit int) bool {
+	if s == nil || limit <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.state[sessionID]
+	return ok && st.failures >= limit
+}
+
+// recordFailure 记一次失败；达到阈值后的用户反馈由 notifyOnce 在下一次
+// 自动压缩被短路时发出（不在失败点即时发：失败可能发生在回合深处）。
+func (s *sessionThrashingStates) recordFailure(sessionID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.state[sessionID]
+	if st == nil {
+		st = &thrashingState{}
+		s.state[sessionID] = st
+	}
+	st.failures++
+}
+
+// notifyOnce 在熔断生效后发一次用户可见反馈（重复触发不再发）。
+func (s *sessionThrashingStates) notifyOnce(sessionID string, h *runtimeHookAdapter) {
+	if s == nil || h == nil {
+		return
+	}
+	s.mu.Lock()
+	already := s.notified[sessionID]
+	s.notified[sessionID] = true
+	s.mu.Unlock()
+	if already {
+		return
+	}
+	ctx := context.Background()
+	if err := h.Notification(ctx, hooks.NotificationPayload{
+		SessionID: sessionID,
+		Message:   "自动压缩连续失败已暂停（thrashing 熔断）。建议执行 /clear 或手动 /compact 检查；手动压缩不受影响，成功后自动压缩恢复。",
+	}); err != nil {
+		runtimeLogger.warnf("agentsdk: thrashing notification failed: session=%s err=%v", sessionID, err)
+	}
+}
+
+// recordSuccess 清零会话的连续失败计数并解除熔断（自动/手动成功共用）。
+func (s *sessionThrashingStates) recordSuccess(sessionID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.state, sessionID)
+	delete(s.notified, sessionID)
+}
+
+// failureCount 返回当前连续失败计数（测试观测用）。
+func (c *compactor) failureCount(sessionID string) int {
+	if c == nil || c.thrashings == nil {
+		return 0
+	}
+	c.thrashings.mu.Lock()
+	defer c.thrashings.mu.Unlock()
+	if st, ok := c.thrashings.state[sessionID]; ok {
+		return st.failures
+	}
+	return 0
+}
+
+// compactionBreakerTripped 报告该会话的自动压缩是否已被熔断（测试观测用）。
+func (c *compactor) compactionBreakerTripped(sessionID string) bool {
+	if c == nil || c.thrashings == nil {
+		return false
+	}
+	return c.thrashings.tripped(sessionID, c.cfg.ThrashingLimit)
+}

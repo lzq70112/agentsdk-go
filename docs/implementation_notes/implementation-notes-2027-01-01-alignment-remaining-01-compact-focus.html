@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>实现笔记：对齐剩余缺口票 01（/compact focus + Compact Instructions）</title></head>
+<body>
+<h1>实现笔记 — 2027-01-01 — alignment-remaining 票 01</h1>
+<h2>设计决策</h2>
+<ul>
+<li><b>CompactInstructions 来源</b>：票面二选一（宿主提取 vs SDK 解析 CLAUDE.md），票面建议 SDK 解析。落地为：SDK 提供 <code>compactInstructionsFromClaudeMd(familyText)</code> 纯函数（从 LoadClaudeMdFamily 拼接产物中按行提取 "Compact Instructions" 独立标题段，大小写/冒号容错），宿主装配时用 <code>compactor.withCompactInstructions()</code> 注入。理由：解析保持纯函数可测，注入点留在装配层（New/Reload），宿主也可选择直接构造字符串——两种用法都通。</li>
+<li><b>注入面</b>：摘要系统提示词尾部追加「Compaction Focus Instructions」段（<code>compressMessagesWithExtra</code>），不改动消息本体与九段结构；未配置时 extra 为空串、prompt 与 <code>compactSummaryPrompt</code> 逐字节一致（有回归测试护栏）。</li>
+<li><b>截断预算</b>：focus 与 CompactInstructions 各 2048 字节（<code>truncateUTF8</code> 不切断 UTF-8），防摘要 prompt 膨胀（票面风险项）。</li>
+<li><b>签名</b>：<code>CompactSession</code> 原签名不动；新增 <code>CompactSessionWithFocus(ctx, sessionID, focus)</code>。focus 空白 = 未传，不注入。focus 仅手动路径；阈值自动路径只带 CompactInstructions（票面第 3 条）。</li>
+<li><b>段闭合语义</b>：段在下一个任意 "#" 标题行处闭合（含家族拼接的 "Contents of ..." header 行），到文本尾自动闭合；行内伪标题（非行首 #）不算段头。</li>
+</ul>
+<h2>偏离之处</h2>
+<ul>
+<li>票面验收第 1 条「端到端摘要可读出侧重效果（人工抽查摘要文本）」未做真实模型抽查：本仓测试用 stub 模型断言 prompt 注入（focus 文本出现在 mdl.last.System），真实摘要质量属模型行为非代码行为；browser-skill E2E 不适用（无 Web UI 面）。已在报告披露。</li>
+<li>主仓 <code>im/slash.go</code> 的 <code>/compact</code> 机制命令透传 focus 文本属主仓改动，本轮范围定为 SDK 落地 + 原签名兼容（票面范围注明「改动应主要在 SDK 仓」），主仓接线（MechRobot 接口加 focus 参数 + HandleMechCommand 拆参）留待协调者决策是否本轮补做——SDK 面已就绪，主仓只需改 <code>im/slash.go:39/171</code> 与 <code>im/robot.go:619</code> 调 <code>CompactSessionWithFocus</code>。</li>
+</ul>
+<h2>权衡取舍</h2>
+<ul>
+<li>备选：改 <code>compressMessages</code> 签名加 extra 参数 → 波及所有既有测试调用；选 wrapper 变体 <code>compressMessagesWithExtra</code>，旧函数委托新函数，零波及。</li>
+<li>备选：CompactInstructions 放 Options 由 CompactSession 读取 → 阈值路径在 compactor 内部，还需传参穿透；放 compactor 字段两条路径天然共用。</li>
+</ul>
+<h2>待定问题</h2>
+<ul>
+<li>主仓是否本轮接线 /compact focus 透传（见偏离第 2 条）。</li>
+<li>段头容错目前接受任意级标题（#/##/###），官方仅 H2；如需收紧到 H2 只改 <code>isCompactInstructionsHeading</code> 调用点。</li>
+</ul>
+</body></html>
