@@ -368,7 +368,7 @@ func (t *runtimeToolExecutor) isAllowed(ctx context.Context, name string) bool {
 		return reqAllowed
 	}
 	_, subAllowed := subSet[canon]
-	if len(t.allow) == 0 {
+	if t.allow == nil {
 		return subAllowed
 	}
 	return reqAllowed && subAllowed
@@ -567,6 +567,24 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	}
 	if params != nil {
 		call.Arguments = params
+		// 票 06 / GB-207：hook UpdatedInput 覆参后必须复检 deny 与 guard——
+		// deny/guard 评估点在 PreToolUse 之前用原参判定，hook（或被攻陷的
+		// hook）改写 file_path/command 等关键参数到 deny/保护路径即旁路安全
+		// 边界。deny 命中直接拒；guard 命中复用 heldDecision 强制审批通道
+		// （无审批桥即拒），不重跑 allow/沙箱/mode（hook 的 ask/allow 决议
+		// 不因复检作废，覆盖后的参数经审批桥人工确认）。
+		if rule, hit := matchDeny(t.deny, call.Name, call.Arguments, t.root); hit {
+			return deniedCallResult(fmt.Errorf("%w: denied by permissions.deny rule %q (re-checked after hook parameter override)", ErrToolUseDenied, rule))
+		}
+		if t.guardPaths != nil {
+			if reason, hit := t.guardPaths.Evaluate(call.Name, call.Arguments); hit {
+				allowHit = false
+				runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q after hook parameter override (session=%s reason=%s)", call.Name, t.sessionID, reason)
+				if heldDecision == permissionPass {
+					heldDecision = permissionNeedApproval
+				}
+			}
+		}
 	}
 
 	// 权限模式拦截（票 01）：deny 之后、toolGate/PreToolUse 之前——deny >

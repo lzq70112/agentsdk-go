@@ -149,10 +149,17 @@ func newSettingsAllowReloader(opts Options) *settingsAllowReloader {
 // coversRule 报告规则原文是否来自 re-loadable 磁盘源（票 06）：命中时该规
 // 则由 reloader 回合期现编译接管，New 期不再静态编译（否则磁盘删规则后静
 // 态基线仍放行、收不了权）。内存态（SettingsOverrides）规则不命中、保留静
-// 态编译。
+// 态编译。票 06 / GB-206：磁盘加载失败（文件被删、JSON 坏、IO 错）时也报
+// 接管——失败面由 currentAllowRules 产空编译面（从严收权），若此处回 false
+// 规则会被 New 期静态编译固化，删规则/文件损坏后静态基线继续放行，复现已
+// 修的收权失效洞（stale 放行比漏放行更危险）。
 func (r *settingsAllowReloader) coversRule(rule string) bool {
-	for _, disk := range r.loadDiskAllow() {
-		if disk == rule {
+	disk, loadFailed := r.loadDiskAllowStatus()
+	if loadFailed {
+		return true
+	}
+	for _, diskRule := range disk {
+		if diskRule == rule {
 			return true
 		}
 	}
@@ -174,15 +181,16 @@ func (r *settingsAllowReloader) currentAllowRules() (compiled []allowRule, unenf
 	return compiled, unenforceable
 }
 
-// loadDiskAllow 汇总 re-loadable 源的 allow 清单：显式 SettingsPath 文件覆盖
-// 分层 loader 结果（与 loadSettings 的 overlay 顺序一致），每回合现读。
-func (r *settingsAllowReloader) loadDiskAllow() []string {
-	var allow []string
+// loadDiskAllowStatus 汇总 re-loadable 源的 allow 清单：显式 SettingsPath 文
+// 件覆盖分层 loader 结果（与 loadSettings 的 overlay 顺序一致），每回合现读。
+// 第二返回值报加载是否失败（票 06 / GB-206）：失败时 allow 为 nil，调用方
+// （coversRule）不得把失败当「磁盘无此规则」回填静态基线。
+func (r *settingsAllowReloader) loadDiskAllowStatus() (allow []string, failed bool) {
 	if r.loader != nil {
 		settings, err := r.loader.Load()
 		if err != nil {
 			runtimeLogger.warnf("permissions.allow turn reload failed: %v (falling back to no disk allow rules)", err)
-			return nil
+			return nil, true
 		}
 		if settings != nil && settings.Permissions != nil {
 			allow = settings.Permissions.Allow
@@ -192,12 +200,19 @@ func (r *settingsAllowReloader) loadDiskAllow() []string {
 		overlay, err := loadSettingsFile(r.settingsPath)
 		if err != nil {
 			runtimeLogger.warnf("permissions.allow turn reload failed for settings path %s: %v", r.settingsPath, err)
-			return nil
+			return nil, true
 		}
 		if overlay != nil && overlay.Permissions != nil {
 			allow = overlay.Permissions.Allow
 		}
 	}
+	return allow, false
+}
+
+// loadDiskAllow 保持旧签名（currentAllowRules 消费）：失败按空清单处理并已
+// 告警。
+func (r *settingsAllowReloader) loadDiskAllow() []string {
+	allow, _ := r.loadDiskAllowStatus()
 	return allow
 }
 
