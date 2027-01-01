@@ -16,14 +16,16 @@ const (
 	grepResultLimit = 100
 	grepMaxDepth    = 8
 	grepMaxContext  = 5
-	grepToolDesc    = `Search file contents using ripgrep (rg).
+	grepToolDesc = `Search file contents using Go regexp (RE2 semantics).
 
 Notes:
-  - Prefer this tool over running rg/grep via bash.
+  - Prefer this tool over running grep via bash.
   - Supports regex patterns and file filtering via glob/type.
   - output_mode: files_with_matches (default), content, count.
   - Context: context_lines or -A/-B/-C; line numbers via -n (default true).
-  - Pattern syntax: ripgrep rules apply; escape literal braces (e.g. interface\{\}).`
+  - Pattern syntax: RE2 (Go regexp); escape literal braces (e.g. interface\{\}).
+  - RE2 does NOT support backreferences (\1) or lookaround (?=...) / (?<=...).
+    Rewrite such patterns with capture groups and post-filtering instead.`
 )
 
 var (
@@ -247,7 +249,7 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 
 	re, err := regexp.Compile(patternWithFlags)
 	if err != nil {
-		return nil, fmt.Errorf("compile pattern: %w", err)
+		return nil, fmt.Errorf("compile pattern %q: %w (grep uses RE2: backreferences (\\1) and lookaround (?=)/(?<=) 不支持，改用 capture groups + 逐文件过滤)", pattern, err)
 	}
 
 	matches := make([]GrepMatch, 0, minInt(8, g.maxResults))
