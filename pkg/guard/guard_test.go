@@ -149,6 +149,64 @@ func TestHomeShortNameCritical(t *testing.T) {
 	}
 }
 
+// TestDeleteFamilyCriticalHit 票 04（guard find/git clean 兜底）：find -delete /
+// find -exec rm / git clean -f 等非 rm 删除执行体，目标落 critical 路径必须命中，
+// bypass 档也拦（检测在字符串层，与权限模式无关）。
+func TestDeleteFamilyCriticalHit(t *testing.T) {
+	g := newTestGuard(t, `E:\work\proj`)
+	cases := []string{
+		"find ~ -delete",
+		"find ~ -name '*.log' -delete",
+		"find / -name \"*.log\" -delete",
+		"find /usr -delete",
+		"find $HOME -delete",
+		"find ~/* -delete",
+		"find / -exec rm -rf {} \\;",
+		"git clean -fdx",
+		"git clean -fd",
+		"git clean -f",
+		"git -C ~ clean -fdx",
+		"git -C / clean -fdx",
+		"git -C~ clean -fdx",
+		"git -C ~ -C /tmp clean -fdx", // 多个 -C 叠加取最后落点，/tmp 非 critical……但 /tmp 是根一级子树，仍 critical
+		"/usr/bin/find ~ -delete",
+		"sudo find ~ -delete",
+		"bash -c 'find ~ -delete'",
+		"cd /tmp && find ~ -delete",
+		"echo $(find ~ -delete)",
+	}
+	for _, cmd := range cases {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); !hit {
+			t.Errorf("Evaluate(bash %q) = miss, want hit", cmd)
+		}
+	}
+}
+
+// TestDeleteFamilyCriticalMiss 工作目录内的常规清理与参数身份不得误判
+//（宁严但不错杀）：find . 只删匹配文件不删目录本身，放行；echo 的参数
+// 不是执行体，放行。
+func TestDeleteFamilyCriticalMiss(t *testing.T) {
+	g := newTestGuard(t, `E:\work\proj`)
+	cases := []string{
+		"find . -name \"*.tmp\" -delete",
+		"find . -delete",
+		"find ./build -name \"*.o\" -delete",
+		"find . -name \"*.tmp\"",
+		"echo \"find ~ -delete\"",
+		"echo find ~ -delete",
+		"git status",
+		"git clean -n",
+		"git -C ~ clean -n",     // 无 -f 不落盘，放行
+		"git -C E:\\work\\other\\repo clean -fdx", // -C 指向普通目录（非盘一级/家目录一级），放行
+		"git -C E:\\work\\other\\repo status",     // 非 clean 子命令，放行
+	}
+	for _, cmd := range cases {
+		if reason, hit := g.Evaluate("bash", map[string]any{"command": cmd}); hit {
+			t.Errorf("Evaluate(bash %q) = hit (%s), want miss", cmd, reason)
+		}
+	}
+}
+
 // TestCriticalRemovalPrefixForms 路径前缀与包装命令剥除（对抗性审查高危项）。
 func TestCriticalRemovalPrefixForms(t *testing.T) {
 	g := newTestGuard(t, `E:\work\proj`)

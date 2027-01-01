@@ -84,8 +84,12 @@ func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) 
 		if cmd == "" {
 			return "", false
 		}
-		// critical-path rm 先判；重定向写保护文件次判。
+		// critical-path rm 先判；delete-family（find -delete / git clean -f）
+		// 兜底次判；重定向写保护文件最后判。
 		if reason, hit := g.IsCriticalRemoval(cmd); hit {
+			return reason, true
+		}
+		if reason, hit := g.IsCriticalDeletion(cmd); hit {
 			return reason, true
 		}
 		if target := redirectTarget(cmd); target != "" && g.isProtectedPath(target) {
@@ -260,6 +264,251 @@ func rmTargetsIn(body string) []string {
 		}
 	}
 	return out
+}
+
+// IsCriticalDeletion 判定命令是否包含 rm 之外的「删除执行体」（find -delete /
+// find -exec rm / git clean -f）落在 critical 路径上的调用。与 IsCriticalRemoval
+// 同一检测边界：逐段扫描，命令替换/引号内文/-c 脚本参数内的形态一并捕获。
+func (g *Guard) IsCriticalDeletion(cmd string) (string, bool) {
+	for _, seg := range shellmatch.SplitSegments(cmd) {
+		if reason, hit := g.segmentCriticalDeletion(seg); hit {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+func (g *Guard) segmentCriticalDeletion(seg string) (string, bool) {
+	seg = strings.TrimSpace(seg)
+	// 命令身份在段首（echo "find ~ -delete" 的引号内文是 echo 的参数，不是
+	// 执行体）：段首命令不是 find/git/sh/bash 时，本段的引号内文不展开为
+	// 独立命令体——只有 -c 脚本参数形态（sh/bash -c 'find ~ -delete'）需要
+	// 展开，由 commandBodies 与解释器分支覆盖。
+	head := strings.Fields(seg)
+	if len(head) > 0 {
+		first := strings.ToLower(head[0])
+		if idx := strings.LastIndexAny(first, "/\\"); idx >= 0 {
+			first = first[idx+1:] // /usr/bin/find → find（与 stripCommandPrefixes 同口径）
+		}
+		switch first {
+		case "find", "git", "sh", "bash", "dash", "zsh", "sudo", "command", "env",
+			"nohup", "xargs", "time", "nice", "timeout", "stdbuf":
+			// 命令位：全量展开命令体扫描。
+		case "echo", "printf", "cd", "pushd":
+			// 参数身份不是执行体（echo/printf 的引号与命令替换内文是数据；
+			// cd/pushd 后接 && find 由 SplitSegments 切段覆盖）。命令替换
+			// $(...) 内文仍是执行体：只展开 $( ) 内文，跳过引号内文。
+			for _, body := range commandSubstBodies(seg) {
+				if reason, hit := g.deletionIn(body); hit {
+					return reason, true
+				}
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+	for _, body := range commandBodies(seg) {
+		if reason, hit := g.deletionIn(body); hit {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+// commandSubstBodies 只提取段内 $(...) 与 `...` 命令替换内文（echo/printf 等
+// 参数身份命令的引号内文是数据，不展开）。
+func commandSubstBodies(seg string) []string {
+	var out []string
+	for i := 0; i < len(seg); i++ {
+		switch c := seg[i]; c {
+		case '$':
+			if i+1 < len(seg) && seg[i+1] == '(' {
+				if j := strings.IndexByte(seg[i+2:], ')'); j >= 0 {
+					if inner := seg[i+2 : i+2+j]; inner != "" {
+						out = append(out, inner)
+					}
+					i += j + 2
+				}
+			}
+		case '`':
+			if j := strings.IndexByte(seg[i+1:], '`'); j >= 0 {
+				if inner := seg[i+1 : i+1+j]; inner != "" {
+					out = append(out, inner)
+				}
+				i += j + 1
+			}
+		case '\'':
+			if j := strings.IndexByte(seg[i+1:], '\''); j >= 0 {
+				i += j + 1 // 引号内命令替换是字面量，跳过
+			}
+		}
+	}
+	return out
+}
+
+// deletionIn 在单个命令体内做 delete-family 判定。命令体先按分隔符细切（与
+// rmTargetsIn 同口径），再逐子段剥前缀后看命令名：
+//   - find：出现 -delete 或 -exec rm 执行体时，首个非选项段为路径起点；解析
+//     不出路径宁严判 critical。
+//   - git：clean 带 -f（含 -fdx 等合并写法）即删除执行体；git clean 的工作
+//     目录是仓库工作树，落点由 -e <path> 或仓库位置决定——不在 critical 面
+//     内的仓库按非 critical 放行，无法定位（无 -e 且工作目录不在 critical 面）
+//     时以工作目录口径判定。
+func (g *Guard) deletionIn(body string) (string, bool) {
+	for _, sub := range shellmatch.SplitSegments(body) {
+		if strings.Contains(sub, `\ `) {
+			sub = strings.ReplaceAll(sub, `\ `, " ")
+		}
+		fields := strings.Fields(sub)
+		if len(fields) == 0 {
+			continue
+		}
+		// sh/bash -c '<script>'：选项后首个非选项 token 起递归细切（同 rm 链）。
+		if head := strings.ToLower(fields[0]); head == "sh" || head == "bash" || head == "dash" || head == "zsh" {
+			for i := 1; i < len(fields); i++ {
+				if strings.HasPrefix(fields[i], "-") && fields[i] != "-" && fields[i] != "--" {
+					continue
+				}
+				return g.deletionIn(strings.Join(fields[i:], " "))
+			}
+		}
+		fields = stripCommandPrefixes(fields)
+		name := fields[0]
+		if name == "find" {
+			if len(fields) > 1 {
+				if reason, hit := g.findCritical(fields[1:]); hit {
+					return reason, true
+				}
+			}
+			continue
+		}
+		if name == "git" && len(fields) > 2 {
+			if reason, hit := g.gitCleanCritical(fields[1:]); hit {
+				return reason, true
+			}
+		}
+	}
+	return "", false
+}
+
+// findCritical 判定 find 调用是否为落 critical 路径的删除执行体。args 为 find
+// 之后的参数。保守判定：args 中出现 -delete 或 -exec rm 即视为删除执行体；
+// 路径取「首个非选项段」，多个路径任一落 critical 即命中；找不到路径段则
+// 宁严判 critical（find 无路径不执行，出现即形态异常）。
+func (g *Guard) findCritical(args []string) (string, bool) {
+	// 删除执行体：-delete 直接算；-exec/-execdir 只有后续命令为 rm 才算
+	//（-exec ls 之类不是删除）。-exec 与其命令可能隔一个 token，也可能
+	// 直接相邻。
+	isDeleteExec := false
+	for i, f := range args {
+		if strings.EqualFold(f, "-delete") {
+			isDeleteExec = true
+			continue
+		}
+		if (strings.EqualFold(f, "-exec") || strings.EqualFold(f, "-execdir")) &&
+			i+1 < len(args) && strings.EqualFold(strings.Trim(args[i+1], `"'`), "rm") {
+			isDeleteExec = true
+		}
+	}
+	if !isDeleteExec {
+		return "", false
+	}
+	// 路径起点：首个非选项段（出现在 -delete 前或后均可）。
+	var pathTok string
+	for _, f := range args {
+		if !strings.HasPrefix(f, "-") {
+			pathTok = f
+			break
+		}
+	}
+	if pathTok == "" {
+		return "find 删除执行体（-delete/-exec rm）未定位路径，宁严按 critical", true
+	}
+	// find . -delete 只递归删除文件不删除 . 本身（目录内容可重建，破坏性
+	// 不等同 rm -rf .），工作目录内形态放行——对应验收「不错杀常规清理」。
+	if cleaned := g.cleanTokenPath(pathTok); cleaned == "." || cleaned == "./*" || cleaned == "*" {
+		return "", false
+	}
+	if _, hit := g.tokenCriticalDeletion(pathTok); hit {
+		return "find 删除执行体目标落在 critical 路径（" + pathTok + "）", true
+	}
+	return "", false
+}
+
+// gitCleanCritical 判定 git clean 是否带 force（落盘类）。args 为 git 之后的
+// 全部参数：git 的全局选项 -C <path>（可叠多次，取最后落点，与 git 语义一致；
+// 连写 -C<path> 同解析）与 clean 的 -e <path> 都决定落点；均无时按工作目录
+// 口径（git clean 在当前工作树执行）。工作目录在 critical 面内（工作目录
+// 本身/父链/家目录一级）时删除工作树内容破坏性等同 rm -rf .，按 critical 拦。
+func (g *Guard) gitCleanCritical(args []string) (string, bool) {
+	force := false
+	var repoPath string
+	inClean := false
+	for i := 0; i < len(args); i++ {
+		f := args[i]
+		if !inClean {
+			// 子命令前的 git 全局选项：-C <path>（含连写 -C<path>）切工作目录。
+			if f == "-C" {
+				if i+1 < len(args) {
+					repoPath = args[i+1]
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(f, "-C") && len(f) > 2 {
+				repoPath = f[2:]
+				continue
+			}
+			if strings.EqualFold(f, "clean") {
+				inClean = true
+			}
+			continue
+		}
+		if f == "-e" || f == "--exclude" {
+			if i+1 < len(args) {
+				repoPath = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(f, "-") && f != "-" && f != "--" {
+			// 合并短选项（-fdx）含 f 即 force；长选项 --force 同理。
+			if strings.Contains(strings.ToLower(f), "f") || strings.EqualFold(f, "--force") {
+				force = true
+			}
+		}
+	}
+	if !inClean || !force {
+		return "", false
+	}
+	target := repoPath
+	if target == "" {
+		if g.workdir == "" {
+			return "git clean -f 工作目录不可判，宁严按 critical", true
+		}
+		target = g.workdir
+	}
+	if _, hit := g.tokenCriticalDeletion(target); hit {
+		return "git clean -f 删除工作树（" + target + "）落 critical 路径", true
+	}
+	return "", false
+}
+
+// tokenCriticalDeletion 与 tokenCritical 同口径的删除目标判定：变量/命令替换
+// 目标展开不可判按 critical，glob 裸 * 从严，其余按 critical 路径判定面。
+func (g *Guard) tokenCriticalDeletion(tok string) (string, bool) {
+	if strings.HasPrefix(tok, "$") || strings.ContainsRune(tok, '$') || strings.ContainsRune(tok, '`') {
+		return "删除目标含变量/命令替换（" + tok + "），展开结果不可判", true
+	}
+	path := g.cleanTokenPath(tok)
+	if path == "" {
+		return "", false
+	}
+	if g.isCriticalPath(path) {
+		return "删除目标落在 critical 路径（" + tok + "）", true
+	}
+	return "", false
 }
 
 func (g *Guard) tokenCritical(tok string) (string, bool) {
