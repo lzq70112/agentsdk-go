@@ -865,9 +865,29 @@ func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCP
 
 	// 幂等：同 serverID 已注册即视为成功。ListMCPServers 内部取 registry 锁，
 	// 此处持 rt.mu 调用安全（无锁序环：registry 不会反向取 rt.mu）。
+	// 票04（缺陷 S2-01）：disabled 是重连预算耗尽的终态，幂等短路会让错误
+	// 文案「re-register the server to recover」指引变成虚假成功死循环——
+	// 命中且已 disabled 时先移除旧 server（旧 mcpSessionInfo 连同 disabled
+	// 标记一并消失），再走下方正常注册路径重建。非 disabled 幂等语义不变。
+	rebuildDisabled := false
 	for _, info := range rt.registry.ListMCPServers() {
 		if info.ServerID == serverID {
-			return nil
+			if !rt.registry.IsMCPServerDisabled(serverID) {
+				return nil
+			}
+			rebuildDisabled = true
+			break
+		}
+	}
+	if rebuildDisabled {
+		// 先取旧工具名清 deferred 记账（Remove 后查不到），语义与
+		// Runtime.RemoveMCPServer 一致；随后移除旧 server——旧 mcpSessionInfo
+		// 连同 disabled 标记一并消失。
+		if rt.deferred != nil {
+			rt.deferred.evict(rt.registry.MCPServerToolNames(serverID))
+		}
+		if err := rt.registry.RemoveMCPServer(serverID); err != nil {
+			return fmt.Errorf("re-register disabled mcp server %s: %w", serverID, err)
 		}
 	}
 

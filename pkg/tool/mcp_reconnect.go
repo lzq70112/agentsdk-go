@@ -272,6 +272,24 @@ func (r *Registry) reconnectConfigFor(serverID string) *ReconnectConfig {
 	return r.reconnectCfg
 }
 
+// ReconnectState 返回该会话的重连记账（票04 测试/诊断面：api 层 disabled
+// 重建路径与测试需要在无真实断线时检查/注入终态）；无记账返回 nil。
+func (info *mcpSessionInfo) ReconnectState() *mcpReconnectState {
+	if info == nil {
+		return nil
+	}
+	return info.reconnect
+}
+
+// MarkDisabledForTest 直接置 disabled 终态（测试专用，语义等同
+// markMCPServerDisabled 的记账部分，不发告警日志）。
+func (st *mcpReconnectState) MarkDisabledForTest() {
+	st.mu.Lock()
+	st.disabled = true
+	st.pending = false
+	st.mu.Unlock()
+}
+
 // IsMCPServerDisabled 报告 server 是否已因重连预算耗尽被标记 disabled。
 func (r *Registry) IsMCPServerDisabled(serverID string) bool {
 	r.mu.RLock()
