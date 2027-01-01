@@ -60,6 +60,11 @@ type MCPServerOptions struct {
 	// ShouldDefer 报告，不影响连接（不参与会话池签名——同 spec 不同标志共享
 	// 同一条连接是安全的）。
 	Deferred bool
+	// TrustReadOnlyHint 是票 11 的信任面覆写：server 自报的
+	// ToolAnnotations.ReadOnlyHint 默认不信任（零值 false，工具一律按非只读
+	// 处理——写型谎报在 default 档转审批而非免审批直通，与票 01 deny 从严
+	// 口径统一）。宿主显式 true 时才透传自报值。
+	TrustReadOnlyHint bool
 }
 
 // MCPServerInfo describes a registered MCP server for management/inspection.
@@ -309,12 +314,8 @@ func (r *Registry) registerMCPCapabilityToolsFor(serverID, serverName string, se
 		return nil
 	}
 	r.mu.Lock()
-	for _, name := range capNames {
-		if _, exists := r.tools[name]; exists {
-			// 常规工具或跨 server 撞名：跳过该能力工具，不让注册失败。
-			continue
-		}
-	}
+	// 票 11：原「for 内仅 continue」的死循环残留已删——撞名跳过由下方统一
+	// 处理（r.tools[name] 已存在时不覆盖）。
 	var info *mcpSessionInfo
 	for _, it := range r.mcpSessions {
 		if it != nil && it.serverID == strings.TrimSpace(serverID) && it.session == session {
@@ -486,6 +487,11 @@ func (r *Registry) RemoveMCPServer(serverID string) error {
 	}
 	info := r.mcpSessions[idx]
 	for toolName := range info.toolNames {
+		delete(r.tools, toolName)
+	}
+	// 票 11：能力面工具（prompt__*/list_resources 等）一并删除——它们指向
+	// 已关闭会话，残留即对模型可见的死调用面。
+	for toolName := range info.capToolNames {
 		delete(r.tools, toolName)
 	}
 	r.mcpSessions = append(r.mcpSessions[:idx], r.mcpSessions[idx+1:]...)
@@ -897,7 +903,7 @@ func buildRemoteToolWrappers(session *mcp.ClientSession, serverName string, tool
 			session:     session,
 			timeout:     opts.ToolTimeout,
 			deferred:    opts.Deferred,
-			readOnly:    toolAnnotationsReadOnly(desc.Annotations),
+			readOnly:    opts.TrustReadOnlyHint && toolAnnotationsReadOnly(desc.Annotations),
 		})
 		names = append(names, toolName)
 	}
@@ -1306,12 +1312,23 @@ func convertMCPSchema(raw any) (*JSONSchema, error) {
 		}
 	}
 	var schema JSONSchema
-	if err := json.Unmarshal(data, &schema); err == nil && schema.Type != "" {
+	unmarshalErr := json.Unmarshal(data, &schema)
+	if unmarshalErr == nil && schema.Type != "" {
+		logUnknownSchemaKeys(data)
 		return &schema, nil
 	}
 	var generic map[string]interface{}
 	if err := json.Unmarshal(data, &generic); err != nil {
 		return nil, err
+	}
+	// 只搬运本仓库 JSONSchema 子集认识的键；未识别键（anyOf/$ref/
+	// additionalProperties 等）静默丢弃会造成 LLM 端能力契约与校验端不一致，
+	// 记日志留痕（GA-S4-01）。
+	for _, k := range []string{"type", "properties", "required"} {
+		delete(generic, k)
+	}
+	for k := range generic {
+		log.Printf("tool registry: convertMCPSchema dropped unrecognized schema key %q", k)
 	}
 	if t, ok := generic["type"].(string); ok {
 		schema.Type = t
@@ -1327,6 +1344,22 @@ func convertMCPSchema(raw any) (*JSONSchema, error) {
 		}
 	}
 	return &schema, nil
+}
+
+// logUnknownSchemaKeys 检查 schema 原文是否携带本仓库 JSONSchema 子集不认识
+// 的顶层键，有则记日志（GA-S4-01）。与 convertMCPSchema 的 generic 分支共用
+// 同一套「未识别键丢弃」留痕，保证 early-return 路径同样可见。
+func logUnknownSchemaKeys(data []byte) {
+	var generic map[string]interface{}
+	if err := json.Unmarshal(data, &generic); err != nil {
+		return
+	}
+	for _, k := range []string{"type", "properties", "required"} {
+		delete(generic, k)
+	}
+	for k := range generic {
+		log.Printf("tool registry: convertMCPSchema dropped unrecognized schema key %q", k)
+	}
 }
 
 func nonNilContext(ctx context.Context) context.Context {
@@ -1346,8 +1379,9 @@ type remoteTool struct {
 	// deferred 来自所属 server 的 MCPServerOptions.Deferred（票11）：true 时
 	// 工具经 ToolSearch 按需暴露，不进下发 tools 数组。
 	deferred bool
-	// readOnly 来自 server 自报的 ToolAnnotations.ReadOnlyHint（票 04）：
-	// server 自报即信（与官方口径一致），只读工具在默认审批档免审批直读。
+	// readOnly 来自 server 自报的 ToolAnnotations.ReadOnlyHint（票 04）；
+	// 票 11 起默认不信任（见 MCPServerOptions.TrustReadOnlyHint），仅宿主
+	// 显式信任的 server 才透传自报值。
 	readOnly bool
 	// reg/serverID 是票 03 重连面：会话死亡进入重连窗口期间，工具调用在
 	// 触达远端前返回明确的 "server reconnecting" 文案（而非底层 io.EOF 级

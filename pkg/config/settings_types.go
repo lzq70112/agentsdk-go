@@ -244,6 +244,10 @@ type MCPServerConfig struct {
 	// 注册表但常驻下发面只保留 tool_search，工具定义在模型搜索激活后经会话
 	// 消息流注入（KV cache 友好）。零值 false=现状全量下发（向后兼容）。
 	Deferred bool `json:"deferred,omitempty"`
+	// TrustReadOnlyHint 是票 11 的信任面覆写：默认 false——server 自报的
+	// ToolAnnotations.ReadOnlyHint 不信任，该 server 的工具一律按非只读处理
+	// （写型谎报在 default 档转审批而非免审批直通）。显式 true 才透传自报值。
+	TrustReadOnlyHint bool `json:"trustReadOnlyHint,omitempty"`
 }
 
 // MCPServerRule constrains which MCP servers can be enabled.
