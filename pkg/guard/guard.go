@@ -21,13 +21,26 @@ import (
 )
 
 // protectedRelPaths 是受保护文件相对路径清单（项目内，相对工作目录判定）。
-// 照官方 permission-modes.md "Protected directories/files" 裁剪到本项目实际
-// 存在的配置面（settings/agents 配置/git 配置/shell rc）。
+// 口径为「官方 permission-modes.md 受保护全集 ∪ 本仓可能存在的面」，宁严
+// 勿松（票 02 对齐扩容）。目录型条目（前缀以 / 结尾）按目录前缀整树保护。
 var protectedRelPaths = []string{
-	".agents/settings.json",
-	".agents/settings.local.json",
-	".claude/settings.json",
-	".claude/settings.local.json",
+	// .claude/ 目录族：settings、agents、commands、skills、CLAUDE.md 等配置
+	// 与扩展定义面。整目录前缀保护（commands 子树的写入摩擦见 guard_test.go
+	// TestProtectedExpansion 注释——写仍需审批，读/加载不受影响）。
+	".claude/",
+	".agents/",
+	// 环境变量/凭据面。
+	".env",
+	".netrc",
+	".aws/credentials",
+	".ssh/config",
+	// CI 配置面。
+	".github/",
+	".gitlab-ci.yml",
+	// git 内部面：.git 整树保护（config/HEAD/refs 等均为仓库完整性面；
+	// rm -rf .git 亦由此命中）。
+	".git/",
+	// shell rc / git 全局配置。
 	".gitconfig",
 	".bashrc",
 	".bash_profile",
@@ -506,7 +519,62 @@ func (g *Guard) tokenCriticalDeletion(tok string) (string, bool) {
 		return "", false
 	}
 	if g.isCriticalPath(path) {
-		return "删除目标落在 critical 路径（" + tok + "）", true
+		return "rm 目标落在 critical 路径（" + tok + "）", true
+	}
+	// 票 02：rm 目标落在受保护目录（.claude、.git、.github 等）同样兜底——
+	// 删除整树与逐个改写保护文件破坏性等同，任何模式转审批。
+	if g.isProtectedPath(path) {
+		return "rm 目标落在受保护目录（" + tok + "）", true
+	}
+	// 02b：glob 前缀形态（rm -rf .claude*）从严按保护处理，见 globProtectedPrefix。
+	if reason, hit := globProtectedPrefix(g, tok); hit {
+		return reason, true
+	}
+	return "", false
+}
+
+// globProtectedPrefix 判定 rm 目标 token 是否为「字面前缀命中保护名」的
+// glob 形态：token 含通配符（* ? [），取通配符之前的字面段（去尾分隔符），
+// 该段命中保护清单条目的字面前缀时按命中保护处理（.claude* 展开后必含
+// .claude/ 家族成员，删除面覆盖保护面）。普通 glob（build/*、*.log、tmp*、
+// node_modules/*）字面前缀不落在任何保护名上，不受影响。
+// 02c：字面段含目录前缀（./.claude*、foo/.claude*）按 basename 段比对命中
+//（复用 isProtectedPath 的尾缀口径）；workdir 内绝对路径 glob（E:\proj\.claude*）
+// 同样命中，workdir 外绝对路径维持既有口径不拦（isBareOrUnderKnownRoot 限定）。
+func globProtectedPrefix(g *Guard, tok string) (string, bool) {
+	if !strings.ContainsAny(tok, "*?[") {
+		return "", false
+	}
+	literal := tok[:strings.IndexAny(tok, "*?[")]
+	literal = strings.TrimRight(literal, `/\ "'`)
+	if literal == "" {
+		return "", false
+	}
+	if !isBareOrUnderKnownRoot(g, literal) {
+		return "", false
+	}
+	norm := strings.ToLower(filepath.ToSlash(literal))
+	norm = strings.TrimSuffix(norm, "/")
+	if norm == "" {
+		return "", false
+	}
+	base := norm[strings.LastIndexByte(norm, '/')+1:]
+	if base == "" {
+		return "", false
+	}
+	for _, p := range protectedRelPaths {
+		pSlash := strings.TrimSuffix(filepath.ToSlash(strings.ToLower(p)), "/")
+		// 命中面（02c 起含带目录前缀形态）：
+		//   - 完整路径关系：字面段恰为条目（.claude*）、是深层条目的首段目录
+		//     （.ssh* vs .ssh/config）、以条目为路径前缀（.claude/x* vs .claude/）；
+		//   - basename 段关系：字面段末段恰为条目（./.claude*、foo/.claude*、
+		//     E:\work\proj\.claude*）或以条目为前缀（.gitconfig*，宁严多拦）。
+		if norm == pSlash || strings.HasPrefix(pSlash, norm+"/") || strings.HasPrefix(norm, pSlash+"/") {
+			return "rm 目标 glob 字面前缀命中保护面（" + tok + "）", true
+		}
+		if base == pSlash || strings.HasPrefix(base, pSlash) {
+			return "rm 目标 glob 字面前缀命中保护面（" + tok + "）", true
+		}
 	}
 	return "", false
 }
@@ -525,6 +593,15 @@ func (g *Guard) tokenCritical(tok string) (string, bool) {
 	}
 	if g.isCriticalPath(path) {
 		return "rm 目标落在 critical 路径（" + tok + "）", true
+	}
+	// 票 02：rm 目标落在受保护目录（.claude、.git、.github 等）同样兜底——
+	// 删除整树与逐个改写保护文件破坏性等同，任何模式转审批。
+	if g.isProtectedPath(path) {
+		return "rm 目标落在受保护目录（" + tok + "）", true
+	}
+	// 02b：glob 前缀形态（rm -rf .claude*）从严按保护处理，见 globProtectedPrefix。
+	if reason, hit := globProtectedPrefix(g, tok); hit {
+		return reason, true
 	}
 	return "", false
 }
@@ -636,8 +713,9 @@ func (g *Guard) isCriticalPath(path string) bool {
 	return false
 }
 
-// isProtectedPath 判定写目标是否落在保护文件上。项目内相对工作目录，
-// 家目录内按文件名/已知 rc 路径判定（~/.gitconfig、~/.bashrc 等）。
+// isProtectedPath 判定写目标是否落在保护文件/保护目录子树上。项目内相对
+// 工作目录，家目录内按文件名/已知 rc 路径判定（~/.gitconfig、~/.bashrc 等）。
+// 目录型条目（尾缀 /）按前缀整树命中。
 func (g *Guard) isProtectedPath(path string) bool {
 	trimmed := strings.Trim(strings.TrimSpace(path), `"'`)
 	if trimmed == "" {
@@ -645,8 +723,27 @@ func (g *Guard) isProtectedPath(path string) bool {
 	}
 	// 家目录形态（~/x、$HOME/x）直接按展开后的相对名比对。
 	norm := strings.ToLower(filepath.ToSlash(trimmed))
+	norm = strings.TrimSuffix(norm, "/")
+	// .env 家族（.env、.env.local、.env.production 等）：按 basename 前缀
+	// 命中，仍受 isBareOrUnderKnownRoot 限定（防 src/env 文件误伤）。
+	if base := norm[strings.LastIndexByte(norm, '/')+1:]; base == ".env" || strings.HasPrefix(base, ".env.") {
+		if isBareOrUnderKnownRoot(g, trimmed) {
+			return true
+		}
+	}
 	for _, p := range protectedRelPaths {
 		pSlash := filepath.ToSlash(p)
+		// 目录型：目录本体或其子树命中（.claude/ 与 .claude/commands/x.md）。
+		if strings.HasSuffix(pSlash, "/") {
+			dir := strings.TrimSuffix(pSlash, "/")
+			if norm == dir || strings.HasPrefix(norm, pSlash) ||
+				strings.HasSuffix(norm, "/"+dir) || strings.Contains(norm, "/"+pSlash) {
+				if isBareOrUnderKnownRoot(g, trimmed) {
+					return true
+				}
+			}
+			continue
+		}
 		if norm == pSlash || strings.HasSuffix(norm, "/"+pSlash) {
 			// 后缀命中需防误报（src/.gitconfig 不是保护文件——.gitconfig
 			// 只在家目录/项目根有效）。限定：相对路径本体（无目录前缀）或

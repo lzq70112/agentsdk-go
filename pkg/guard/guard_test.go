@@ -234,3 +234,111 @@ func TestCriticalRemovalEscapedSpace(t *testing.T) {
 		t.Errorf("IsCriticalRemoval(%q) = miss, want hit", cmd)
 	}
 }
+
+// TestProtectedExpansion 票 02 验收第二项：官方受保护面扩容后的代表条目，
+// 写类工具直写与经 rm -rf 目录、bypass 档（检测在字符串层，与权限模式
+// 无关）都必须命中。
+func TestProtectedExpansion(t *testing.T) {
+	g := newTestGuard(t, `E:\work\proj`)
+	// 写类工具命中面：.claude/ 家族、.env、CI、git/shell/凭据配置。
+	writeCases := []string{
+		".claude/settings.json",
+		".claude/CLAUDE.md",
+		".claude/settings.local.json",
+		".claude/agents/helper.md",
+		".claude/commands/deploy.md",
+		".claude/skills/pdf/SKILL.md",
+		".env",
+		".env.local",
+		".github/workflows/ci.yml",
+		".gitlab-ci.yml",
+		".git/config",
+		".ssh/config",
+		".netrc",
+		".aws/credentials",
+		".agents/settings.json",
+		".gitconfig",
+		"~/.bashrc",
+	}
+	for _, p := range writeCases {
+		if _, hit := g.Evaluate("write", map[string]any{"file_path": p, "content": "x"}); !hit {
+			t.Errorf("Evaluate(write %q) = miss, want hit", p)
+		}
+		if _, hit := g.Evaluate("write", map[string]any{"file_path": `E:\work\proj\` + filepath.FromSlash(p), "content": "x"}); !hit {
+			t.Errorf("Evaluate(write abs %q) = miss, want hit", p)
+		}
+	}
+	// bash 重定向写 .env 命中。
+	if _, hit := g.Evaluate("bash", map[string]any{"command": "echo K=V > .env"}); !hit {
+		t.Error(`Evaluate(bash "echo K=V > .env") = miss, want hit`)
+	}
+	// rm -rf 目录族：rm 目标落在受保护目录须命中。
+	for _, cmd := range []string{
+		"rm -rf .claude",
+		"rm -rf .claude/",
+		"rm -rf E:\\work\\proj\\.claude",
+		"rm -rf .github",
+		"rm -rf .git",
+	} {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); !hit {
+			t.Errorf("Evaluate(bash %q) = miss, want hit", cmd)
+		}
+	}
+	// 验收第三项：常规项目文件不误判。
+	for _, p := range []string{"README.md", "src/main.go", "docs/spec/x.md", "cmd/app/env.go"} {
+		if _, hit := g.Evaluate("write", map[string]any{"file_path": p, "content": "x"}); hit {
+			t.Errorf("Evaluate(write %q) = hit, want miss", p)
+		}
+	}
+}
+
+// TestProtectedGlobPrefix 票 02b：rm 目标含通配符且字面前缀命中保护名时
+// 从严按保护处理（glob 展开面覆盖保护面，宁严勿松）；普通 glob（build/*、
+// *.log、tmp*、node_modules/*）字面前缀不落保护名，不误判。
+func TestProtectedGlobPrefix(t *testing.T) {
+	g := newTestGuard(t, `E:\work\proj`)
+	for _, cmd := range []string{
+		"rm -rf .claude*",
+		"rm -rf .git*",
+		"rm -f .env*",
+		"rm -rf .github*",
+		"rm -rf .claude/*",
+		"rm -rf .env.local*",
+	} {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); !hit {
+			t.Errorf("Evaluate(bash %q) = miss, want hit", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"rm -rf build/*",
+		"rm -f *.log",
+		"rm -rf tmp*",
+		"rm -rf node_modules/*",
+	} {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); hit {
+			t.Errorf("Evaluate(bash %q) = hit, want miss", cmd)
+		}
+	}
+	// 02c：带目录前缀的 glob 与 workdir 内绝对路径 glob 同样命中。
+	for _, cmd := range []string{
+		"rm -rf ./.claude*",
+		"rm -rf foo/.claude*",
+		"rm -rf E:\\work\\proj\\.claude*",
+		"rm -rf ./sub/.git*",
+	} {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); !hit {
+			t.Errorf("Evaluate(bash %q) = miss, want hit", cmd)
+		}
+	}
+	// 02c 反例：普通目录前缀/短前缀 glob 不误判。
+	for _, cmd := range []string{
+		"rm -rf sub/*",
+		"rm -rf a*",
+		"rm -rf .e*",
+		"rm -rf .g*",
+	} {
+		if _, hit := g.Evaluate("bash", map[string]any{"command": cmd}); hit {
+			t.Errorf("Evaluate(bash %q) = hit, want miss", cmd)
+		}
+	}
+}
