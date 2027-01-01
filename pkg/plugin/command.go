@@ -237,24 +237,71 @@ func parseCommandFile(content string) (Command, error) {
 		return Command{}, fmt.Errorf("plugin: command frontmatter not closed")
 	}
 	meta := map[string]string{}
+	lists := map[string][]string{}
+	// 票 10（B-DEF-05）：allowed-tools 支持 YAML 列表形式（`allowed-tools:`
+	// 换行 `- item`）——旧实现只认单行逗号/空白形式，列表形式解析为空导致
+	// 用户收窄声明静默零收窄（矩阵 B-32 虚假完成）。列表值优先于单行值。
+	var listKey string
 	for _, line := range lines[1:end] {
+		if item, ok := yamlListItem(line); ok {
+			if listKey != "" {
+				lists[listKey] = append(lists[listKey], item)
+			}
+			continue
+		}
+		listKey = ""
 		key, val, ok := splitYAMLSimple(line)
 		if !ok {
 			continue
 		}
 		meta[key] = val
+		if val == "" && key == "allowed-tools" {
+			listKey = key // 后续 `- item` 行归入该键的列表
+		}
 	}
 	body := strings.TrimSpace(strings.Join(lines[end+1:], "\n"))
+	allowedTools, err := commandAllowedTools(meta, lists)
+	if err != nil {
+		return Command{}, err
+	}
 	return Command{
 		Description:  meta["description"],
 		ArgumentHint: meta["argument-hint"],
-		AllowedTools: splitCommandToolList(meta["allowed-tools"]),
+		AllowedTools: allowedTools,
 		Model:        meta["model"],
 		Template:     body,
 	}, nil
 }
 
+// commandAllowedTools 解析 allowed-tools 最终值：YAML 列表形式优先（票 10），
+// 单行逗号/空白形式回退。列表元素必须是可识别的裸工具名/规则（非空、不含
+// flow 序列记号）——无法识别的值返回错误让加载方（Load → Discover →
+// agent.go 装配处 warnf）告警，不再静默产出零收窄清单。
+func commandAllowedTools(meta map[string]string, lists map[string][]string) ([]string, error) {
+	if items, ok := lists["allowed-tools"]; ok && len(items) > 0 {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if item == "" || strings.ContainsAny(item, "[]") {
+				return nil, fmt.Errorf("plugin: command frontmatter allowed-tools: unrecognized list entry %q", item)
+			}
+			out = append(out, item)
+		}
+		return out, nil
+	}
+	if v := meta["allowed-tools"]; strings.Contains(v, "[") {
+		return nil, fmt.Errorf("plugin: command frontmatter allowed-tools: unrecognized value %q", v)
+	}
+	return splitCommandToolList(meta["allowed-tools"]), nil
+}
 
+// yamlListItem 识别 frontmatter 列表行（可选缩进 + `- value`）。
+func yamlListItem(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "- ") && trimmed != "-" {
+		return "", false
+	}
+	return strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), `"'`), true
+}
 
 // splitCommandToolList parses allowed-tools frontmatter single-line value:
 // comma or whitespace separated tool names. YAML list form is handled upstream
