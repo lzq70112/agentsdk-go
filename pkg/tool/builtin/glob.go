@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/lzq70112/agentsdk-go/pkg/gitignore"
@@ -61,8 +64,11 @@ type GlobTool struct {
 	policy           sandbox.FileSystemPolicy
 	root             string
 	maxResults       int
-	respectGitignore bool
+	respectGitignore atomic.Bool
 	gitignoreMatcher *gitignore.Matcher
+	// gitignoreOnce 序列化 matcher 惰性初始化（票 11）：SetRespectGitignore
+	// 与并发 Execute 的双写路径曾无锁竞态。
+	gitignoreOnce sync.Once
 	// workdirOverride 会话工作目录覆盖层（票 08，nil = 未接线）：进树后默认
 	// 搜索目录与相对 path 基准切到树根。
 	workdirOverride *SessionWorkdirOverrides
@@ -82,10 +88,9 @@ func NewGlobTool() *GlobTool { return NewGlobToolWithRoot("") }
 func NewGlobToolWithRoot(root string) *GlobTool {
 	resolved := resolveRoot(root)
 	return &GlobTool{
-		policy:           sandbox.NewFileSystemAllowList(resolved),
-		root:             resolved,
-		maxResults:       globResultLimit,
-		respectGitignore: false, // 对齐 Claude Code/Comate：gitignore 不约束文件发现
+		policy:     sandbox.NewFileSystemAllowList(resolved),
+		root:       resolved,
+		maxResults: globResultLimit,
 	}
 }
 
@@ -94,20 +99,26 @@ func NewGlobToolWithRoot(root string) *GlobTool {
 func NewGlobToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *GlobTool {
 	resolved := resolveRoot(root)
 	return &GlobTool{
-		policy:           policy,
-		root:             resolved,
-		maxResults:       globResultLimit,
-		respectGitignore: false,
+		policy:     policy,
+		root:       resolved,
+		maxResults: globResultLimit,
 	}
 }
 
 // SetRespectGitignore configures whether the tool should respect .gitignore patterns.
 // Off by default (file discovery should see gitignored paths); hosts may opt in.
 func (g *GlobTool) SetRespectGitignore(respect bool) {
-	g.respectGitignore = respect
-	if respect && g.gitignoreMatcher == nil {
-		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	g.respectGitignore.Store(respect)
+	if respect {
+		g.ensureGitignoreMatcher()
 	}
+}
+
+// ensureGitignoreMatcher 一次性初始化 matcher（并发安全，票 11）。
+func (g *GlobTool) ensureGitignoreMatcher() {
+	g.gitignoreOnce.Do(func() {
+		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	})
 }
 
 func (g *GlobTool) Name() string { return "glob" }
@@ -147,9 +158,9 @@ func (g *GlobTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return nil, err
 	}
 
-	// Initialize gitignore matcher lazily if needed
-	if g.respectGitignore && g.gitignoreMatcher == nil {
-		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	// Initialize gitignore matcher lazily if needed (并发安全，票 11)。
+	if g.respectGitignore.Load() {
+		g.ensureGitignoreMatcher()
 	}
 
 	matches, hiddenByGitignore, err := g.collectMatches(dir, relPattern)
@@ -173,13 +184,13 @@ func (g *GlobTool) Execute(ctx context.Context, params map[string]interface{}) (
 		Success: true,
 		Output:  formatGlobOutput(results, truncated, hiddenByGitignore),
 		Data: map[string]interface{}{
-			"pattern":            pattern,
-			"path":               displayPath(dir, g.root),
-			"matches":            results,
-			"count":              len(results),
-			"truncated":          truncated,
-			"ignore_files":       ignorePolicyLabel(g.respectGitignore),
-			"excluded_dirs":      excludedVCSDirs,
+			"pattern":             pattern,
+			"path":                displayPath(dir, g.root),
+			"matches":             results,
+			"count":               len(results),
+			"truncated":           truncated,
+			"ignore_files":        ignorePolicyLabel(g.respectGitignore.Load()),
+			"excluded_dirs":       excludedVCSDirs,
 			"hidden_by_gitignore": hiddenByGitignore,
 		},
 	}, nil
@@ -273,7 +284,7 @@ func (g *GlobTool) collectMatches(dir, relPattern string) ([]string, int, error)
 				return err
 			}
 		}
-		if g.respectGitignore && g.gitignoreMatcher != nil {
+		if g.respectGitignore.Load() && g.gitignoreMatcher != nil {
 			relPath := displayPath(abs, g.root)
 			if g.gitignoreMatcher.Match(relPath, false) {
 				hidden++
@@ -293,13 +304,22 @@ func (g *GlobTool) collectMatches(dir, relPattern string) ([]string, int, error)
 }
 
 // sortGlobMatches 按修改时间升序排列（rg --sort=modified 语义），同刻按路径
-// 稳定。stat 失败视作 0（最旧），与 Comate 的 _glob_sort_key 一致。
+// 稳定。stat 失败视作 0（最旧），与 Comate 的 _glob_sort_key 一致；失败记日志
+// 留痕（GA-S4-06），避免排序异常完全不可见。条目超限时跳过 stat 直接按 0 排序。
 func sortGlobMatches(matches []string) {
+	const statBudget = 1000
 	mtimes := make(map[string]int64, len(matches))
+	statCount := 0
 	for _, path := range matches {
 		mtimes[path] = 0
+		if statCount >= statBudget {
+			continue
+		}
+		statCount++
 		if info, err := os.Stat(path); err == nil {
 			mtimes[path] = info.ModTime().UnixNano()
+		} else {
+			log.Printf("glob tool: sort stat failed for %q: %v (treated as oldest)", path, err)
 		}
 	}
 	sort.SliceStable(matches, func(i, j int) bool {
