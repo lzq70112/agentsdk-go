@@ -83,6 +83,9 @@ func (j *bashJob) snapshot() (status string, exitCode int, errMsg string, durati
 }
 
 // readFrom 从 cursor 偏移读取增量输出，单次上限 bashJobReadLimit。
+// 读回文本经 redactSecrets（票 13 GA-S3-09）：job_output 是模型直接看到的
+// 呈现面，密钥不得原样透出。脱敏可能改变字节长度，cursor 仍按盘上原始偏移
+// 推进（连续读取的拼接以脱敏后文本为准，不影响 hasMore 判定）。
 func (j *bashJob) readFrom(cursor int64) (chunk string, newCursor int64, hasMore bool, err error) {
 	f, err := os.Open(j.outputPath)
 	if err != nil {
@@ -97,9 +100,9 @@ func (j *bashJob) readFrom(cursor int64) (chunk string, newCursor int64, hasMore
 		return "", cursor, false, err
 	}
 	if len(data) > bashJobReadLimit {
-		return string(data[:bashJobReadLimit]), cursor + bashJobReadLimit, true, nil
+		return redactSecrets(string(data[:bashJobReadLimit])), cursor + bashJobReadLimit, true, nil
 	}
-	return string(data), cursor + int64(len(data)), false, nil
+	return redactSecrets(string(data)), cursor + int64(len(data)), false, nil
 }
 
 // stop 终止 job 的整棵进程树并限时等待退出，返回是否由 running 转出。
@@ -584,7 +587,7 @@ func (b *BashTool) promotedResult(job *bashJob, timeout time.Duration) *tool.Too
 	if f, err := os.Open(job.outputPath); err == nil {
 		data, readErr := io.ReadAll(io.LimitReader(f, int64(threshold)))
 		if readErr == nil {
-			preview = strings.TrimRight(string(data), "\r\n")
+			preview = strings.TrimRight(redactSecrets(string(data)), "\r\n")
 		}
 		if info, statErr := f.Stat(); statErr == nil {
 			total = info.Size()
@@ -614,7 +617,9 @@ func (b *BashTool) promotedResult(job *bashJob, timeout time.Duration) *tool.Too
 }
 
 // jobForegroundOutput job 结束后的前台语义输出：体量超阈值给盘上引用，
-// 否则全文读回（尾部换行规整与 combineOutput 一致）。
+// 否则全文读回（尾部换行规整与 combineOutput 一致）。呈现面一律经
+// redactSecrets（票 13 GA-S3-09）：密钥不得经读回文本或预览泄漏；盘上文件
+// 保持原样，取回指引依赖完整文件。
 func jobForegroundOutput(job *bashJob, threshold int) (string, string, error) {
 	f, err := os.Open(job.outputPath)
 	if err != nil {
@@ -629,13 +634,13 @@ func jobForegroundOutput(job *bashJob, threshold int) (string, string, error) {
 		// 与前台溢写占位符同构（头尾预览 + 取回指引）；job 输出是 exec 直写
 		// fd（磁盘上限 watcher 依赖），不经过前台的落盘脱敏包装。
 		head, tail := bashPreviewHeadTail(f, info.Size())
-		return formatBashOutputReference(job.outputPath, info.Size(), head, tail), job.outputPath, nil
+		return formatBashOutputReference(job.outputPath, info.Size(), redactSecrets(head), redactSecrets(tail)), job.outputPath, nil
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
 		return "", "", err
 	}
-	return strings.TrimRight(string(data), "\r\n"), "", nil
+	return strings.TrimRight(redactSecrets(string(data)), "\r\n"), "", nil
 }
 
 func bashRunInBackground(params map[string]interface{}) bool {

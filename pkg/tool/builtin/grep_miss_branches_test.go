@@ -130,7 +130,7 @@ func TestGrepSearch_MissedBranches(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var matches []GrepMatch
-	if _, err := tool.searchFile(ctx, target, re, grepSearchOptions{}, &matches); err == nil {
+	if _, _, err := tool.searchFile(ctx, target, re, grepSearchOptions{}, &matches); err == nil {
 		t.Fatalf("expected cancellation error")
 	}
 
@@ -142,13 +142,13 @@ func TestGrepSearch_MissedBranches(t *testing.T) {
 
 	allowErrOpts := grepSearchOptions{glob: "["}
 	matches = nil
-	if _, err := tool.searchFile(context.Background(), target, re, allowErrOpts, &matches); err == nil || !strings.Contains(err.Error(), "invalid glob") {
+	if _, _, err := tool.searchFile(context.Background(), target, re, allowErrOpts, &matches); err == nil || !strings.Contains(err.Error(), "invalid glob") {
 		t.Fatalf("expected invalid glob error, got %v", err)
 	}
 
 	typeErrOpts := grepSearchOptions{typeGlobs: []string{"[]"}}
 	matches = nil
-	if _, err := tool.searchFile(context.Background(), target, re, typeErrOpts, &matches); err == nil || !strings.Contains(err.Error(), "invalid type pattern") {
+	if _, _, err := tool.searchFile(context.Background(), target, re, typeErrOpts, &matches); err == nil || !strings.Contains(err.Error(), "invalid type pattern") {
 		t.Fatalf("expected invalid type pattern error, got %v", err)
 	}
 

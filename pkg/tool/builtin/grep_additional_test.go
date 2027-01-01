@@ -80,7 +80,7 @@ func TestSearchFileTruncatesAtLimit(t *testing.T) {
 	tool.maxResults = 1
 	re := regexp.MustCompile("hit")
 	var matches []GrepMatch
-	truncated, err := tool.searchFile(context.Background(), target, re, grepSearchOptions{}, &matches)
+	truncated, _, err := tool.searchFile(context.Background(), target, re, grepSearchOptions{}, &matches)
 	if err != nil {
 		t.Fatalf("searchFile failed: %v", err)
 	}

@@ -82,7 +82,7 @@ func TestSearchFileReadFailures(t *testing.T) {
 	missing := filepath.Join(dir, "missing.txt")
 
 	var matches []GrepMatch
-	if _, err := tool.searchFile(context.Background(), missing, regexp.MustCompile("hit"), grepSearchOptions{}, &matches); err == nil || !strings.Contains(err.Error(), "read file") {
+	if _, _, err := tool.searchFile(context.Background(), missing, regexp.MustCompile("hit"), grepSearchOptions{}, &matches); err == nil || !strings.Contains(err.Error(), "read file") {
 		t.Fatalf("expected read file error, got %v", err)
 	}
 }
@@ -97,7 +97,7 @@ func TestSearchFileEmptyFile(t *testing.T) {
 	tool := NewGrepToolWithRoot(dir)
 
 	var matches []GrepMatch
-	truncated, err := tool.searchFile(context.Background(), target, regexp.MustCompile("nomatch"), grepSearchOptions{}, &matches)
+	truncated, _, err := tool.searchFile(context.Background(), target, regexp.MustCompile("nomatch"), grepSearchOptions{}, &matches)
 	if err != nil {
 		t.Fatalf("searchFile returned error: %v", err)
 	}
@@ -166,16 +166,18 @@ func TestSplitGrepLinesEdges(t *testing.T) {
 }
 
 func TestApplyWindowBoundaries(t *testing.T) {
-	if window, truncated := applyWindow([]int{}, 0, 1); window != nil || truncated {
+	if window, truncated, _ := applyWindow([]int{}, 0, 1); window != nil || truncated {
 		t.Fatalf("empty input should return nil,false got %v,%v", window, truncated)
 	}
-	if window, truncated := applyWindow([]int{1, 2}, 5, 0); window != nil || !truncated {
-		t.Fatalf("offset beyond length should truncate, got %v,%v", window, truncated)
+	// 票 18 GA-S4-07：offset 越界（纯翻页超尾）不标 truncated——结果集
+	// 完整为空，标 truncated 会误导模型以为还有更多命中。
+	if window, truncated, pastEnd := applyWindow([]int{1, 2}, 5, 0); window != nil || truncated || !pastEnd {
+		t.Fatalf("offset beyond length should return pastEnd not truncated, got %v,%v,%v", window, truncated, pastEnd)
 	}
-	if window, truncated := applyWindow([]int{1, 2, 3}, 1, 1); !reflect.DeepEqual(window, []int{2}) || !truncated {
+	if window, truncated, _ := applyWindow([]int{1, 2, 3}, 1, 1); !reflect.DeepEqual(window, []int{2}) || !truncated {
 		t.Fatalf("expected window [2] truncated=true, got %v,%v", window, truncated)
 	}
-	if window, truncated := applyWindow([]int{1, 2}, 0, 0); !reflect.DeepEqual(window, []int{1, 2}) || truncated {
+	if window, truncated, _ := applyWindow([]int{1, 2}, 0, 0); !reflect.DeepEqual(window, []int{1, 2}) || truncated {
 		t.Fatalf("head=0 should return all without truncation, got %v,%v", window, truncated)
 	}
 }

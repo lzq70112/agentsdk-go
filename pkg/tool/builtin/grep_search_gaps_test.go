@@ -21,7 +21,7 @@ func TestGrepToolSearchFile_RejectsSandboxEscape(t *testing.T) {
 	opts := grepSearchOptions{}
 	re := regexp.MustCompile("match")
 	var matches []GrepMatch
-	if _, err := tool.searchFile(context.Background(), outside, re, opts, &matches); err == nil {
+	if _, _, err := tool.searchFile(context.Background(), outside, re, opts, &matches); err == nil {
 		t.Fatalf("expected sandbox validation error")
 	}
 }
@@ -49,7 +49,7 @@ func TestGrepToolSearchFile_MultilineContextBranches(t *testing.T) {
 	re := regexp.MustCompile("match1\\nmatch2")
 
 	var matches []GrepMatch
-	truncated, err := tool.searchFile(context.Background(), path, re, opts, &matches)
+	truncated, _, err := tool.searchFile(context.Background(), path, re, opts, &matches)
 	if err != nil || truncated {
 		t.Fatalf("searchFile err=%v truncated=%v", err, truncated)
 	}

@@ -1,9 +1,11 @@
 package toolbuiltin
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/lzq70112/agentsdk-go/pkg/gitignore"
+	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 )
 
 type grepSearchOptions struct {
@@ -21,6 +24,26 @@ type grepSearchOptions struct {
 	root             string
 	multiline        bool
 	gitignoreMatcher *gitignore.Matcher
+}
+
+// grepFileReadCap 单文件读入上限（票 13 GA-S3-03）：超过只读前缀进内存，
+// 不发生全量 ReadFile。
+const grepFileReadCap = 4 << 20 // 4 MiB
+
+// grepDirSearchMetrics 一次目录搜索的跳过/剪枝计数（票 13 GA-S3-04/05）：
+// 透出到结果 data，模型才能区分「真的没有」与「搜得不完整」。
+type grepDirSearchMetrics struct {
+	skippedErrors  int
+	skippedBinary  int
+	skippedTooBig  int
+	depthTruncated bool
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 type fileCount struct {
@@ -40,8 +63,16 @@ type formattedGrepResult struct {
 func (g *GrepTool) searchDirectory(ctx context.Context, root string, re *regexp.Regexp, opts grepSearchOptions, matches *[]GrepMatch) (bool, error) {
 	root = filepath.Clean(root)
 	opts.root = root
+	metrics := &grepDirSearchMetrics{}
+	g.lastMetrics = metrics
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			// 非根入口的遍历错误（无权限目录等）记 skip 继续（票 13 GA-S3-04）：
+			// 一个坏条目毁掉整目录搜索比漏掉它伤害大；根目录自身仍报错。
+			if path != root {
+				metrics.skippedErrors++
+				return nil
+			}
 			return walkErr
 		}
 		if err := ctx.Err(); err != nil {
@@ -63,17 +94,29 @@ func (g *GrepTool) searchDirectory(ctx context.Context, root string, re *regexp.
 		}
 
 		if d.IsDir() {
+			}
 			if relativeDepth(root, path) > g.maxDepth {
+				// 深度剪枝标记（票 13 GA-S3-05）：静默 SkipDir 会让模型把
+				// 不完整结果当完整结果。
+				metrics.depthTruncated = true
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		truncated, err := g.searchFile(ctx, path, re, opts, matches)
-		if err != nil {
-			return err
-		}
-		if truncated {
-			return errGrepLimitReached
+		skip, sizeCapped, err := g.searchFile(ctx, path, re, opts, matches)
+		switch {
+		case err != nil:
+			if path == root {
+				return err
+			}
+			// 单文件错误不终止整目录搜索（票 13 GA-S3-04）。
+			metrics.skippedErrors++
+			return nil
+		case skip:
+			metrics.skippedBinary++
+			return nil
+		case sizeCapped:
+			metrics.skippedTooBig++
 		}
 		return nil
 	})
@@ -86,27 +129,66 @@ func (g *GrepTool) searchDirectory(ctx context.Context, root string, re *regexp.
 	return false, nil
 }
 
-func (g *GrepTool) searchFile(ctx context.Context, path string, re *regexp.Regexp, opts grepSearchOptions, matches *[]GrepMatch) (bool, error) {
+// searchFile 单文件匹配。返回值：(binarySkip, sizeCapped, error)——binarySkip
+// 表示文件经 NUL 嗅探判定为二进制已跳过（票 13 GA-S3-03）；sizeCapped 表示
+// 文件超 grepFileReadCap，只读了前缀（大文本限幅，不整文件进内存）。
+func (g *GrepTool) searchFile(ctx context.Context, path string, re *regexp.Regexp, opts grepSearchOptions, matches *[]GrepMatch) (bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if g.policy != nil {
 		if err := g.policy.Validate(path); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	allowed, err := opts.allow(path)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !allowed {
-		return false, nil
+		return false, false, nil
 	}
-	data, err := os.ReadFile(path)
+	// 票 02-b：读取侧句柄化——策略支持 OpenValidatedPolicy 时以原子打开句柄
+	// 替代 os.Open（Validate→Open 合一，列出后文件被换的窗口在读时刻拒绝）；
+	// 旧策略/测试桩回落 os.Open（行为不劣于现状，设计 §3 grep 行「实现成本
+	// 低则一并做」）。
+	var f *os.File
+	if op, ok := g.policy.(sandbox.OpenValidatedPolicy); ok {
+		h, herr := op.OpenValidated(path, false)
+		if herr != nil {
+			return false, false, herr
+		}
+		f = h
+	} else {
+		h, herr := os.Open(path)
+		if herr != nil {
+			return false, false, fmt.Errorf("read file: %w", herr)
+		}
+		f = h
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
-		return false, fmt.Errorf("read file: %w", err)
+		return false, false, fmt.Errorf("read file: %w", err)
+	}
+	if info.IsDir() {
+		return true, false, nil
+	}
+	// 大文本限幅（票 13 GA-S3-03）：只读前缀，不整文件进内存。
+	capped := info.Size() > grepFileReadCap
+	data, err := io.ReadAll(io.LimitReader(f, grepFileReadCap))
+	if err != nil {
+		return false, false, fmt.Errorf("read file: %w", err)
+	}
+	// 二进制嗅探（票 13 GA-S3-03）：命中 NUL 即跳过，二进制乱码不进文本管道、
+	// 大二进制不进内存管道。
+	if bytes.IndexByte(data, 0) >= 0 {
+		return true, false, nil
 	}
 	contents := string(data)
+	if capped {
+		contents = strings.TrimRight(contents, "\r\n")
+	}
 	lines := splitGrepLines(contents)
 	display := displayPath(path, g.root)
 
@@ -132,10 +214,10 @@ func (g *GrepTool) searchFile(ctx context.Context, path string, re *regexp.Regex
 			}
 			*matches = append(*matches, match)
 			if len(*matches) >= g.maxResults {
-				return true, nil
+				return false, false, nil
 			}
 		}
-		return false, nil
+		return false, capped, nil
 	}
 
 	for idx, line := range lines {
@@ -157,10 +239,10 @@ func (g *GrepTool) searchFile(ctx context.Context, path string, re *regexp.Regex
 		}
 		*matches = append(*matches, match)
 		if len(*matches) >= g.maxResults {
-			return true, nil
+			return false, false, nil
 		}
 	}
-	return false, nil
+	return false, capped, nil
 }
 
 func (opts grepSearchOptions) allow(path string) (bool, error) {
@@ -257,6 +339,7 @@ func applyWindow[T any](items []T, offset, head int) ([]T, bool) {
 	truncated := offset > 0 || end < len(items)
 	return items[offset:end], truncated
 }
+
 
 func uniqueFiles(matches []GrepMatch) []string {
 	seen := make(map[string]struct{})
@@ -394,3 +477,4 @@ func formatGrepOutput(mode string, matches []GrepMatch, lineNumbers bool, headLi
 		}
 	}
 }
+

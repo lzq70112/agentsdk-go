@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sync"
+	"sync/atomic"
 
 	"github.com/lzq70112/agentsdk-go/pkg/gitignore"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
@@ -16,7 +18,7 @@ const (
 	grepResultLimit = 100
 	grepMaxDepth    = 8
 	grepMaxContext  = 5
-	grepToolDesc = `Search file contents using Go regexp (RE2 semantics).
+	grepToolDesc    = `Search file contents using Go regexp (RE2 semantics).
 
 Notes:
   - Prefer this tool over running grep via bash.
@@ -39,6 +41,9 @@ var (
 			"path": map[string]interface{}{
 				"type":        "string",
 				"description": "File or directory to search (relative to workspace root).",
+				// 票 11：path 必填（官方 grep 的 path 可选、默认 cwd，本仓从严
+				// 选必填，以免漏传静默变成全仓扫描）——schema 与运行时行为
+				// 保持一致，按 schema 合法构造的调用不再必失败。
 			},
 			"output_mode": map[string]interface{}{
 				"type":        "string",
@@ -92,7 +97,7 @@ var (
 				"description": "Enable multiline regex mode for cross-line patterns.",
 			},
 		},
-		Required: []string{"pattern"},
+		Required: []string{"pattern", "path"},
 	}
 	errGrepLimitReached = errors.New("grep: result limit reached")
 )
@@ -113,11 +118,17 @@ type GrepTool struct {
 	maxResults       int
 	maxDepth         int
 	maxContext       int
-	respectGitignore bool
+	respectGitignore atomic.Bool
 	gitignoreMatcher *gitignore.Matcher
+	// gitignoreOnce 序列化 matcher 惰性初始化（票 11）：SetRespectGitignore
+	// 与并发 Execute 的双写路径曾无锁竞态。
+	gitignoreOnce sync.Once
 	// workdirOverride 会话工作目录覆盖层（票 08，nil = 未接线）：进树后默认
 	// 搜索目录与相对 path 基准切到树根。
 	workdirOverride *SessionWorkdirOverrides
+	// lastMetrics 最近一次目录搜索的跳过/剪枝计数（票 13 GA-S3-04/05），
+	// searchDirectory 写入、Execute 读取透出到 data（单线程工具执行面，无锁）。
+	lastMetrics *grepDirSearchMetrics
 }
 
 // SetSessionWorkdirOverride 注入会话工作目录覆盖层（票 08）。
@@ -133,35 +144,46 @@ func NewGrepTool() *GrepTool { return NewGrepToolWithRoot("") }
 // NewGrepToolWithRoot builds a GrepTool rooted at the provided directory.
 func NewGrepToolWithRoot(root string) *GrepTool {
 	resolved := resolveRoot(root)
-	return &GrepTool{
-		policy:           sandbox.NewFileSystemAllowList(resolved),
-		root:             resolved,
-		maxResults:       grepResultLimit,
-		maxDepth:         grepMaxDepth,
-		maxContext:       grepMaxContext,
-		respectGitignore: true, // Default to respecting .gitignore
+	t := &GrepTool{
+		policy:     sandbox.NewFileSystemAllowList(resolved),
+		root:       resolved,
+		maxResults: grepResultLimit,
+		maxDepth:   grepMaxDepth,
+		maxContext: grepMaxContext,
 	}
+	// Default to respecting .gitignore
+	t.respectGitignore.Store(true)
+	return t
 }
 
 // NewGrepToolWithSandbox builds a GrepTool using a custom sandbox.
 func NewGrepToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *GrepTool {
 	resolved := resolveRoot(root)
-	return &GrepTool{
-		policy:           policy,
-		root:             resolved,
-		maxResults:       grepResultLimit,
-		maxDepth:         grepMaxDepth,
-		maxContext:       grepMaxContext,
-		respectGitignore: true, // Default to respecting .gitignore
+	t := &GrepTool{
+		policy:     policy,
+		root:       resolved,
+		maxResults: grepResultLimit,
+		maxDepth:   grepMaxDepth,
+		maxContext: grepMaxContext,
 	}
+	// Default to respecting .gitignore
+	t.respectGitignore.Store(true)
+	return t
 }
 
 // SetRespectGitignore configures whether the tool should respect .gitignore patterns.
 func (g *GrepTool) SetRespectGitignore(respect bool) {
-	g.respectGitignore = respect
-	if respect && g.gitignoreMatcher == nil {
-		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	g.respectGitignore.Store(respect)
+	if respect {
+		g.ensureGitignoreMatcher()
 	}
+}
+
+// ensureGitignoreMatcher 一次性初始化 matcher（并发安全，票 11）。
+func (g *GrepTool) ensureGitignoreMatcher() {
+	g.gitignoreOnce.Do(func() {
+		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	})
 }
 
 func (g *GrepTool) Name() string { return "grep" }
@@ -258,9 +280,9 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 		searchRoot = filepath.Dir(targetPath)
 	}
 
-	// Initialize gitignore matcher lazily if needed
-	if g.respectGitignore && g.gitignoreMatcher == nil {
-		g.gitignoreMatcher, _ = gitignore.NewMatcher(g.root) //nolint:errcheck // best-effort gitignore
+	// Initialize gitignore matcher lazily if needed (并发安全，票 11)。
+	if g.respectGitignore.Load() {
+		g.ensureGitignoreMatcher()
 	}
 
 	options := grepSearchOptions{
@@ -277,20 +299,24 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 	if info.IsDir() {
 		truncated, err = g.searchDirectory(ctx, targetPath, re, options, &matches)
 	} else {
-		truncated, err = g.searchFile(ctx, targetPath, re, options, &matches)
+		var skipBinary, sizeCapped bool
+		skipBinary, sizeCapped, err = g.searchFile(ctx, targetPath, re, options, &matches)
+		if err == nil && !skipBinary {
+			// 单文件路径也透出限幅标记（票 13 GA-S3-03）。
+			g.lastMetrics = &grepDirSearchMetrics{skippedTooBig: boolToInt(sizeCapped)}
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	formatted := formatGrepOutput(outputMode, matches, showLineNumbers, headLimit, offset, truncated)
 	data := map[string]interface{}{
 		"pattern":          pattern,
 		"compiled_pattern": patternWithFlags,
 		"path":             displayPath(targetPath, g.root),
-		"matches":          formatted.matches,
+		"matches":          nil,
 		"count":            len(matches),
-		"display_count":    formatted.displayCount,
+		"display_count":    0,
 		"total_matches":    len(matches),
 		"output_mode":      outputMode,
 		"head_limit":       headLimit,
@@ -302,13 +328,33 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 		"multiline":        multiline,
 		"glob":             glob,
 		"type":             fileType,
-		"truncated":        formatted.truncated,
+		"truncated":        false,
 	}
+	formatted := formatGrepOutput(outputMode, matches, showLineNumbers, headLimit, offset, truncated)
+	data["matches"] = formatted.matches
+	data["display_count"] = formatted.displayCount
+	data["truncated"] = formatted.truncated
 	if len(formatted.files) > 0 {
 		data["files"] = formatted.files
 	}
 	if len(formatted.counts) > 0 {
 		data["counts"] = formatted.counts
+	}
+	// 票 13 GA-S3-04/05：跳过与剪枝计数透出——模型才能区分「真的没有」与
+	// 「搜得不完整」（无权限文件被 skip、深度剪枝、二进制跳过、限幅文件）。
+	if m := g.lastMetrics; m != nil {
+		if m.skippedErrors > 0 {
+			data["skipped_files"] = m.skippedErrors
+		}
+		if m.depthTruncated {
+			data["depth_truncated"] = true
+		}
+		if m.skippedBinary > 0 {
+			data["skipped_binary"] = m.skippedBinary
+		}
+		if m.skippedTooBig > 0 {
+			data["size_capped_files"] = m.skippedTooBig
+		}
 	}
 
 	return &tool.ToolResult{
