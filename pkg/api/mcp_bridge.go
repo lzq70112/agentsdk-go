@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/url"
 	"sort"
 	"strings"
 
@@ -172,7 +173,7 @@ func matchesRule(name, target string, rules []config.MCPServerRule) bool {
 		if rule.ServerName != "" && !strings.EqualFold(rule.ServerName, name) {
 			continue
 		}
-		if rule.URL != "" && !strings.EqualFold(rule.URL, target) {
+		if rule.URL != "" && !mcpRuleURLMatches(rule.URL, target) {
 			continue
 		}
 		if strings.TrimSpace(rule.ServerName) == "" && strings.TrimSpace(rule.URL) == "" {
@@ -181,4 +182,20 @@ func matchesRule(name, target string, rules []config.MCPServerRule) bool {
 		return true
 	}
 	return false
+}
+
+// mcpRuleURLMatches 规则 URL 与目标 URL 的归一化比对（票 08 / GB-403）：
+// 精确 EqualFold 会被斜杠/端口拼写差异击穿（spec 写 https://x 而规则写
+// https://x/ 时 managed deny 静默失效）。归一化：小写、去尾斜杠、补默认
+// 端口（https→443、http→80）；两者解析失败时回落 EqualFold。
+func mcpRuleURLMatches(ruleURL, target string) bool {
+	if strings.EqualFold(ruleURL, target) {
+		return true
+	}
+	normRule, okRule := normalizeMCPRuleURL(ruleURL)
+	normTarget, okTarget := normalizeMCPRuleURL(target)
+	if !okRule || !okTarget {
+		return false
+	}
+	return normRule == normTarget
 }

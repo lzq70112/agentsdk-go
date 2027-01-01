@@ -184,6 +184,33 @@ func isWebFetchIntranetHost(host string) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 }
 
+// checkWebFetchDialAddr 票 08 / GB-205：Dial 前对「host:port」解析地址复核。
+// 目标 host 字面量本身是内网（IP 直连 / localhost）时放行——既有口径
+// （loopback 直抓豁免、内网由调用方白名单兜底）；仅拦截「非内网 host 字面
+// 量解析到内网 IP」的 rebinding 形态。
+func checkWebFetchDialAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil
+	}
+	host = strings.Trim(host, "[]")
+	if isWebFetchIntranetHost(host) {
+		return nil
+	}
+	rip := host
+	if resolved, rerr := net.ResolveIPAddr("ip", host); rerr == nil {
+		rip = resolved.IP.String()
+	}
+	ip := net.ParseIP(rip)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return fmt.Errorf("webfetch: dns rebinding blocked: %s resolved to intranet %s", host, rip)
+	}
+	return nil
+}
+
 // NewWebFetchToolWithClient builds a WebFetchTool with a custom HTTP client
 // (used by tests and hosts that need transport-level control).
 func NewWebFetchToolWithClient(client *http.Client) *WebFetchTool {
@@ -238,10 +265,10 @@ func (w *WebFetchTool) Execute(ctx context.Context, params map[string]interface{
 	}
 
 	if e, ok := w.cache.get(fetchURL); ok {
-		return w.result(e.content, e.finalURL, true), nil
+		return w.result(e.content, e.finalURL, true, e.truncated), nil
 	}
 
-	content, finalURL, statusErr := w.fetch(ctx, fetchURL)
+	content, finalURL, bodyTruncated, statusErr := w.fetch(ctx, fetchURL)
 	if statusErr != nil {
 		return &tool.ToolResult{
 			Success: false,

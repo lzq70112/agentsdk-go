@@ -132,7 +132,9 @@ func (p *AllowlistProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	target, err := net.Dial("tcp", r.Host)
+	// 票 08 / GB-205：解析出的 IP 复核（DNS rebinding 防护）——域名过白名
+	// 单后，实际连接的目标 IP 也要过同一策略，落内网/loopback 即拒。
+	target, err := p.dialValidated(r.Host)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -160,6 +162,28 @@ func (p *AllowlistProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 func pipeBytes(dst, src net.Conn) {
 	defer dst.Close()
 	_, _ = io.Copy(dst, src)
+}
+
+// dialValidated 解析 host:port 并在建立连接前对解析出的 IP 做策略复核
+// （票 08 / GB-205）：解析地址经 NetworkPolicy 的 resolved-address 复核，
+// 未过则拒绝建立隧道。policy 支持 ValidateResolvedAddress（DomainAllowList）
+// 时生效；其余策略退化为仅域名判定（调用前已过 checkHost）。
+func (p *AllowlistProxy) dialValidated(hostport string) (net.Conn, error) {
+	if p == nil || p.policy == nil {
+		return net.Dial("tcp", hostport)
+	}
+	if ra, ok := p.policy.(interface {
+		ValidateResolvedAddress(host, addr string) error
+	}); ok {
+		addr, err := net.ResolveTCPAddr("tcp", hostport)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: resolve %s: %w", hostport, err)
+		}
+		if err := ra.ValidateResolvedAddress(hostnameOnly(hostport), addr.String()); err != nil {
+			return nil, err
+		}
+	}
+	return net.Dial("tcp", hostport)
 }
 
 // denyProxyRequest 回写带可诊断原因的 403。

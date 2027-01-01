@@ -491,3 +491,14 @@ func defaultSessionID(entry EntryPoint) string {
 	}
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
+				// 票 08 / GA-S4-15：powershell 与 bash 同一环境白名单与出网
+				// 代理接线——凭据经 Get-ChildItem Env: 直读的通道与 bash
+				// printenv 同罪；网络出口同一判定面。
+				psTool := toolbuiltin.NewPowerShellToolWithRoot(opts.ProjectRoot)
+				psTool.SetChildEnvAllowlist(opts.Sandbox.ChildEnvAllowlist)
+				if !sandboxDisabled && opts.sandboxNetProxy != nil && opts.sandboxNetProxy.addr != "" {
+					psTool.SetNetworkProxy("http://" + opts.sandboxNetProxy.addr)
+				}
+				if entry == EntryPointCLI {
+					psTool.AllowShellMetachars(true)
+				}

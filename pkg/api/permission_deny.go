@@ -12,6 +12,7 @@ import (
 type denyKind int
 
 const (
+powershell（票 08，匹配 params["command"]，同一 shellmatch 语义）、
 	denyBare     denyKind = iota // "Bash"：整个工具拒绝
 	denyPrefix                   // "Bash(ssh:*)"：命令前缀匹配
 	denyExact                    // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
@@ -62,8 +63,15 @@ func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []stri
 			unenforceable = append(unenforceable, rule)
 			continue
 		}
-		if tool == "bash" {
-			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyKindFor(target), pattern: shellmatch.Compile(target)})
+		if tool == "bash" || tool == "powershell" {
+			pattern := shellmatch.Compile(target)
+			// 票 14 / GB-307：畸形前缀（引号内前缀等）编译产物永不匹配——
+			// 静默失效会制造「已配置=已防护」假象，归 unenforceable 告警。
+			if !pattern.Enforceable() {
+				unenforceable = append(unenforceable, rule)
+				continue
+			}
+			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyKindFor(target), pattern: pattern})
 			continue
 		}
 		// webfetch selector 规则：target 为域名/域名通配（* 段或后缀通配），
@@ -205,12 +213,20 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 	if canon == "" {
 		return "", false
 	}
+	// 票 08 / GB-204：powershell 调用同时消费 bash 工具的 selector 规则——
+	// 规则面按 "Bash(curl:*)" 书写是用户对「命令行出网」的意图约束，PS 是
+	// 第二个命令行执行体，不得因规则写了 Bash 而逃逸。裸 Bash 规则不外推
+	// （整个 bash 工具被拒 ≠ powershell 被拒，PS 有独立工具名可单独 deny）。
+	powershellInheritsBash := canon == "powershell"
 	for _, rule := range rules {
-		if rule.tool != canon {
+		if rule.tool != canon && !(powershellInheritsBash && rule.tool == "bash" && rule.kind != denyBare) {
 			continue
 		}
 		if rule.kind == denyBare {
-			return rule.raw, true
+			if rule.tool == canon {
+				return rule.raw, true
+			}
+			continue
 		}
 		// webfetch 域名规则匹配 params["url"] 的 host；取不到 host 时不匹配
 		// （工具侧对非法 URL 自行报错）。
@@ -225,8 +241,11 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 			}
 			continue
 		}
-		// selector 规则只对 bash 生效；命令取不到时按不匹配处理。
-		if canon == "bash" {
+		// selector 规则对 bash 与 powershell 生效（票 08 / GB-204）：PS 脚本
+		// 是整段物化执行的命令文本，段切分/间接执行判定与 bash 同一语义
+		// （shellmatch.SplitSegments 对 ; | && \n 均切，PS 脚本同样适用）；
+		// 命令取不到时按不匹配处理。
+		if (canon == "bash" || canon == "powershell") && (rule.tool == canon || rule.tool == "bash") {
 			cmd, _ := params["command"].(string)
 			if cmd == "" {
 				continue

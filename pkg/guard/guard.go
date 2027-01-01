@@ -91,84 +91,45 @@ func New(workdir string, additionalDirs []string) *Guard {
 // reason/拒绝文案）与是否命中。toolName 按 canonical（小写）比较。
 func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) {
 	canon := strings.ToLower(strings.TrimSpace(toolName))
-	switch canon {
-	case "bash":
-		cmd, _ := params["command"].(string)
-		if cmd == "" {
-			return "", false
-		}
-		// critical-path rm 先判；delete-family（find -delete / git clean -f）
-		// 兜底次判；重定向写保护文件最后判。
-		if reason, hit := g.IsCriticalRemoval(cmd); hit {
-			return reason, true
-		}
-		if reason, hit := g.IsCriticalDeletion(cmd); hit {
-			return reason, true
-		}
-		// 票 07 / GB-203：重定向检测收集段内全部目标逐一判定，不再命中即 return。
-		for _, target := range redirectTargets(cmd) {
-			if g.isProtectedPath(target) {
-				return "bash 重定向写保护文件 " + target, true
+	// 票 08 / GB-204：powershell 与 bash 同一面——整段脚本文本按同一
+	// critical/protected 检测口径判定（PS 脚本的 rm/重定向/写命令族语义
+	// 与 bash 等价，guard 不覆盖即保护面自相矛盾）。
+	if canon != "bash" && canon != "powershell" {
+		switch canon {
+		case "write", "edit", "notebookedit":
+			path, _ := params["file_path"].(string)
+			if path == "" {
+				path, _ = params["path"].(string)
+			}
+			if path != "" && g.isProtectedPath(path) {
+				return "写类工具落保护文件 " + path, true
 			}
 		}
-		// 票 07 / GB-209：写命令族（tee/cp/mv/ln/sed -i/chmod）落保护路径兜底
-		// 拦截——rm 拦、tee 不拦即保护面自相矛盾。
-		for _, seg := range shellmatch.SplitSegments(cmd) {
-			if reason, hit := g.segmentWriterTarget(seg); hit {
-				return reason, true
-			}
-		}
-	case "write", "edit", "notebookedit":
-		path, _ := params["file_path"].(string)
-		if path == "" {
-			path, _ = params["path"].(string)
-		}
-		if path != "" && g.isProtectedPath(path) {
-			return "写类工具落保护文件 " + path, true
-		}
-	}
-	return "", false
-}
-
-// writerCommands 是以目标路径为写面的兜底命令族（票 07 / GB-209）：tee/cp/
-// mv/ln 落保护路径与重定向写同罪；sed -i 与 chmod 原地改写保护文件同罪。
-var writerCommands = map[string]bool{
-	"tee": true, "cp": true, "mv": true, "ln": true,
-	"sed": true, "chmod": true,
-}
-
-// segmentWriterTarget 判定单个段内的写命令族目标是否落保护路径。目标抽取：
-// 跳过命令自身的 flag（含 -i/-i.bak/--target=x 等，-= 形态取值判），位置参数
-// 逐一过 isProtectedPath；cp/mv/ln 的来源参数不写盘，但 mv 是移动、且从严
-// 口径下保护面不容变量模糊，全量判定。引号内目标已由段级保留原样；变量/
-// 命令替换目标（$VAR、`...`、$(...)）字符串层不可判权，按命中处理（宁严勿松，
-// 与 critical 路径 rm 的变量目标口径一致）。
-func (g *Guard) segmentWriterTarget(seg string) (string, bool) {
-	base := strings.TrimSpace(shellmatch.StripEnvPrefixes(seg))
-	base = strings.TrimPrefix(base, "(")
-	base = strings.TrimSuffix(base, ")")
-	words := strings.Fields(shellmatch.Normalize(shellmatch.StripWrappers(base)))
-	if len(words) == 0 || !writerCommands[strings.ToLower(words[0])] {
 		return "", false
 	}
-	name := strings.ToLower(words[0])
-	for _, w := range words[1:] {
-		if strings.HasPrefix(w, "-") {
-			// flag（含 -i、-i.bak、--backup、--target=x 等）：-= 形态取值判。
-			if eq := strings.IndexByte(w, '='); eq >= 0 {
-				w = w[eq+1:]
-				if w == "" {
-					continue
-				}
-			} else {
-				continue
-			}
+	cmd, _ := params["command"].(string)
+	if cmd == "" {
+		return "", false
+	}
+	// critical-path rm 先判；delete-family（find -delete / git clean -f）
+	// 兜底次判；重定向写保护文件最后判。
+	if reason, hit := g.IsCriticalRemoval(cmd); hit {
+		return reason, true
+	}
+	if reason, hit := g.IsCriticalDeletion(cmd); hit {
+		return reason, true
+	}
+	// 票 07 / GB-203：重定向检测收集段内全部目标逐一判定，不再命中即 return。
+	for _, target := range redirectTargets(cmd) {
+		if g.isProtectedPath(target) {
+			return "bash 重定向写保护文件 " + target, true
 		}
-		if strings.HasPrefix(w, "$") || strings.HasPrefix(w, "`") || strings.HasPrefix(w, "$(") {
-			return "bash 写命令族 " + name + " 变量目标不可判权（宁严勿松）", true
-		}
-		if g.isProtectedPath(w) {
-			return "bash 写命令族 " + name + " 落保护文件 " + w, true
+	}
+	// 票 07 / GB-209：写命令族（tee/cp/mv/ln/sed -i/chmod）落保护路径兜底
+	// 拦截——rm 拦、tee 不拦即保护面自相矛盾。
+	for _, seg := range shellmatch.SplitSegments(cmd) {
+		if reason, hit := g.segmentWriterTarget(seg); hit {
+			return reason, true
 		}
 	}
 	return "", false
