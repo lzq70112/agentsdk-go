@@ -19,6 +19,7 @@ const (
 	allowWildcard                  // "Bash(docker * ps)"：* 为通配段
 	allowDomain                    // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com）
 	allowFilePath                  // "Edit(src/**)"：文件路径模式匹配（票 03，支持 ! 否定/~/**）
+	allowMCPParam                  // "mcp__s__t(param:pattern)"：MCP 工具参数匹配（票 04）
 )
 
 // allowRule 是一条已编译的 allow 规则。解析口径与 deny 引擎一致（裸工具名 /
@@ -30,6 +31,8 @@ type allowRule struct {
 	kind     allowKind
 	pattern  shellmatch.Pattern
 	filePath filePathPattern // 票 03：kind=allowFilePath 时有效
+	mcpParam string          // 票 04：kind=allowMCPParam 时有效
+	mcpValue shellmatch.Pattern
 }
 
 // compileAllowRules 把 allow 规则字符串编译为可匹配形式，返回无法执行的规则
@@ -74,6 +77,16 @@ func compileAllowRules(rules []string) (compiled []allowRule, unenforceable []st
 				continue
 			}
 			compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowFilePath, filePath: filePathPattern{pattern: pattern, negate: negate}})
+			continue
+		}
+		// MCP 参数级 selector（票 04）：解析口径与 deny 一致（限 mcp__ 前缀，
+		// 避免吞掉其他工具含冒号 target 的既有 unenforceable 告警）。
+		if strings.HasPrefix(tool, "mcp__") {
+			if param, value, ok := parseMCPParamTarget(target); ok {
+				compiled = append(compiled, allowRule{raw: rule, tool: tool, kind: allowMCPParam, mcpParam: param, mcpValue: shellmatch.Compile(value)})
+				continue
+			}
+			unenforceable = append(unenforceable, rule)
 			continue
 		}
 		unenforceable = append(unenforceable, rule)
@@ -141,6 +154,10 @@ func matchAllow(rules []allowRule, toolName string, params map[string]any, workd
 			if rule.pattern.MatchCommandAll(cmd) {
 				return rule.raw, true
 			}
+		}
+		// MCP 参数级规则（票 04）：命中参数即放行。
+		if rule.kind == allowMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue) {
+			return rule.raw, true
 		}
 	}
 	// 文件路径规则（票 03）：同工具全部模式聚合评估（否定挖除命中），命中

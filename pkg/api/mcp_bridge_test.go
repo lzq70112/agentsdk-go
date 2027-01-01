@@ -22,7 +22,7 @@ func TestCollectMCPServersMergesSourcesAndDedups(t *testing.T) {
 			},
 		},
 	}
-	servers := collectMCPServers(settings, []string{"http://settings.example", "http://other.example"}, nil, nil)
+	servers := collectMCPServers(settings, []string{"http://settings.example", "http://other.example"}, nil, nil, nil)
 	if len(servers) != 2 {
 		t.Fatalf("expected deduped two servers, got %d: %+v", len(servers), servers)
 	}
@@ -42,7 +42,7 @@ func TestCollectMCPServersSameUrlNameStable(t *testing.T) {
 	}
 	var first string
 	for i := 0; i < 20; i++ {
-		servers := collectMCPServers(settings, nil, nil, nil)
+		servers := collectMCPServers(settings, nil, nil, nil, nil)
 		if len(servers) != 1 {
 			t.Fatalf("expected 1 deduped server, got %d: %+v", len(servers), servers)
 		}
@@ -74,7 +74,7 @@ func TestCollectMCPServersPreservesSettingsOptions(t *testing.T) {
 			},
 		},
 	}
-	servers := collectMCPServers(settings, nil, nil, nil)
+	servers := collectMCPServers(settings, nil, nil, nil, nil)
 	if len(servers) != 1 {
 		t.Fatalf("expected one server, got %d: %+v", len(servers), servers)
 	}
@@ -120,7 +120,7 @@ func TestCollectMCPServersStdioSpec(t *testing.T) {
 			},
 		},
 	}
-	servers := collectMCPServers(settings, nil, nil, nil)
+	servers := collectMCPServers(settings, nil, nil, nil, nil)
 	if len(servers) != 1 {
 		t.Fatalf("expected one server, got %d", len(servers))
 	}
@@ -152,7 +152,7 @@ func TestCollectMCPServersSkipsDisabled(t *testing.T) {
 		},
 	}
 	// 大小写不敏感匹配配置名；显式 spec（无配置名）不受名单影响。
-	servers := collectMCPServers(settings, []string{"http://explicit.example"}, []string{"Context7 ", "plain-extra"}, nil)
+	servers := collectMCPServers(settings, []string{"http://explicit.example"}, []string{"Context7 ", "plain-extra"}, nil, nil)
 	if len(servers) != 2 {
 		t.Fatalf("expected disabled servers skipped, got %d: %+v", len(servers), servers)
 	}
@@ -169,5 +169,62 @@ func TestCollectMCPServersSkipsDisabled(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("non-disabled server k8s-tools should remain")
+	}
+}
+
+// 票 03：项目级 .mcp.json 来源合并，优先级 settings > 项目级 > plugin。
+func TestCollectMCPServersProjectLevelPriority(t *testing.T) {
+	settings := &config.Settings{
+		MCP: &config.MCPConfig{
+			Servers: map[string]config.MCPServerConfig{
+				"svc": {Type: "http", URL: "http://settings.example"},
+			},
+		},
+	}
+	project := map[string]config.MCPServerConfig{
+		"svc":       {Type: "http", URL: "http://project.example"},
+		"proj-only": {Type: "stdio", Command: "echo"},
+	}
+	servers := collectMCPServers(settings, nil, nil, nil, project)
+	if len(servers) != 2 {
+		t.Fatalf("expected 2 servers, got %d: %+v", len(servers), servers)
+	}
+	for _, s := range servers {
+		if s.Name == "svc" && s.URL != "http://settings.example" {
+			t.Fatalf("settings entry must win over project-level, got %+v", s)
+		}
+	}
+}
+
+func TestCollectMCPServersProjectBeatsPlugin(t *testing.T) {
+	project := map[string]config.MCPServerConfig{
+		"svc": {Type: "http", URL: "http://project.example"},
+	}
+	plugin := map[string]config.MCPServerConfig{
+		"svc":       {Type: "http", URL: "http://plugin.example"},
+		"plug-only": {Type: "stdio", Command: "echo"},
+	}
+	servers := collectMCPServers(nil, nil, nil, plugin, project)
+	if len(servers) != 2 {
+		t.Fatalf("expected 2 servers, got %d: %+v", len(servers), servers)
+	}
+	for _, s := range servers {
+		if s.Name == "svc" && s.URL != "http://project.example" {
+			t.Fatalf("project entry must win over plugin, got %+v", s)
+		}
+	}
+}
+
+func TestCollectMCPServersNilProjectOK(t *testing.T) {
+	settings := &config.Settings{
+		MCP: &config.MCPConfig{
+			Servers: map[string]config.MCPServerConfig{
+				"svc": {Type: "http", URL: "http://settings.example"},
+			},
+		},
+	}
+	servers := collectMCPServers(settings, nil, nil, nil, nil)
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %+v", servers)
 	}
 }

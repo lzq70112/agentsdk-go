@@ -674,6 +674,7 @@ type stubMCPServer struct {
 	caps             *mcp.ServerCapabilities
 	prompts          []*mcp.Prompt
 	resources        []*mcp.Resource
+	templates        []*mcp.ResourceTemplate
 	promptGetFn      func(context.Context, *mcp.GetPromptParams) (*mcp.GetPromptResult, error)
 	resourceReadFn   func(context.Context, *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error)
 	notifyBeforeList bool
@@ -843,6 +844,9 @@ func (s *stubMCPServer) handleCall(req *jsonrpc.Request) jsonrpc.Message {
 		return toResponse(req.ID, result, err)
 	case "resources/list":
 		res := &mcp.ListResourcesResult{Resources: append([]*mcp.Resource(nil), s.resources...)}
+		return toResponse(req.ID, res, nil)
+	case "resources/templates/list":
+		res := &mcp.ListResourceTemplatesResult{ResourceTemplates: append([]*mcp.ResourceTemplate(nil), s.templates...)}
 		return toResponse(req.ID, res, nil)
 	case "resources/read":
 		var params mcp.ReadResourceParams

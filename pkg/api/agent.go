@@ -290,7 +290,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	// MCP server 配置先于 registerTools 收集：withToolSearch 的存在性判定
 	// 需要 server 级 Deferred 标志（票11）；工具的实际连接注册仍在其后的
 	// registerMCPServers 进行，此处只是纯配置合并，无 IO。
-	opts.mcpServers = collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins))
+	// 票 03：项目级 .mcp.json（<ProjectRoot>/.mcp.json）并入合并面；单个
+	// 来源解析失败只告警跳过（与 plugin loader 同降级语义），不阻断 New。
+	projectMCPServers, projectMCPErr := config.LoadProjectMCP(opts.ProjectRoot)
+	if projectMCPErr != nil {
+		runtimeLogger.warnf("project .mcp.json load warning: %v", projectMCPErr)
+		projectMCPServers = nil
+	}
+	opts.mcpServers = collectMCPServers(settings, opts.MCPServers, opts.DisabledMCP, pluginMCPServers(plugins), projectMCPServers)
 	// webfetch 域名权限：把当前 sandbox 的网络策略交给工具（New 时已构造），
 	// 工具 Execute 时按目标 host 校验；Manager 为 nil 时工具侧自行放行。
 	opts.webFetchNetPolicy = sandboxNetworkPolicy(sbox)

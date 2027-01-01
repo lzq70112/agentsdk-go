@@ -22,13 +22,15 @@ type mcpServer struct {
 	Deferred bool
 }
 
-// collectMCPServers merges explicit API inputs, settings.json entries, plugin
-// contributions and managed allow/deny policies. disabled lists MCP server
-// config names (case-insensitive) that must not be connected; the list is
-// inherited by sub-runtimes so admin disable decisions stay effective there.
-// pluginServers keyed by server name lose to same-name settings entries
-// (settings wins) but go through the same disabled/policy checks.
-func collectMCPServers(settings *config.Settings, explicit, disabled []string, pluginServers map[string]config.MCPServerConfig) []mcpServer {
+// collectMCPServers merges explicit API inputs, settings.json entries, project
+// root .mcp.json, plugin contributions and managed allow/deny policies.
+// disabled lists MCP server config names (case-insensitive) that must not be
+// connected; the list is inherited by sub-runtimes so admin disable decisions
+// stay effective there.
+// 同名 server 优先级（票 03 拍板）：settings > 项目级 projectServers > plugin
+//（越靠近用户显式意图的来源越优先）；同名让位走名字去重，不同 spec 不再
+// 触发 URL 去重兜底。
+func collectMCPServers(settings *config.Settings, explicit, disabled []string, pluginServers map[string]config.MCPServerConfig, projectServers map[string]config.MCPServerConfig) []mcpServer {
 	seen := map[string]struct{}{}
 	named := map[string]struct{}{} // 已注册 server 名（小写）：插件来源遇同名让位
 	var servers []mcpServer
@@ -79,6 +81,20 @@ func collectMCPServers(settings *config.Settings, explicit, disabled []string, p
 		}
 	}
 
+	// 项目级 .mcp.json（票 03）：优先级 settings > 项目级 > plugin，故在
+	// settings 之后、plugin 之前遍历；同名时 plugin 让位（见下）。
+	projectNames := make([]string, 0, len(projectServers))
+	for name := range projectServers {
+		projectNames = append(projectNames, name)
+	}
+	sort.Strings(projectNames)
+	for _, name := range projectNames {
+		if _, ok := named[strings.ToLower(strings.TrimSpace(name))]; ok {
+			continue // settings 已注册：同名 settings 定义胜出
+		}
+		add(mcpServerFromConfig(name, projectServers[name]))
+	}
+
 	pluginNames := make([]string, 0, len(pluginServers))
 	for name := range pluginServers {
 		pluginNames = append(pluginNames, name)
@@ -86,7 +102,7 @@ func collectMCPServers(settings *config.Settings, explicit, disabled []string, p
 	sort.Strings(pluginNames)
 	for _, name := range pluginNames {
 		if _, ok := named[strings.ToLower(strings.TrimSpace(name))]; ok {
-			continue // settings 优先：同名 server 由 settings 定义胜出
+			continue // settings/项目级优先：同名 server 由更显式来源定义胜出
 		}
 		add(mcpServerFromConfig(name, pluginServers[name]))
 	}

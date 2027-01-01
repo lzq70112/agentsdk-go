@@ -65,6 +65,8 @@ type (
 	ReadResourceResult          = mcpsdk.ReadResourceResult
 	ListResourcesParams         = mcpsdk.ListResourcesParams
 	ListResourcesResult         = mcpsdk.ListResourcesResult
+	ListResourceTemplatesParams = mcpsdk.ListResourceTemplatesParams
+	ListResourceTemplatesResult = mcpsdk.ListResourceTemplatesResult
 )
 
 var (

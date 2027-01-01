@@ -183,7 +183,7 @@ func TestCollectMCPServersPluginSource(t *testing.T) {
 		"fetcher": {Type: "http", URL: "http://plugin.example"},
 		"extra":   {Type: "stdio", Command: "extra-tool"},
 	}
-	servers := collectMCPServers(settings, nil, nil, pluginServers)
+	servers := collectMCPServers(settings, nil, nil, pluginServers, nil)
 	if len(servers) != 2 {
 		t.Fatalf("want settings fetcher + plugin extra, got %+v", servers)
 	}
@@ -197,7 +197,7 @@ func TestCollectMCPServersPluginSource(t *testing.T) {
 	}
 
 	// 插件来源同样受 DisabledMCP 约束。
-	servers = collectMCPServers(settings, nil, []string{"extra"}, pluginServers)
+	servers = collectMCPServers(settings, nil, []string{"extra"}, pluginServers, nil)
 	if len(servers) != 1 || servers[0].Name != "fetcher" {
 		t.Fatalf("disabled plugin server must be skipped, got %+v", servers)
 	}

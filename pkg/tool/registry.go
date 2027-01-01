@@ -23,6 +23,12 @@ type Registry struct {
 	tools       map[string]Tool
 	mcpSessions []*mcpSessionInfo
 	validator   Validator
+	// reconnectCfg 是 MCP 断线重连的全局配置（票 03）：nil = defaultReconnectConfig。
+	reconnectCfg *ReconnectConfig
+	// closeCh 在 Registry.Close 时关闭，终止在途重连循环。
+	closeCh chan struct{}
+	// closeOnce 保证 closeCh 只被关闭一次。
+	closeOnce sync.Once
 }
 
 type mcpListChangedHandler = func(context.Context, *mcp.ClientSession)
@@ -74,6 +80,7 @@ func NewRegistry() *Registry {
 	return &Registry{
 		tools:     make(map[string]Tool),
 		validator: DefaultValidator{},
+		closeCh:   make(chan struct{}),
 	}
 }
 
@@ -238,7 +245,9 @@ func (r *Registry) RegisterMCPServerWithOptions(ctx context.Context, serverPath,
 		if ctxErr := connectCtx.Err(); ctxErr != nil {
 			return fmt.Errorf("connect MCP client: %w", ctxErr)
 		}
-		return fmt.Errorf("connect MCP client: %w", err)
+		// 票 03 OAuth 第一落点：认证失败（401/403）时错误透出 server 名，
+		// 让宿主/用户能定位是哪个 server 的 token 配置失效。
+		return wrapMCPAuthError(serverName, fmt.Errorf("connect MCP client: %w", err))
 	}
 	if session == nil {
 		return fmt.Errorf("connect MCP client: session is nil")
@@ -332,6 +341,7 @@ func (r *Registry) registerMCPCapabilityToolsFor(serverID, serverName string, se
 // Close terminates all tracked MCP sessions.
 // Errors are logged and ignored to avoid masking shutdown flows.
 func (r *Registry) Close() {
+	r.closeOnce.Do(func() { close(r.closeCh) })
 	r.mu.Lock()
 	sessions := r.mcpSessions
 	r.mcpSessions = nil
@@ -612,6 +622,9 @@ type mcpSessionInfo struct {
 	// poolKey 非空表示会话来自进程级会话池，关闭时按引用归还而非直关
 	// （测试注入的 stub 等非池化会话保持空串 → 直关语义）。
 	poolKey string
+	// reconnect 是票 03 的重连记账：会话死亡后 startReconnectLoop 据此重试/
+	// 标记 disabled；cfg 非 nil 时覆盖全局配置。
+	reconnect *mcpReconnectState
 }
 
 // capToolName 计算能力面工具的注册名（server 前缀语义与常规工具一致）。
@@ -649,6 +662,14 @@ func (r *Registry) registerMCPSession(serverID, serverName string, session *mcp.
 			return fmt.Errorf("tool %s already registered", name)
 		}
 	}
+	for _, tool := range wrappers {
+		// 票 03：给远程工具挂 registry 反查句柄——重连窗口/终态在 Execute
+		// 前快速失败并透出明确文案。
+		if rt, ok := tool.(*remoteTool); ok {
+			rt.reg = r
+			rt.serverID = strings.TrimSpace(serverID)
+		}
+	}
 	for i, tool := range wrappers {
 		r.tools[names[i]] = tool
 	}
@@ -660,8 +681,14 @@ func (r *Registry) registerMCPSession(serverID, serverName string, session *mcp.
 		toolNames:  toNameSet(names),
 		opts:       cloneMCPServerOptions(opts),
 		poolKey:    poolKeyIfPooled(serverID, opts, session),
+		reconnect:  &mcpReconnectState{
+			// cfg 留 nil：reconnectConfigFor 落到全局 reconnectCfg（测试/宿主
+			// 可经 setReconnectConfig 覆盖）。
+		},
 	}
 	r.mcpSessions = append(r.mcpSessions, info)
+	// 票 03：注册即挂会话死亡监视——对端被杀/断线时自动按退避重连。
+	r.watchRegisteredSessionDeath(info.serverID, info.serverName, session)
 	return nil
 }
 
@@ -721,6 +748,12 @@ func registerMCPCapabilityTools(session *mcp.ClientSession, serverName string, o
 			wrappers = append(wrappers, newMCPReadResourceTool(session, prefixed("read_resource"), opts.ToolTimeout))
 			names = append(names, prefixed("read_resource"))
 		}
+		// resource templates（票 04）：声明 resources 能力即注册 templates 面
+		//（templates 经延迟加载，无 templates 时 list 返回空清单，不再探测）。
+		wrappers = append(wrappers, newMCPListResourceTemplatesTool(session, prefixed("list_resource_templates")))
+		names = append(names, prefixed("list_resource_templates"))
+		wrappers = append(wrappers, newMCPReadResourceTemplateTool(session, prefixed("read_resource_template"), opts.ToolTimeout))
+		names = append(names, prefixed("read_resource_template"))
 	}
 	return wrappers, names, nil
 }
@@ -758,6 +791,9 @@ func (r *Registry) refreshMCPCapabilityTools(ctx context.Context, info *mcpSessi
 			want[info.capToolName("list_resources")] = struct{}{}
 			want[info.capToolName("read_resource")] = struct{}{}
 		}
+		// resource templates（票 04）：resources 能力声明即注册 templates 面。
+		want[info.capToolName("list_resource_templates")] = struct{}{}
+		want[info.capToolName("read_resource_template")] = struct{}{}
 	}
 
 	// 旧能力面工具：本次清单中已消失的先删除。
@@ -802,6 +838,14 @@ func (r *Registry) refreshMCPCapabilityTools(ctx context.Context, info *mcpSessi
 			if _, ok := stale[name]; !ok {
 				built[name] = newMCPReadResourceTool(info.session, name, info.opts.ToolTimeout)
 			}
+		}
+		name := info.capToolName("list_resource_templates")
+		if _, ok := stale[name]; !ok {
+			built[name] = newMCPListResourceTemplatesTool(info.session, name)
+		}
+		name = info.capToolName("read_resource_template")
+		if _, ok := stale[name]; !ok {
+			built[name] = newMCPReadResourceTemplateTool(info.session, name, info.opts.ToolTimeout)
 		}
 	}
 
@@ -853,6 +897,7 @@ func buildRemoteToolWrappers(session *mcp.ClientSession, serverName string, tool
 			session:     session,
 			timeout:     opts.ToolTimeout,
 			deferred:    opts.Deferred,
+			readOnly:    toolAnnotationsReadOnly(desc.Annotations),
 		})
 		names = append(names, toolName)
 	}
@@ -1301,11 +1346,29 @@ type remoteTool struct {
 	// deferred 来自所属 server 的 MCPServerOptions.Deferred（票11）：true 时
 	// 工具经 ToolSearch 按需暴露，不进下发 tools 数组。
 	deferred bool
+	// readOnly 来自 server 自报的 ToolAnnotations.ReadOnlyHint（票 04）：
+	// server 自报即信（与官方口径一致），只读工具在默认审批档免审批直读。
+	readOnly bool
+	// reg/serverID 是票 03 重连面：会话死亡进入重连窗口期间，工具调用在
+	// 触达远端前返回明确的 "server reconnecting" 文案（而非底层 io.EOF 级
+	// 噪音错误）；disabled 后给出终态指引。
+	reg      *Registry
+	serverID string
 }
 
 func (r *remoteTool) Name() string        { return r.name }
 func (r *remoteTool) Description() string { return r.description }
 func (r *remoteTool) Schema() *JSONSchema { return r.schema }
+
+// Metadata 实现 MetadataProvider（票 04）：IsReadOnly 透传 server 自报的
+// readOnlyHint；destructiveHint/openWorldHint 等其余注解不消费（见票面报告
+// 落表），IsConcurrencySafe 沿默认 false 不放宽并发调度。
+func (r *remoteTool) Metadata() Metadata { return Metadata{IsReadOnly: r.readOnly} }
+
+// toolAnnotationsReadOnly 提取 ToolAnnotations 的只读提示（nil 安全）。
+func toolAnnotationsReadOnly(ann *mcp.ToolAnnotations) bool {
+	return ann != nil && ann.ReadOnlyHint
+}
 
 // ShouldDefer 实现 DeferrableProvider：deferred 标记的 MCP 工具不进下发
 // tools 数组（执行仍走注册表，激活定义经会话消息流注入——KV cache 契约）。
@@ -1314,6 +1377,15 @@ func (r *remoteTool) ShouldDefer() bool { return r.deferred }
 func (r *remoteTool) Execute(ctx context.Context, params map[string]interface{}) (*ToolResult, error) {
 	if r.session == nil {
 		return nil, fmt.Errorf("mcp session is nil")
+	}
+	// 票 03：会话死亡重连窗口内的调用快速失败并透出明确文案，避免底层连接
+	// 错误噪音；disabled 终态给出恢复指引。registry/serverID 缺省（构造于
+	// 旧测试路径）时保持旧行为。
+	if r.reg != nil && r.reg.mcpReconnectPending(r.serverID) {
+		return nil, reconnectingToolCallError(r.name, 0, 0)
+	}
+	if r.reg != nil && r.reg.IsMCPServerDisabled(r.serverID) {
+		return nil, fmt.Errorf("mcp tool %s unavailable: %w; re-register the server to recover", r.name, ErrMCPServerDisabled)
 	}
 	if params == nil {
 		params = map[string]interface{}{}

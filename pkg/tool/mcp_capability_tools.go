@@ -238,6 +238,67 @@ func (t *mcpReadResourceTool) Execute(ctx context.Context, params map[string]int
 	}, nil
 }
 
+// mcpListResourceTemplatesTool 列出 server 的 resource templates（票 04，
+// 最小面：URI template/名称/描述/MIME），供模型发现后按 template 构造 URI 读取。
+type mcpListResourceTemplatesTool struct {
+	name        string
+	description string
+	session     *mcp.ClientSession
+}
+
+func newMCPListResourceTemplatesTool(session *mcp.ClientSession, name string) *mcpListResourceTemplatesTool {
+	return &mcpListResourceTemplatesTool{
+		name:        name,
+		description: "List resource templates exposed by the MCP server (uriTemplate, name, description, mimeType). Read one by building a concrete URI and passing it to read_resource_template.",
+		session:     session,
+	}
+}
+
+func (t *mcpListResourceTemplatesTool) Name() string        { return t.name }
+func (t *mcpListResourceTemplatesTool) Description() string { return t.description }
+func (t *mcpListResourceTemplatesTool) Schema() *JSONSchema { return nil }
+
+func (t *mcpListResourceTemplatesTool) Execute(ctx context.Context, _ map[string]interface{}) (*ToolResult, error) {
+	if t.session == nil {
+		return nil, fmt.Errorf("mcp session is nil")
+	}
+	type entry struct {
+		URITemplate string `json:"uriTemplate"`
+		Name        string `json:"name,omitempty"`
+		Description string `json:"description,omitempty"`
+		MIMEType    string `json:"mimeType,omitempty"`
+	}
+	entries := []entry{}
+	for tpl, iterErr := range t.session.ResourceTemplates(ctx, nil) {
+		if iterErr != nil {
+			return nil, fmt.Errorf("list MCP resource templates: %w", iterErr)
+		}
+		if tpl == nil {
+			continue
+		}
+		entries = append(entries, entry{
+			URITemplate: tpl.URITemplate, Name: tpl.Name, Description: tpl.Description, MIMEType: tpl.MIMEType,
+		})
+	}
+	data, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return &ToolResult{Success: true, Output: string(data), Data: entries}, nil
+}
+
+// mcpReadResourceTemplateTool 按 template 渲染出的具体 URI 读取资源（票 04
+// 最小面：不做模板变量展开引擎，uri 参数即完整具体 URI，转发 resources/read）。
+type mcpReadResourceTemplateTool struct {
+	*mcpReadResourceTool
+}
+
+func newMCPReadResourceTemplateTool(session *mcp.ClientSession, name string, timeout time.Duration) *mcpReadResourceTemplateTool {
+	base := newMCPReadResourceTool(session, name, timeout)
+	base.description = "Read a resource matched by a resource template from the MCP server. Pass the concrete URI (template with variables filled in) as uri."
+	return &mcpReadResourceTemplateTool{mcpReadResourceTool: base}
+}
+
 func resourceContentsToText(contents []*mcp.ResourceContents) string {
 	var b strings.Builder
 	for i, c := range contents {

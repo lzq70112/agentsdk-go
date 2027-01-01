@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 
@@ -17,6 +18,7 @@ const (
 	denyWildcard                 // "Bash(docker * ps)"：* 为通配段
 	denyDomain                   // "WebFetch(example.com)"：URL host 匹配（支持 *.example.com 通配）
 	denyFilePath                 // "Read(.env)"：文件路径模式匹配（票 03，支持 ! 否定/~/**）
+	denyMCPParam                 // "mcp__s__t(param:pattern)"：MCP 工具参数匹配（票 04）
 )
 
 // denyRule 是一条已编译的 deny 规则。selector 规则对 bash（匹配 params["command"]）、
@@ -30,6 +32,10 @@ type denyRule struct {
 	kind     denyKind
 	pattern  shellmatch.Pattern
 	filePath filePathPattern // 票 03：kind=denyFilePath 时有效
+	// mcpParam/mcpValue：kind=denyMCPParam 时有效（票 04）。mcpValue 经
+	// shellmatch.Compile 编译，支持官方通配语义（* 跨词通配与尾通配零或多参）。
+	mcpParam string
+	mcpValue shellmatch.Pattern
 }
 
 // compileDenyRules 把 deny 规则字符串编译为可匹配形式，返回无法执行的规则
@@ -76,9 +82,68 @@ func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []stri
 			compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyFilePath, filePath: filePathPattern{pattern: pattern, negate: negate}})
 			continue
 		}
+		// MCP 参数级 selector（票 04）：target 为 "param:pattern"。工具名是
+		// mcp__<server>__<tool> 注册面全名（canonical 小写），参数匹配按标量
+		// 精确/通配（shellmatch 语义）评估。限 mcp__ 前缀：webfetch URL 形态
+		// 误配置（WebFetch(https://...)）的 target 同样含冒号，不限前缀会被
+		// 静默编译成恒不匹配的参数规则（既有告警语义被吞，安全假象）。
+		if strings.HasPrefix(tool, "mcp__") {
+			if param, value, ok := parseMCPParamTarget(target); ok {
+				compiled = append(compiled, denyRule{raw: rule, tool: tool, kind: denyMCPParam, mcpParam: param, mcpValue: shellmatch.Compile(value)})
+				continue
+			}
+			unenforceable = append(unenforceable, rule)
+			continue
+		}
 		unenforceable = append(unenforceable, rule)
 	}
 	return compiled, unenforceable
+}
+
+// parseMCPParamTarget 解析 MCP 参数级规则 target："param:pattern"。首个冒号
+// 分割（pattern 可含冒号，如 URI "mem://x"）。param 非空即合法；pattern 为空
+// 归畸形（配置了恒不匹配的规则只会制造"已配置=已防护"假象，宁告警）。
+func parseMCPParamTarget(target string) (param, value string, ok bool) {
+	idx := strings.IndexRune(target, ':')
+	if idx <= 0 || idx == len(target)-1 {
+		return "", "", false
+	}
+	param = strings.TrimSpace(target[:idx])
+	value = strings.TrimSpace(target[idx+1:])
+	if param == "" || value == "" {
+		return "", "", false
+	}
+	return param, value, true
+}
+
+// mcpParamMatches 评估 MCP 工具参数是否命中参数级规则：标量（字符串/数字/
+// 布尔）字符串化后过 shellmatch 段匹配（精确 / * 通配 / 尾通配零或多参，官方
+// 通配语义裁剪落表）；缺失参数与复合参数（对象/数组）不匹配——工具侧 schema
+// 校验与执行自会处理缺失参数，规则层不做兜底匹配。
+func mcpParamMatches(params map[string]any, param string, pattern shellmatch.Pattern) bool {
+	raw, ok := params[param]
+	if !ok || raw == nil {
+		return false
+	}
+	var s string
+	switch v := raw.(type) {
+	case string:
+		s = v
+	case float64:
+		if v == float64(int64(v)) {
+			s = fmt.Sprintf("%d", int64(v))
+		} else {
+			s = fmt.Sprintf("%v", v)
+		}
+	case bool, int, int64, float32:
+		s = fmt.Sprintf("%v", v)
+	default:
+		return false
+	}
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	return pattern.MatchSegment(s)
 }
 
 // webFetchDenyTargetValid 校验 webfetch deny target 是域名形态：允许精确域
@@ -166,6 +231,10 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 			if bashSegmentMatches(cmd, rule) {
 				return rule.raw, true
 			}
+		}
+		// MCP 参数级规则（票 04）：命中参数即拒并带规则原文。
+		if rule.kind == denyMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue) {
+			return rule.raw, true
 		}
 	}
 	// 文件路径规则（票 03）：同工具全部模式聚合评估，任一正模式命中且未被
