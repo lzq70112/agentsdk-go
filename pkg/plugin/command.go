@@ -79,14 +79,35 @@ func (c Command) RenderContext(args, projectRoot, cwd string) string {
 
 var bashRefRe = regexp.MustCompile(`!\{([^}]+)\}|` + "`" + `!([^` + "`" + `]+)` + "`")
 
+// escapedBashRefRe 匹配转义形态 \!{...}（票 15 ⑧，B-DEF-17）：反斜杠保护的
+// 花括号引用不执行，渲染时只剥掉转义反斜杠保留原文，正文写「注意 \!{xxx}
+// 格式」这类讲解文本不再误触发命令执行。反引号形态由 markdown 自身代码
+// span 天然隔离，无需另设转义。
+var escapedBashRefRe = regexp.MustCompile(`\\(!\{[^}]+\})`)
+
 // expandBashRefs replaces !{cmd} / `!cmd` inline bash invocations with their
 // stdout.官方文档口径是 `` !`cmd` `` 内联执行；这里同时接受 !{cmd} 花括号形态
-// 以避免反引号在 markdown 模板中的转义负担。
+// 以避免反引号在 markdown 模板中的转义负担。需要字面输出 !{...} 的场景写
+// \!{...}（转义形态见 escapedBashRefRe）。
 func expandBashRefs(template, projectRoot, cwd string) string {
 	if !strings.Contains(template, "!") {
 		return template
 	}
-	return bashRefRe.ReplaceAllStringFunc(template, func(m string) string {
+	out := template
+	// 转义形态先摘出为占位符（占位符不含 "!{"，不会再被 bashRefRe 命中），
+	// 展开完再还原字面文本——直接剥反斜杠会让 !{...} 立刻被下一跳执行。
+	var restore []struct{ ph, lit string }
+	matches := escapedBashRefRe.FindAllStringSubmatch(out, -1)
+	if len(matches) > 0 {
+		idx := 0
+		out = escapedBashRefRe.ReplaceAllStringFunc(out, func(m string) string {
+			ph := "\x00escBashRef" + itoa(idx) + "\x00"
+			restore = append(restore, struct{ ph, lit string }{ph, matches[idx][1]})
+			idx++
+			return ph
+		})
+	}
+	out = bashRefRe.ReplaceAllStringFunc(out, func(m string) string {
 		var cmd string
 		if groups := bashRefRe.FindStringSubmatch(m); len(groups) == 3 {
 			if groups[1] != "" {
@@ -95,15 +116,21 @@ func expandBashRefs(template, projectRoot, cwd string) string {
 				cmd = groups[2]
 			}
 		}
-		out, err := execBashCommand(cmd, projectRoot, cwd)
+		result, err := execBashCommand(cmd, projectRoot, cwd)
 		if err != nil {
 			return fmt.Sprintf("[!cmd 执行失败: %v]", err)
 		}
-		return out
+		return result
 	})
+	for _, r := range restore {
+		out = strings.ReplaceAll(out, r.ph, r.lit)
+	}
+	return out
 }
 
-// execBashCommand 运行一条内联命令取 stdout：先过 hooks.SafetyCheck（危险
+func itoa(n int) string {
+	return fmt.Sprint(n)
+}// execBashCommand 运行一条内联命令取 stdout：先过 hooks.SafetyCheck（危险
 // 命令拒绝，复用既有守卫不另造轮子），30s 超时，工作目录优先 cwd（会话 cwd）
 // 回落 projectRoot。平台 shell 选择复用 hooks.newShellCommand 的口径。
 func execBashCommand(command, projectRoot, cwd string) (string, error) {
@@ -155,20 +182,18 @@ func expandFileRefs(template, projectRoot string) string {
 
 var fileRefRe = regexp.MustCompile(`@([^\s@]+)`)
 
-// readCommandFileRef reads one @file reference: relative to projectRoot (or
-// cwd when root is empty), absolute paths and any resolution escaping the root
-// are rejected so a command template cannot pull arbitrary host files.
+// readCommandFileRef reads one @file reference: relative to projectRoot,
+// absolute paths and any resolution escaping the root are rejected so a command
+// template cannot pull arbitrary host files. projectRoot 为空时相对 @file 引用
+// 直接拒绝（票 15 ⑦，B-DEF-16）：回落进程 CWD 会让校验基准随启动目录漂移，
+// 同一模板时而放行时而拒绝；直连 SDK 的调用方必须显式传稳定根。
 func readCommandFileRef(path, projectRoot string) (string, error) {
 	if filepath.IsAbs(path) {
 		return "", fmt.Errorf("absolute path not allowed")
 	}
 	base := strings.TrimSpace(projectRoot)
 	if base == "" {
-		var err error
-		base, err = os.Getwd()
-		if err != nil {
-			return "", err
-		}
+		return "", fmt.Errorf("project root is empty: relative @file reference is not allowed")
 	}
 	absBase, err := filepath.Abs(base)
 	if err != nil {
@@ -229,10 +254,11 @@ func parseCommandFile(content string) (Command, error) {
 	}, nil
 }
 
-// splitCommandToolList parses allowed-tools frontmatter: comma or whitespace
-// separated tool names; YAML list form (`allowed-tools:` line then `- Tool`)
-// is not supported by the simple parser and yields whatever the single-line
-// value carries. Empty value yields nil.
+
+
+// splitCommandToolList parses allowed-tools frontmatter single-line value:
+// comma or whitespace separated tool names. YAML list form is handled upstream
+// by parseCommandFile (票 10). Empty value yields nil.
 func splitCommandToolList(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "[]" {

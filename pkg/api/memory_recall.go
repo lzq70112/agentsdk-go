@@ -665,3 +665,26 @@ func filterSurfacedMemories(headers []memoryHeader, surfaced map[string]struct{}
 	}
 	return out
 }
+
+// MemoryReviewList 返回会话记忆文件的清单文本与注入预算余量（宿主 /memory
+// 执行体，票 15 ⑤）：与 memory_review 同源的扫描能力（store.scan 解析
+// frontmatter），一行一条「类型 文件名: 描述」；Memory 禁用或桶内无有效记忆
+// 文件时 ok=false。预算 = memorySessionBudgetBytes（60000B）的会话已注入量。
+func (rt *Runtime) MemoryReviewList(sessionID string) (list string, budgetBytes int, ok bool) {
+	if rt == nil || rt.memory == nil || rt.memory.store == nil {
+		return "", 0, false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return "", 0, false
+	}
+	headers := rt.memory.store.scan(sessionID)
+	if len(headers) == 0 {
+		return "", memorySessionBudgetBytes, false
+	}
+	lines := make([]string, 0, len(headers))
+	for _, h := range headers {
+		lines = append(lines, fmt.Sprintf("- [%s] %s: %s", h.Type, h.Filename, h.Description))
+	}
+	return strings.Join(lines, "\n"), memorySessionBudgetBytes, true
+}

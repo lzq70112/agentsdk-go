@@ -73,6 +73,10 @@ func truncateCompactText(s string, maxBytes int) string {
 func compactInstructionsFromClaudeMd(family string) string {
 	lines := strings.Split(family, "\n")
 	inSection := false
+	// inFence 跟踪 ``` / ~~~ 代码围栏（票 15 ③，B-DEF-11/12）：围栏内的
+	// "## Compact Instructions" 是示例文本，不是段落标题，不得命中。
+	inFence := false
+	fenceMark := ""
 	var out []string
 	flush := func() string {
 		text := strings.TrimSpace(strings.Join(out, "\n"))
@@ -80,6 +84,19 @@ func compactInstructionsFromClaudeMd(family string) string {
 		return text
 	}
 	for _, line := range lines {
+		if mark, ok := fenceToggle(line, inFence, fenceMark); ok {
+			inFence = !inFence
+			if inFence {
+				fenceMark = mark
+			} else {
+				fenceMark = ""
+			}
+			// 围栏开/闭行与其内容都不进段体（示例代码不是压缩指令）。
+			continue
+		}
+		if inFence {
+			continue
+		}
 		if strings.HasPrefix(line, "#") {
 			if inSection {
 				// 段内遇到下一个标题行 → 段落结束。
@@ -90,9 +107,9 @@ func compactInstructionsFromClaudeMd(family string) string {
 			}
 			continue
 		}
-		// 家族拼接的文件 header 行（"Contents of <path> (scope):"，不以 # 开头）
-		// 同样是段边界：否则前文件尾段会把下一文件内容吸进来。
 		if inSection && strings.HasPrefix(line, "Contents of ") {
+			// 家族拼接的文件 header 行（"Contents of <path> (scope):"，不以 # 开头）
+			// 同样是段边界：否则前文件尾段会把下一文件内容吸进来。
 			return flush()
 		}
 		if inSection {
@@ -105,15 +122,33 @@ func compactInstructionsFromClaudeMd(family string) string {
 	return ""
 }
 
+// fenceToggle 判断该行是否开启/关闭代码围栏。开启时返回分隔标记（``` 或
+// ~~~，含缩进变体）；已在围栏内时只有同一标记（允许更长，CommonMark 语义）
+// 才关闭。
+func fenceToggle(line string, inFence bool, fenceMark string) (string, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(trimmed, "```") && !strings.HasPrefix(trimmed, "~~~") {
+		return "", false
+	}
+	mark := trimmed[:3]
+	if inFence {
+		if mark == fenceMark {
+			return mark, true
+		}
+		return "", false
+	}
+	return mark, true
+}
+
 // isCompactInstructionsHeading 判断标题行是否为 "Compact Instructions" 段：
-// 官方语义为 H2（`## Compact Instructions`），大小写与尾部冒号容错；其他级
-// 标题不命中（验收后收紧，贴官方语义、缩窄 fence 内伪标题误命中面）。
+// 官方语义为 H2（`## Compact Instructions`，井号后必须有空格分隔——
+// `##Compact` 是伪标题不命中），大小写与尾部冒号容错；其他级标题不命中。
 func isCompactInstructionsHeading(line string) bool {
 	trimmed := strings.TrimLeft(line, " ")
-	if !strings.HasPrefix(trimmed, "##") || strings.HasPrefix(trimmed, "###") {
+	if !strings.HasPrefix(trimmed, "## ") && !strings.HasPrefix(trimmed, "##\t") {
 		return false
 	}
-	t := strings.TrimSpace(strings.TrimPrefix(trimmed, "##"))
+	t := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "##"), " \t"))
 	t = strings.TrimRight(t, ":：")
 	return strings.EqualFold(strings.TrimSpace(t), "compact instructions")
 }
