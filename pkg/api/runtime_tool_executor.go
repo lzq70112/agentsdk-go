@@ -779,6 +779,13 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		staleBefore = stalePathSet(t.fileState.StaleFiles())
 	}
 	result, err := t.executor.Execute(ctx, callSpec)
+	// 票 13 GA-S3-08：工具以 (result, result.Error) 返回「输出捕获失败」类
+	// 错误（如 bash spool 初始化失败）时，必须收敛成 err 返回——模型侧
+	// content 走 toolCallResultContent 错误分支（{"error":...}），下游
+	// toolResultIsError 才能标记 is_error，模型才能看见失败而非空输出成功。
+	if err == nil && result != nil && result.Result != nil && !result.Result.Success && result.Result.Error != nil {
+		err = result.Result.Error
+	}
 	// 票 02-b / GB-102：ErrSymlinkDetected 统一拒绝码——FS 工具经
 	// OpenValidated 句柄面拒绝的 symlink/reparse 穿透在此收敛为机器可判
 	// 的 error code（Data["error"]="symlink_detected"），票 14 的 guard
