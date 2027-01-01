@@ -82,11 +82,103 @@ func (p Pattern) MatchSegment(seg string) bool {
 			return true
 		}
 		// xargs 变体：`find . | xargs rm` 的实际命令是 rm。
-		return seg == "xargs "+p.prefix || strings.HasPrefix(seg, "xargs "+p.prefix+" ")
+		if seg == "xargs "+p.prefix || strings.HasPrefix(seg, "xargs "+p.prefix+" ") {
+			return true
+		}
 	case ModeExact:
-		return seg == p.exact
+		if seg == p.exact {
+			return true
+		}
 	case ModeWildcard:
 		return p.re != nil && p.re.MatchString(seg)
+	}
+	return false
+}
+
+// StripPairedQuotes 去除文本内的成对引号（'...' / "..."），保留引号内内容。
+// 票 09（GB-202）：deny 侧二遍匹配用——`e""val` 拆词后 bash 实际执行 eval，
+// 带引号的段与模式失配即逃逸；剥成对引号后再匹配一次关闭该形态。未成对的
+// 引号原样保留（匹配失败走兜底，不制造额外放行）。
+func StripPairedQuotes(s string) string {
+	if !strings.ContainsAny(s, "'\"") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' {
+			if j := strings.IndexByte(s[i+1:], c); j >= 0 {
+				b.WriteString(s[i+1 : i+1+j])
+				i += j + 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// MatchSegmentDeny 票 09（GB-202）deny 专用入口：先按 MatchSegment 原语义
+// 匹配一次，失配再剥成对引号后匹配一遍——deny 语义下 `e""val` 拆词后 bash
+// 实际执行 eval，仅一遍带引号匹配会被逃逸，剥引号命中即按命中处理（宁多拒）。
+// 仅 deny 路径（permissions.deny）可调用：剥引号扩大命中面，allow 白名单
+// （bash.go / session_sandbox.go 走 MatchSegment）不得改用本入口，allow
+// 不命中只是多走一次审批，语义必须与基线等价。
+func (p Pattern) MatchSegmentDeny(seg string) bool {
+	if p.MatchSegment(seg) {
+		return true
+	}
+	if hasIndirectInSegment(seg) {
+		return false
+	}
+	unq := Fold(Normalize(StripPairedQuotes(StripWrappers(StripEnvPrefixes(seg)))))
+	if unq == "" || unq == seg {
+		return false
+	}
+	switch p.mode {
+	case ModePrefix:
+		if unq == p.prefix || strings.HasPrefix(unq, p.prefix+" ") {
+			return true
+		}
+		return unq == "xargs "+p.prefix || strings.HasPrefix(unq, "xargs "+p.prefix+" ")
+	case ModeExact:
+		return unq == p.exact
+	case ModeWildcard:
+		return p.re != nil && p.re.MatchString(unq)
+	}
+	return false
+}
+
+// HasXargsRelay 报告命令是否含 xargs 中转段。`printf '%s ' curl | xargs URL`
+// 的实际执行体（curl）不是任何段的命令词——它在参数位置，前缀/xargs 变体
+// 匹配都够不着。deny 语义下凡出现 xargs 承接段即从严命中（GB-201，宁多拒）。
+func HasXargsRelay(cmd string) bool {
+	for _, seg := range SplitSegments(cmd) {
+		if hasIndirectInSegment(seg) {
+			continue
+		}
+		rest := Fold(Normalize(StripWrappers(StripEnvPrefixes(seg))))
+		if rest == "xargs" || strings.HasPrefix(rest, "xargs ") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasShellRelay 报告命令是否含 sh/bash -c 承接段（`sh -c "rm -rf x"`）：
+// 承接脚本内容是不可判权的任意命令串，deny 语义下从严命中（宁多拒）。
+// 无 -c 的裸 sh/bash（交互入口）不在此列。
+func HasShellRelay(cmd string) bool {
+	for _, seg := range SplitSegments(cmd) {
+		if hasIndirectInSegment(seg) {
+			continue
+		}
+		rest := Fold(Normalize(StripWrappers(StripEnvPrefixes(seg))))
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 && (fields[0] == "sh" || fields[0] == "bash") && fields[1] == "-c" {
+			return true
+		}
 	}
 	return false
 }

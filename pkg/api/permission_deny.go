@@ -12,7 +12,6 @@ import (
 type denyKind int
 
 const (
-powershell（票 08，匹配 params["command"]，同一 shellmatch 语义）、
 	denyBare     denyKind = iota // "Bash"：整个工具拒绝
 	denyPrefix                   // "Bash(ssh:*)"：命令前缀匹配
 	denyExact                    // "Bash(docker ps)"：整条命令精确匹配（空白归一化后）
@@ -23,6 +22,7 @@ powershell（票 08，匹配 params["command"]，同一 shellmatch 语义）、
 )
 
 // denyRule 是一条已编译的 deny 规则。selector 规则对 bash（匹配 params["command"]）、
+// powershell（票 08，匹配 params["command"]，同一 shellmatch 语义）、
 // webfetch（匹配 params["url"] host）与文件路径工具（票 03，匹配路径参数）生效，
 // 其余工具仅支持裸工具名规则。
 // 段切分/前缀剥离/通配编译等 shell 语义委托给 pkg/shellmatch（与 bash
@@ -40,8 +40,8 @@ type denyRule struct {
 }
 
 // compileDenyRules 把 deny 规则字符串编译为可匹配形式，返回无法执行的规则
-// 清单（非 bash 工具的 selector 规则，以及语法畸形项）供调用方告警——静默
-// 忽略会制造"已配置=已防护"的假象。
+// 清单（非 bash/powershell 工具的 selector 规则，以及语法畸形项）供调用方
+// 告警——静默忽略会制造"已配置=已防护"的假象。
 func compileDenyRules(rules []string) (compiled []denyRule, unenforceable []string) {
 	for _, raw := range rules {
 		rule := strings.TrimSpace(raw)
@@ -154,6 +154,13 @@ func mcpParamMatches(params map[string]any, param string, pattern shellmatch.Pat
 	if strings.TrimSpace(s) == "" {
 		return strict
 	}
+	// 票 09（GB-202）/ 回炉 R2：仅 strict=true（deny）走 MatchSegmentDeny
+	// 剥引号二遍匹配；strict=false（allow，permission_allow.go 调用）保持
+	// MatchSegment 原语义不剥引号——allow 剥引号会放宽自动放行面，与票 01
+	// 「allow 不可判定形态不命中→走审批」的从严口径冲突。
+	if strict {
+		return pattern.MatchSegmentDeny(s)
+	}
 	return pattern.MatchSegment(s)
 }
 
@@ -254,7 +261,6 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 				return rule.raw, true
 			}
 		}
-		// MCP 参数级规则（票 04）：命中参数即拒并带规则原文。
 		// MCP 参数级规则（票 04）：命中参数即拒并带规则原文。strict=true（票 01
 		// GB-101）：缺参/复合参数不可判定即命中，deny 宁严勿漏。
 		if rule.kind == denyMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue, true) {
@@ -263,15 +269,31 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 	}
 	// 文件路径规则（票 03）：同工具全部模式聚合评估，任一正模式命中且未被
 	// 否定挖除即拒（deny 是安全边界，宁可多拒）。
+	// 票 09（GB-211）：path/file_path 参数缺省时工具实际扫全 workdir（Glob/
+	// Grep 缺省根目录）——取不到路径即不匹配会制造静默缺口，凡存在该工具的
+	// 正模式（非否定）规则且调用方提供了 workdir 锚点，从严命中。
 	if _, ok := filePathTools[canon]; ok {
-		if path := fileToolCallPath(canon, params); path != "" {
-			var patterns []filePathPattern
-			for _, rule := range rules {
-				if rule.tool == canon && rule.kind == denyFilePath {
-					patterns = append(patterns, rule.filePath)
+		path := fileToolCallPath(canon, params)
+		var patterns []filePathPattern
+		hasPositive := false
+		for _, rule := range rules {
+			if rule.tool == canon && rule.kind == denyFilePath {
+				patterns = append(patterns, rule.filePath)
+				if !rule.filePath.negate {
+					hasPositive = true
 				}
 			}
-			if len(patterns) > 0 && filePathMatchesRules(workdir, patterns, path) {
+		}
+		if len(patterns) > 0 {
+			if path == "" {
+				if hasPositive && workdir != "" {
+					for _, rule := range rules {
+						if rule.tool == canon && rule.kind == denyFilePath && !rule.filePath.negate {
+							return rule.raw, true
+						}
+					}
+				}
+			} else if filePathMatchesRules(workdir, patterns, path) {
 				for _, rule := range rules {
 					if rule.tool == canon && rule.kind == denyFilePath {
 						return rule.raw, true
@@ -287,12 +309,21 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 // 复合命令（echo a && ssh b）的 deny 语义是"任一段命中就整体拒绝"。
 // 段内含引号外的命令替换/进程替换时（$(..)/`..`/<(..)），该段恒视为命中——
 // 真实执行体要到 bash 展开后才确定，deny 是安全边界，宁可多拒。
+// 票 09（GB-201）：xargs 中转（`printf '%s ' curl | xargs http://x`，执行体
+// 落在参数位置，段匹配够不着）与 sh/bash -c 承接段（脚本内容是不可判权的
+// 任意命令串）同样从严命中——选型为命中而非告警，见票 09「要做的事①」。
+// 票 09（GB-202）：普通失配段经 deny 专用入口 MatchSegmentDeny 剥成对引号
+// 后二遍匹配（MatchSegment 原语义不变，allow 白名单等其余调用方不受影响），
+// 关闭 `e""val` 拆词逃逸。
 func bashSegmentMatches(cmd string, rule denyRule) bool {
+	if shellmatch.HasXargsRelay(cmd) || shellmatch.HasShellRelay(cmd) {
+		return true
+	}
 	for _, seg := range shellmatch.SplitSegments(cmd) {
 		if shellmatch.HasIndirectExecution(seg) {
 			return true
 		}
-		if rule.pattern.MatchSegment(seg) {
+		if rule.pattern.MatchSegmentDeny(seg) {
 			return true
 		}
 	}
