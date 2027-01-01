@@ -363,8 +363,16 @@ func (t *runtimeToolExecutor) isAllowed(ctx context.Context, name string) bool {
 	if canon == "" {
 		return false
 	}
-	reqAllowed := len(t.allow) == 0
-	if len(t.allow) > 0 {
+	// 票 06 / GB-210：nil = 未配置（全放行，既有语义）；非 nil 空 map = 显式
+	// 空白名单（调用方明确要求零工具面，全禁）。显式空清单被当「未配置」会让
+	// 配置方要求的收窄静默失效，且未来新增高危工具时无第二道工具级闸。
+	// combineToolWhitelists 交集为空时返回非 nil 空 map（request_helpers.go），
+	// 两条信号在链路上游可区分。
+	reqAllowed := t.allow == nil
+	if t.allow != nil {
+		if len(t.allow) == 0 {
+			return false
+		}
 		reqAllowed = whitelistAllows(t.allow, canon)
 	}
 	subCtx, ok := subagents.FromContext(ctx)
