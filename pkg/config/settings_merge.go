@@ -123,6 +123,22 @@ func MergeSettings(lower, higher *Settings) *Settings {
 	if higher.ReasoningEffort != "" {
 		result.ReasoningEffort = higher.ReasoningEffort
 	}
+	// runtime-params 五键（票 T1.5）：标量取高（nil = 未设，保留低层/默认）。
+	if higher.MaxIterations != nil {
+		result.MaxIterations = intPtr(*higher.MaxIterations)
+	}
+	if higher.TurnTimeout != "" {
+		result.TurnTimeout = higher.TurnTimeout
+	}
+	if higher.TokenLimit != nil {
+		result.TokenLimit = intPtr(*higher.TokenLimit)
+	}
+	if higher.MaxToolOutputSize != nil {
+		result.MaxToolOutputSize = intPtr(*higher.MaxToolOutputSize)
+	}
+	if higher.ToolConcurrency != nil {
+		result.ToolConcurrency = intPtr(*higher.ToolConcurrency)
+	}
 	result.UnknownKeys = mergeStringSlices(lower.UnknownKeys, higher.UnknownKeys)
 	return result
 }

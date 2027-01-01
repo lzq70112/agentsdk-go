@@ -181,6 +181,72 @@ func TestSettingsLoaderNoUnknownKeys(t *testing.T) {
 	require.Empty(t, s.UnknownKeys)
 }
 
+// TestValidateSettingsRuntimeParamKeys 钉住 runtime-params 五键（票 T1.5：
+// spec §D1 A 组「agent.max_iterations / timeout / token_limit /
+// max_tool_output_size / tool_concurrency」的目标键）。语义：空/0 放行（=
+// 未配置，消费方回落 SDK 默认）；非 0 阈值必须 >0；turnTimeout 是 duration
+// 字符串（非空必须可解析）。错误带键路径。
+func TestValidateSettingsRuntimeParamKeys(t *testing.T) {
+	good := &Settings{
+		Model:             "test-model",
+		MaxIterations:     intPtr(50),
+		TurnTimeout:       "90s",
+		TokenLimit:        intPtr(100000),
+		MaxToolOutputSize: intPtr(50000),
+		ToolConcurrency:   intPtr(4),
+	}
+	require.NoError(t, good.Validate())
+
+	// 空/零值 = 未配置，放行（对齐 validateBehaviorKeys 其余阈值键口径）。
+	empty := &Settings{Model: "m"}
+	require.NoError(t, empty.Validate())
+
+	neg := func(name string, v *Settings) {
+		err := v.Validate()
+		require.Error(t, err, name)
+		require.Contains(t, err.Error(), name)
+	}
+	maxIter := &Settings{Model: "m", MaxIterations: intPtr(-1)}
+	neg("maxIterations", maxIter)
+	tokLim := &Settings{Model: "m", TokenLimit: intPtr(-1)}
+	neg("tokenLimit", tokLim)
+	maxOut := &Settings{Model: "m", MaxToolOutputSize: intPtr(-1)}
+	neg("maxToolOutputSize", maxOut)
+	conc := &Settings{Model: "m", ToolConcurrency: intPtr(-1)}
+	neg("toolConcurrency", conc)
+
+	badDur := &Settings{Model: "m", TurnTimeout: "not-a-duration"}
+	err := badDur.Validate()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "turnTimeout")
+}
+
+func TestSettingsRuntimeParamKeysRoundTrip(t *testing.T) {
+	raw := `{"maxIterations":33,"turnTimeout":"90s","tokenLimit":12345,"maxToolOutputSize":54321,"toolConcurrency":3}`
+	var s Settings
+	require.NoError(t, json.Unmarshal([]byte(raw), &s))
+	require.Equal(t, intPtr(33), s.MaxIterations)
+	require.Equal(t, "90s", s.TurnTimeout)
+	require.Equal(t, intPtr(12345), s.TokenLimit)
+	require.Equal(t, intPtr(54321), s.MaxToolOutputSize)
+	require.Equal(t, intPtr(3), s.ToolConcurrency)
+
+	out, err := json.Marshal(&s)
+	require.NoError(t, err)
+	var back Settings
+	require.NoError(t, json.Unmarshal(out, &back))
+	require.Equal(t, intPtr(33), back.MaxIterations)
+	require.Equal(t, "90s", back.TurnTimeout)
+	require.Equal(t, intPtr(3), back.ToolConcurrency)
+
+	// 合并：高层非 nil 覆盖，低层默认保留。
+	lower := GetDefaultSettings()
+	higher := Settings{MaxIterations: intPtr(10)}
+	merged := MergeSettings(&lower, &higher)
+	require.Equal(t, intPtr(10), merged.MaxIterations)
+	require.Nil(t, merged.TokenLimit)
+}
+
 func TestKeysAndSchemaConsistency(t *testing.T) {
 	keys := Keys()
 	require.NotEmpty(t, keys)
@@ -199,6 +265,12 @@ func TestKeysAndSchemaConsistency(t *testing.T) {
 	require.Contains(t, byName, "builtinToolsMode")
 	require.Equal(t, "enum", byName["builtinToolsMode"].Type)
 	require.Equal(t, BuiltinToolsModeAll, byName["builtinToolsMode"].Default)
+
+	// runtime-params 五键（票 T1.5）：在 Keys() 且 schema 同步。
+	for _, name := range []string{"maxIterations", "turnTimeout", "tokenLimit", "maxToolOutputSize", "toolConcurrency"} {
+		require.Contains(t, byName, name)
+		require.Equal(t, "restart", byName[name].Effective)
+	}
 
 	// Schema 与 Keys() 字段集一致（schema 顶层 properties 覆盖全部键）。
 	props, err := schemaTopLevelProperties(schemaJSON)

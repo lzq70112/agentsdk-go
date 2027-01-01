@@ -75,6 +75,12 @@ func Keys() []KeyMeta {
 		{Name: "builtinToolsMode", Type: "enum", Enum: []string{BuiltinToolsModeAll, BuiltinToolsModeWhitelist, BuiltinToolsModeNone}, Default: BuiltinToolsModeAll, Scope: scope, Effective: restart, Description: "How builtin tools are exposed: all, whitelist or none."},
 		{Name: "builtinToolsWhitelist", Type: "string[]", Scope: scope, Effective: restart, Description: "Builtin tool allowlist used when builtinToolsMode is whitelist."},
 		{Name: "reasoningEffort", Type: "enum", Enum: []string{"low", "medium", "high"}, Scope: scope, Effective: live, Description: "Reasoning effort level; takes effect immediately."},
+		// --- runtime-params 五键（票 T1.5）---
+		{Name: "maxIterations", Type: "int", Scope: scope, Effective: restart, Description: "Max model-call iterations per turn (0 = SDK default)."},
+		{Name: "turnTimeout", Type: "string", Scope: scope, Effective: restart, Description: "Per-turn overall timeout (Go duration, empty = SDK default)."},
+		{Name: "tokenLimit", Type: "int", Scope: scope, Effective: restart, Description: "Per-turn token budget limit (0 = SDK default)."},
+		{Name: "maxToolOutputSize", Type: "int", Scope: scope, Effective: restart, Description: "Tool output truncation threshold in bytes (0 = SDK default)."},
+		{Name: "toolConcurrency", Type: "int", Scope: scope, Effective: restart, Description: "Max concurrent tool executions (0 = SDK default)."},
 		{Name: "unknownKeys", Type: "string[]", Scope: scope, Effective: restart, Description: "Diagnostic: unknown keys found by the loader (not settable)."},
 	}
 }

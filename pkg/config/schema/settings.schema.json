@@ -58,6 +58,11 @@
     "builtinToolsMode": {"type": "string", "enum": ["all", "whitelist", "none"], "default": "all", "description": "[scope:project] [effective:restart] How builtin tools are exposed: all, whitelist or none."},
     "builtinToolsWhitelist": {"type": "array", "items": {"type": "string"}, "description": "[scope:project] [effective:restart] Builtin tool allowlist used when builtinToolsMode is whitelist."},
     "reasoningEffort": {"type": "string", "enum": ["low", "medium", "high"], "description": "[scope:project] [effective:live] Reasoning effort level; takes effect immediately."},
+    "maxIterations": {"type": "integer", "minimum": 0, "description": "[scope:project] [effective:restart] Max model-call iterations per turn (0 = SDK default)."},
+    "turnTimeout": {"type": "string", "description": "[scope:project] [effective:restart] Per-turn overall timeout (Go duration, empty = SDK default)."},
+    "tokenLimit": {"type": "integer", "minimum": 0, "description": "[scope:project] [effective:restart] Per-turn token budget limit (0 = SDK default)."},
+    "maxToolOutputSize": {"type": "integer", "minimum": 0, "description": "[scope:project] [effective:restart] Tool output truncation threshold in bytes (0 = SDK default)."},
+    "toolConcurrency": {"type": "integer", "minimum": 0, "description": "[scope:project] [effective:restart] Max concurrent tool executions (0 = SDK default)."},
     "unknownKeys": {"type": "array", "items": {"type": "string"}, "description": "[scope:project] [effective:restart] Diagnostic: unknown keys found by the loader (not settable)."}
   }
 }

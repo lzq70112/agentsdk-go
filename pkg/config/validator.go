@@ -101,6 +101,24 @@ func validateBehaviorKeys(s *Settings) []error {
 	if err := validateReasoningEffort(s.ReasoningEffort); err != nil {
 		errs = append(errs, err)
 	}
+
+	// runtime-params 五键（票 T1.5）：阈值非 0 必须正，duration 非空可解析。
+	for _, c := range []struct {
+		name string
+		v    *int
+	}{
+		{"maxIterations", s.MaxIterations},
+		{"tokenLimit", s.TokenLimit},
+		{"maxToolOutputSize", s.MaxToolOutputSize},
+		{"toolConcurrency", s.ToolConcurrency},
+	} {
+		if c.v != nil && *c.v < 0 {
+			errs = append(errs, fmt.Errorf("%s must be >=0 (0 = SDK default), got %d", c.name, *c.v))
+		}
+	}
+	if err := validateDurationKey("turnTimeout", s.TurnTimeout); err != nil {
+		errs = append(errs, err)
+	}
 	return errs
 }
 

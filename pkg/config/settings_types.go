@@ -88,6 +88,23 @@ type Settings struct {
 	// ReasoningEffort 是顶级推理努力档位（低/中/高档位由消费方枚举界定），
 	// 唯一热生效（live）新键：对齐现 reasoning_effort 热更链路。
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+
+	// --- runtime-params 五键（spec 2026-12-31-config-system-migration §D1，票 T1.5）---
+	// 对齐主仓 config.yaml agent 段 runtime-params（max_iterations/timeout/
+	// token_limit/max_tool_output_size/tool_concurrency）。零值/空 = 未配置，
+	// 消费方回落 SDK 默认（与 validateBehaviorKeys 其余阈值键口径一致）。
+
+	// MaxIterations 是单回合最大模型调用轮数上限（0 = SDK 默认）。
+	MaxIterations *int `json:"maxIterations,omitempty"`
+	// TurnTimeout 是单回合总时长超时（Go duration 字符串，空 = SDK 默认）。
+	TurnTimeout string `json:"turnTimeout,omitempty"`
+	// TokenLimit 是单回合 token 预算上限（0 = SDK 默认）。
+	TokenLimit *int `json:"tokenLimit,omitempty"`
+	// MaxToolOutputSize 是单次工具输出的截断字节上限（0 = SDK 默认）。
+	MaxToolOutputSize *int `json:"maxToolOutputSize,omitempty"`
+	// ToolConcurrency 是工具并发执行上限（0 = SDK 默认）。
+	ToolConcurrency *int `json:"toolConcurrency,omitempty"`
+
 	// UnknownKeys 收集 loader 在各层 settings.json 中发现的未知键（排序去重），
 	// 供诊断接口列出，不静默吞掉（spec D2）。由 loader 填充，MergeSettings 保留。
 	UnknownKeys []string `json:"-"`
