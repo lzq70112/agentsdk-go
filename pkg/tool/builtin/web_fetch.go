@@ -20,7 +20,16 @@ const (
 	webFetchCacheTTL     = 15 * time.Minute
 	webFetchMaxBodyBytes = 5 * 1024 * 1024 // 5 MiB
 	webFetchTimeout      = 30 * time.Second
+	webFetchMaxRedirects = 5
 )
+
+// WebFetchOptions 是 WebFetchTool 的可调参数（零值 = 官方默认语义）。
+type WebFetchOptions struct {
+	// MaxRedirects 是最大重定向次数，0 表示默认 5。
+	MaxRedirects int
+	// MaxBodyBytes 是响应正文上限，0 表示默认 5 MiB。
+	MaxBodyBytes int64
+}
 
 // webFetchToolDesc 对齐 Claude Code WebFetch 语义：抓 URL 按 prompt 提取、
 // HTTP 自动升级 HTTPS、15 分钟缓存。
@@ -95,22 +104,84 @@ type WebFetchTool struct {
 	// policy 为可选拦截网络策略（sandbox.NetworkPolicy）：Execute 时对目标
 	// host 校验，nil 表示不限制（域名 deny 由 permissions.deny 兜底）。
 	policy sandbox.NetworkPolicy
+	opts   WebFetchOptions
 }
 
 // NewWebFetchTool builds a WebFetchTool with a default HTTP client.
 func NewWebFetchTool() *WebFetchTool {
-	return &WebFetchTool{
-		client: &http.Client{
-			Timeout: webFetchTimeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("too many redirects (max 5)")
-				}
-				return nil
-			},
-		},
+	return NewWebFetchToolWithOptions(WebFetchOptions{})
+}
+
+// NewWebFetchToolWithOptions builds a WebFetchTool with tunable redirect/body
+// limits and optional SSRF intranet-redirect guard.
+func NewWebFetchToolWithOptions(opts WebFetchOptions) *WebFetchTool {
+	maxRedirects := opts.MaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = webFetchMaxRedirects
+	}
+	w := &WebFetchTool{
+		opts:  opts,
 		cache: &webFetchCache{entries: map[string]webFetchCacheEntry{}},
 	}
+	w.client = &http.Client{
+		Timeout: webFetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("too many redirects (max %d)", maxRedirects)
+			}
+			// redirect 后 deny 再校验：每跳落地 host 重跑域名规则，
+			// 不先放行再跟随——redirect 可把请求跳进 deny 域（票 08）。
+			if err := w.validateHost(req.URL); err != nil {
+				return err
+			}
+			if len(via) > 0 {
+				// SSRF：与上一跳比，公网跳内网（loopback/私网/链路本地）
+				// 一律阻断——堵住内网入口经公网中转进云元数据的绕过链。
+				if err := checkWebFetchRedirectTarget(via[len(via)-1].URL, req.URL); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	return w
+}
+
+// validateHost 对请求落地 host 跑域名策略校验。
+func (w *WebFetchTool) validateHost(u *url.URL) error {
+	if w.policy != nil {
+		if err := w.policy.Validate(u.Hostname()); err != nil {
+			return fmt.Errorf("webfetch: domain denied (redirect to %s): %w", u.Hostname(), err)
+		}
+	}
+	return nil
+}
+
+// checkWebFetchRedirectTarget 落实「公网 URL 不得重定向进内网」口径
+// （票 08 选项 a）：from（上一跳）非内网而 to 是内网（loopback/私网/链路
+// 本地）时阻断；内网之间的互跳（自托管本地服务场景）不受影响。恒开、
+// 无开关——保守口径，内网直抓豁免不受影响。
+// 入口 URL 自身的内网预检维持既有口径：loopback 直抓豁免是有意设计，
+// 非 loopback 内网入口由调用方网络白名单（AllowlistProxy）兜底。
+func checkWebFetchRedirectTarget(from, to *url.URL) error {
+	if isWebFetchIntranetHost(from.Hostname()) || !isWebFetchIntranetHost(to.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("webfetch: intranet redirect blocked: public URL redirects to intranet host %s", to.Hostname())
+}
+
+// isWebFetchIntranetHost 判断 host 是否内网：loopback（含 localhost 字面量）、
+// 私网（RFC1918 / ULA）、链路本地地址。非 IP 字面量的非 localhost 域名不算。
+func isWebFetchIntranetHost(host string) bool {
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 }
 
 // NewWebFetchToolWithClient builds a WebFetchTool with a custom HTTP client
@@ -208,7 +279,11 @@ func (w *WebFetchTool) fetch(ctx context.Context, fetchURL string) (string, stri
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, webFetchMaxBodyBytes))
+	bodyCap := int64(webFetchMaxBodyBytes)
+	if w.opts.MaxBodyBytes > 0 {
+		bodyCap = w.opts.MaxBodyBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap))
 	if err != nil {
 		return "", "", fmt.Errorf("webfetch: read response: %w", err)
 	}
