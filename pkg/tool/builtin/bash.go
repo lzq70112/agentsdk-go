@@ -84,8 +84,68 @@ var bashSchema = &tool.JSONSchema{
 			"type":        "boolean",
 			"description": "Run the command in the background: returns a job_id immediately; read incremental output with job_output and stop with job_stop. Background jobs ignore the default timeout unless timeout is set explicitly.",
 		},
+		"description": map[string]interface{}{
+			"type":        "string",
+			"description": "Clear, concise description of what this command does (5-10 words). Shown on the approval card and in logs; ignored by execution.",
+		},
 	},
 	Required: []string{"command"},
+}
+
+// bashDescriptionParam 提取可选 description 参数（票 05 子项 3）：仅透传
+// 展示，非串或空串一律视为未提供，不参与校验与执行。
+func bashDescriptionParam(params map[string]interface{}) string {
+	raw, ok := params["description"]
+	if !ok || raw == nil {
+		return ""
+	}
+	s, err := coerceString(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// claudeEnvFileVar 是 bash 执行环境的 env 文件机制变量（票 05 子项 5）：
+// 宿主/hooks 把 KEY=VALUE 写入该变量指向的文件，bash 子进程在白名单过滤
+// 之后追加之——机制变量本身不经名单（hooks 注入通道不该被名单挡掉）。
+const claudeEnvFileVar = "CLAUDE_ENV_FILE"
+
+// bashClaudeEnvFileEntries 读取 CLAUDE_ENV_FILE 指向的 env 文件并解析为
+// 环境条目：每行 KEY=VALUE（去引号），# 注释与空行忽略；变量未设置、文件
+// 缺失或解析失败均静默跳过（返回 nil）——注入是尽力而为，不阻断命令。
+func bashClaudeEnvFileEntries(env []string) []string {
+	filePath := ""
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == claudeEnvFileVar {
+			filePath = strings.TrimSpace(v)
+			break
+		}
+	}
+	if filePath == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil
+	}
+	var entries []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
+			v = v[1 : len(v)-1]
+		}
+		entries = append(entries, strings.TrimSpace(k)+"="+v)
+	}
+	return entries
 }
 
 // BashTool executes validated commands using bash within a sandbox.
@@ -230,6 +290,11 @@ func (b *BashTool) childEnv(ctx context.Context, env []string) []string {
 		}
 	}
 	out := bashChildEnv(env, allowlist)
+	// 票 05 子项 5：CLAUDE_ENV_FILE 指向的 env 文件在白名单过滤之后注入
+	// （hooks 注入通道不经名单）；文件缺失/未设置静默跳过。
+	if entries := bashClaudeEnvFileEntries(env); len(entries) > 0 {
+		out = bashAppendEnv(out, entries...)
+	}
 	if b.networkProxy != "" {
 		out = bashAppendEnv(out,
 			"HTTP_PROXY="+b.networkProxy,
@@ -604,6 +669,11 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 	}
 	if cwdNote != "" {
 		data["cwd_note"] = cwdNote
+	}
+	// 票 05 子项 3：可选 description 参数透传到结果 data——审批卡/日志经
+	// data 渲染即自动呈现命令意图；未传时不出现（旧行为）。
+	if desc := bashDescriptionParam(params); desc != "" {
+		data["description"] = desc
 	}
 
 	result := &tool.ToolResult{

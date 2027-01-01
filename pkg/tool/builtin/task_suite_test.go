@@ -7,14 +7,14 @@ import (
 
 func TestSharedTaskStoreCreateGetList(t *testing.T) {
 	store := NewSharedTaskStore()
-	a, err := store.Create("调研方案", "先调研再写", nil)
+	a, err := store.Create("调研方案", "先调研再写", "", nil)
 	if err != nil {
 		t.Fatalf("create A: %v", err)
 	}
 	if a.ID == "" || a.Status != TaskEntryStatusPending {
 		t.Fatalf("A 条目异常: %+v", a)
 	}
-	b, err := store.Create("落地实施", "依赖调研结论", []string{a.ID})
+	b, err := store.Create("落地实施", "依赖调研结论", "", []string{a.ID})
 	if err != nil {
 		t.Fatalf("create B: %v", err)
 	}
@@ -32,8 +32,8 @@ func TestSharedTaskStoreCreateGetList(t *testing.T) {
 
 func TestSharedTaskStoreDependencyUnlock(t *testing.T) {
 	store := NewSharedTaskStore()
-	a, _ := store.Create("任务A", "", nil)
-	b, _ := store.Create("任务B", "", []string{a.ID})
+	a, _ := store.Create("任务A", "", "", nil)
+	b, _ := store.Create("任务B", "", "", []string{a.ID})
 
 	// A 未完成时 B 不能开始：in_progress 被拒。
 	if _, err := store.UpdateStatus(b.ID, TaskEntryStatusInProgress); err == nil {
@@ -50,22 +50,21 @@ func TestSharedTaskStoreDependencyUnlock(t *testing.T) {
 
 func TestSharedTaskStoreValidation(t *testing.T) {
 	store := NewSharedTaskStore()
-	if _, err := store.Create("  ", "", nil); err == nil {
+	if _, err := store.Create("  ", "", "", nil); err == nil {
 		t.Error("空 subject 应报错")
 	}
-	if _, err := store.Create("x", "", []string{"不存在"}); err == nil {
+	if _, err := store.Create("x", "", "", []string{"不存在"}); err == nil {
 		t.Error("引用不存在的依赖 id 应报错")
 	}
-	if _, err := store.Create("自依赖", "", []string{"自依赖"}); err == nil {
+	if _, err := store.Create("自依赖", "", "", []string{"自依赖"}); err == nil {
 		t.Error("自引用依赖应被拒（创建时自身 id 尚不存在）")
 	}
 }
 
 func TestSharedTaskStoreCycleRejection(t *testing.T) {
 	store := NewSharedTaskStore()
-	a, _ := store.Create("A", "", nil)
-	b, err := store.Create("B", "", []string{a.ID})
-	if err != nil {
+	a, _ := store.Create("A", "", "", nil)
+	if _, err := store.Create("B", "", "", []string{a.ID}); err != nil {
 		t.Fatalf("create B: %v", err)
 	}
 	// 让 A 依赖 B 形成环：Create 语义不支持改依赖，用底层 Put 面不可达——
@@ -74,17 +73,17 @@ func TestSharedTaskStoreCycleRejection(t *testing.T) {
 	// 靠依赖闭包：B 依赖 A，若允许新建任务 E 声明 blocked_by={A} 且 A 已被
 	// E 阻塞则矛盾——Create 只读不改既有条目，因此环只可能来自对不存在 id
 	// 或自引用的声明。自引用经等待闭包判定：E blocked_by {E} 应被拒。
-	if _, err := store.Create("自环", "", []string{"自环"}); err == nil {
+	if _, err := store.Create("自环", "", "", []string{"自环"}); err == nil {
 		t.Error("自引用依赖应被拒（id 尚不存在）")
 	}
-	if _, err := store.Create("深链", "", []string{b.ID}); err != nil {
+	if _, err := store.Create("深链", "", "", []string{a.ID}); err != nil {
 		t.Fatalf("合法深链不应报错: %v", err)
 	}
 }
 
 func TestSharedTaskStoreSnapshotDeepCopy(t *testing.T) {
 	store := NewSharedTaskStore()
-	a, _ := store.Create("A", "", nil)
+	a, _ := store.Create("A", "", "", nil)
 	got, _ := store.Get(a.ID)
 	got.Subject = "篡改"
 	got.BlockedBy = append(got.BlockedBy, "x")

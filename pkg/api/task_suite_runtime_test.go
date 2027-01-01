@@ -47,7 +47,7 @@ func TestSubagentSharesTaskStore(t *testing.T) {
 	t.Cleanup(func() { _ = rt.Close() })
 
 	// 主侧创建一条任务。
-	entry, err := store.Create("主侧任务", "", nil)
+	entry, err := store.Create("主侧任务", "", "", nil)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}

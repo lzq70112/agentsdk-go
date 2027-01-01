@@ -65,3 +65,42 @@ func TestExtractScannedPDFHint(t *testing.T) {
 		t.Fatalf("expected no-text-layer hint, got %v", err)
 	}
 }
+
+// 票 05 子项 1：pages 页区间过滤——"1-3,5" 只留指定页；非法区间报错含总页数。
+func TestSelectPages(t *testing.T) {
+	pages := make([]Page, 0, 6)
+	for i := 1; i <= 6; i++ {
+		pages = append(pages, Page{Number: i, Lines: []string{fmt.Sprintf("p%d", i)}})
+	}
+	got, err := SelectPages(pages, "1-3,5")
+	if err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	want := []int{1, 2, 3, 5}
+	for i, p := range got {
+		if p.Number != want[i] {
+			t.Fatalf("page %d: got %d want %d", i, p.Number, want[i])
+		}
+	}
+}
+
+func TestSelectPagesOutOfRangeIncludesTotal(t *testing.T) {
+	pages := []Page{{Number: 1}, {Number: 2}}
+	_, err := SelectPages(pages, "2-5")
+	if err == nil || !strings.Contains(err.Error(), "total 2 pages") {
+		t.Fatalf("expected range error with total pages, got %v", err)
+	}
+}
+
+func TestSelectPagesInvalidSpec(t *testing.T) {
+	pages := []Page{{Number: 1}}
+	if _, err := SelectPages(pages, "abc"); err == nil {
+		t.Fatal("expected invalid spec error")
+	}
+	if _, err := SelectPages(pages, "3-1"); err == nil {
+		t.Fatal("expected reversed range error")
+	}
+	if _, err := SelectPages(pages, ""); err == nil {
+		t.Fatal("expected empty spec error")
+	}
+}

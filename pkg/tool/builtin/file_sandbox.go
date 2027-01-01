@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"runtime"
 
 	"github.com/lzq70112/agentsdk-go/pkg/media"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
@@ -106,6 +106,12 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read file: %w", err)
 	}
+	// 票 05 子项 4：官方显式二进制扩展名黑名单（与下方内容探测取并集，
+	// 宁严）——扩展名命中即拒，不做内容校验（伪装成文本的二进制也不进
+	// 文本管道）。多模态直读扩展名（图片/PDF）不在黑名单，由 read 分支处理。
+	if isBinaryExtension(path) {
+		return "", fmt.Errorf("binary file %s is not supported as text (%s is a known binary format)", path, filepath.Ext(path))
+	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		// 图片字节必含 NUL，先嗅探：命中时把模型引向 read 的图片直读（票 04
 		// 起 read 支持 .png/.jpg/.jpeg/.gif/.webp 直读注入），而不是让它对着
@@ -116,6 +122,27 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 		return "", fmt.Errorf("binary file %s is not supported", path)
 	}
 	return string(data), nil
+}
+
+// binaryDenylistExts 是官方 Read 工具的显式二进制扩展名黑名单（票 05 子项
+// 4，对齐 Claude Code）：命中即按二进制拒入文本管道，与 NUL/内容探测取并集
+// （宁严）。图片直读扩展名与 PDF 不在此列——它们走 read 的多模态/PDF 分支。
+var binaryDenylistExts = map[string]struct{}{
+	".7z": {}, ".a": {}, ".avi": {}, ".bin": {}, ".bmp": {}, ".bz2": {},
+	".class": {}, ".dll": {}, ".dylib": {}, ".elf": {}, ".eot": {},
+	".exe": {}, ".flac": {}, ".gz": {}, ".ico": {}, ".iso": {}, ".jar": {}, ".lzma": {},
+	".m4a": {}, ".mkv": {}, ".mov": {}, ".mp3": {}, ".mp4": {}, ".mpeg": {},
+	".o": {}, ".ogg": {}, ".psd": {}, ".pyc": {}, ".rar": {}, ".rpm": {},
+	".so": {}, ".sqlite": {}, ".sqlite3": {}, ".tar": {}, ".tif": {},
+	".tiff": {}, ".ttf": {}, ".wav": {}, ".webm": {}, ".woff": {},
+	".woff2": {}, ".xz": {}, ".zip": {},
+}
+
+// isBinaryExtension 判定路径扩展名是否命中黑名单（大小写不敏感）。
+func isBinaryExtension(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	_, hit := binaryDenylistExts[ext]
+	return hit
 }
 
 // writeFile 原子写入文件：先写同目录 temp 再 rename 到位，进程崩溃不会留下

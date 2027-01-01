@@ -249,3 +249,40 @@ func pad10(s string) string {
 	}
 	return s
 }
+
+// 票 05 子项 1 验收：Read PDF pages:"2-3" 只返回第 2-3 页；超界报错含总页数。
+func TestReadPDFPagesParam(t *testing.T) {
+	dir := t.TempDir()
+	contents := []string{
+		"BT /F1 14 Tf 72 720 Td (p1line) Tj ET",
+		"BT /F1 14 Tf 72 720 Td (p2line) Tj ET",
+		"BT /F1 14 Tf 72 720 Td (p3line) Tj ET",
+		"BT /F1 14 Tf 72 720 Td (p4line) Tj ET",
+	}
+	if err := os.WriteFile(filepath.Join(dir, "multi.pdf"), buildMultiPagePDF(t, contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := NewReadToolWithRoot(dir)
+
+	res, err := rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "pages": "2-3"})
+	if err != nil {
+		t.Fatalf("pages read: %v", err)
+	}
+	out := res.Output
+	if !strings.Contains(out, "[PDF page 2]") || !strings.Contains(out, "[PDF page 3]") || !strings.Contains(out, "p2line") || !strings.Contains(out, "p3line") {
+		t.Fatalf("pages 2-3 missing: %q", out)
+	}
+	if strings.Contains(out, "[PDF page 1]") || strings.Contains(out, "[PDF page 4]") || strings.Contains(out, "p1line") || strings.Contains(out, "p4line") {
+		t.Fatalf("pages filter leaked: %q", out)
+	}
+
+	_, err = rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "pages": "3-9"})
+	if err == nil || !strings.Contains(err.Error(), "total 4 pages") {
+		t.Fatalf("expected out-of-range error with total pages, got %v", err)
+	}
+
+	_, err = rt.Execute(context.Background(), map[string]interface{}{"file_path": "multi.pdf", "pages": "bogus"})
+	if err == nil {
+		t.Fatal("expected invalid pages spec error")
+	}
+}

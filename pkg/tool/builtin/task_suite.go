@@ -40,6 +40,9 @@ type TaskEntry struct {
 	ID          string          `json:"id"`
 	Subject     string          `json:"subject"`
 	Description string          `json:"description,omitempty"`
+	// ActiveForm 是 in_progress 状态下的进行时展示标签（票 05 子项 6，
+	// 官方 TaskCreate/TaskUpdate activeForm 参数）；空 = 渲染回退 subject。
+	ActiveForm string          `json:"active_form,omitempty"`
 	Status      TaskEntryStatus `json:"status"`
 	// BlockedBy 是本条目依赖的任务 id 列表：任一未 completed 时本条目不得
 	// 转 in_progress（派发被拒），全部完成自动解锁。
@@ -64,7 +67,8 @@ func NewSharedTaskStore() *SharedTaskStore {
 
 // Create 新建条目：id 自动分配（task-N 递增），blocked_by 引用必须已存在
 // 且不得含自身 id；重复条目创建不报错（subject 不作唯一约束）。
-func (s *SharedTaskStore) Create(subject, description string, blockedBy []string) (TaskEntry, error) {
+// activeForm 为 in_progress 状态的进行时展示标签（票 05 子项 6），可空。
+func (s *SharedTaskStore) Create(subject, description, activeForm string, blockedBy []string) (TaskEntry, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
 		return TaskEntry{}, fmt.Errorf("task: subject 不能为空")
@@ -90,6 +94,7 @@ func (s *SharedTaskStore) Create(subject, description string, blockedBy []string
 		ID:          fmt.Sprintf("task-%d", s.serial),
 		Subject:     subject,
 		Description: strings.TrimSpace(description),
+		ActiveForm:  strings.TrimSpace(activeForm),
 		Status:      TaskEntryStatusPending,
 		BlockedBy:   clean,
 		CreatedAt:   time.Now(),
@@ -123,6 +128,20 @@ func (s *SharedTaskStore) UpdateStatus(id string, status TaskEntryStatus) (TaskE
 		return TaskEntry{}, fmt.Errorf("task: %s 已 completed，不可回退到 %s", id, status)
 	}
 	entry.Status = status
+	entry.UpdatedAt = time.Now()
+	return cloneTaskEntry(entry), nil
+}
+
+// SetActiveForm 更新条目的进行时标签（票 05 子项 6，官方 TaskUpdate
+// activeForm 语义）；空串清除。任务不存在时报错。
+func (s *SharedTaskStore) SetActiveForm(id, activeForm string) (TaskEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.byID[id]
+	if !ok {
+		return TaskEntry{}, fmt.Errorf("task: 任务不存在: %s", id)
+	}
+	entry.ActiveForm = strings.TrimSpace(activeForm)
 	entry.UpdatedAt = time.Now()
 	return cloneTaskEntry(entry), nil
 }
@@ -207,6 +226,10 @@ func (t *TaskCreateTool) Schema() *tool.JSONSchema {
 				"type":        "string",
 				"description": "任务详情/验收口径，可省略。",
 			},
+			"active_form": map[string]interface{}{
+				"type":        "string",
+				"description": "Present continuous label shown while this task is in_progress (e.g. \"Running tests\"); optional, falls back to subject.",
+			},
 			"blocked_by": map[string]interface{}{
 				"type":        "array",
 				"items":       map[string]interface{}{"type": "string"},
@@ -223,6 +246,7 @@ func (t *TaskCreateTool) Execute(ctx context.Context, params map[string]interfac
 		return nil, fmt.Errorf("TaskCreate: subject 不能为空")
 	}
 	description, _ := params["description"].(string)
+	activeForm, _ := params["active_form"].(string)
 	var blockedBy []string
 	if raw, ok := params["blocked_by"]; ok && raw != nil {
 		list, ok := raw.([]interface{})
@@ -238,7 +262,7 @@ func (t *TaskCreateTool) Execute(ctx context.Context, params map[string]interfac
 			blockedBy = append(blockedBy, s)
 		}
 	}
-	entry, err := t.store.Create(subject, description, blockedBy)
+	entry, err := t.store.Create(subject, description, activeForm, blockedBy)
 	if err != nil {
 		return nil, fmt.Errorf("TaskCreate: %w", err)
 	}
@@ -318,6 +342,10 @@ func (t *TaskUpdateTool) Schema() *tool.JSONSchema {
 				"type": "string",
 				"enum": []interface{}{string(TaskEntryStatusPending), string(TaskEntryStatusInProgress), string(TaskEntryStatusCompleted)},
 			},
+			"active_form": map[string]interface{}{
+				"type":        "string",
+				"description": "Present continuous label shown while this task is in_progress (e.g. \"Running tests\"); optional.",
+			},
 		},
 		Required: []string{"task_id", "status"},
 	}
@@ -332,6 +360,14 @@ func (t *TaskUpdateTool) Execute(ctx context.Context, params map[string]interfac
 	entry, err := t.store.UpdateStatus(strings.TrimSpace(id), TaskEntryStatus(strings.TrimSpace(status)))
 	if err != nil {
 		return nil, fmt.Errorf("TaskUpdate: %w", err)
+	}
+	// 票 05 子项 6：可选 active_form 更新（官方 TaskUpdate 语义）。
+	if raw, ok := params["active_form"]; ok && raw != nil {
+		if af, ok := raw.(string); ok {
+			if entry, err = t.store.SetActiveForm(strings.TrimSpace(id), af); err != nil {
+				return nil, fmt.Errorf("TaskUpdate: %w", err)
+			}
+		}
 	}
 	if entry.Status == TaskEntryStatusCompleted {
 		emitTaskEvent(ctx, TaskCompletedEventType, entry)
@@ -387,7 +423,13 @@ func renderTaskEntry(e TaskEntry) string {
 	default:
 		mark = "[ ]"
 	}
-	line := fmt.Sprintf("%s %s %s", e.ID, mark, e.Subject)
+	// 票 05 子项 6：in_progress 状态优先渲染 activeForm（官方 activeForm
+	// 语义），未提供时回退 subject。
+	label := e.Subject
+	if e.Status == TaskEntryStatusInProgress && e.ActiveForm != "" {
+		label = e.ActiveForm
+	}
+	line := fmt.Sprintf("%s %s %s", e.ID, mark, label)
 	if len(e.BlockedBy) > 0 {
 		line += fmt.Sprintf("（blocked_by: %s）", strings.Join(e.BlockedBy, ", "))
 	}

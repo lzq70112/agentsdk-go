@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
@@ -140,6 +141,13 @@ func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool,
 	content, err := e.base.readFile(path)
 	if err != nil {
 		return nil, err
+	}
+
+	// 票 05 子项 2：非 UTF-8 文件拒改（对齐官方「非 UTF-8 拒改」语义），
+	// 错误文案提示先转码；与票 07 notebook_edit 的拒绝语义同构。替换按字节
+	// 精确匹配，GBK 内容即使碰巧匹配上也会把乱码字面量写回，故读入后统一拒绝。
+	if !utf8.ValidString(content) {
+		return nil, fmt.Errorf("%s is not valid UTF-8; convert the file to UTF-8 encoding before editing", displayPath(path, e.base.root))
 	}
 
 	// 匹配统一在 LF 归一形态上进行；new_string 同步归一，写回前按原文件风格恢复 CRLF。

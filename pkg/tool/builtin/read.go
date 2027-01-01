@@ -34,7 +34,7 @@ Usage:
 - For large files, read in segments with offset/limit; each partial read includes ready-to-use offset/limit parameters for the next segment.
 - Lines longer than 2000 characters are truncated.
 - Images (PNG/JPEG/GIF/WEBP) are detected by content and injected into the conversation; vision-incapable models get a fixed rejection.
-- PDF files: text-layer pages are extracted as numbered text; scanned PDFs without a text layer return a diagnostic message.
+- PDF files: text-layer pages are extracted as numbered text; scanned PDFs without a text layer return a diagnostic message. Optional "pages" parameter (e.g. "1-3,5") reads specific physical pages; out-of-range values are rejected with the total page count.
 - For images use read directly (view_image remains as a compatibility alias with the same image semantics).
 - Directories are rejected.`
 )
@@ -55,6 +55,10 @@ var readSchema = &tool.JSONSchema{
 		"limit": map[string]interface{}{
 			"type":        "number",
 			"description": "The number of lines to read. Only provide if the file is too large to read at once. Requests whose output would exceed ~25000 tokens are rejected with a suggested limit to retry with.",
+		},
+		"pages": map[string]interface{}{
+			"type":        "string",
+			"description": "PDF only: physical page range to read, e.g. \"1-3,5\" (1-based, inclusive). Out-of-range values are rejected with the total page count.",
 		},
 	},
 	Required: []string{"file_path"},
@@ -154,7 +158,15 @@ func (r *ReadTool) Execute(ctx context.Context, params map[string]interface{}) (
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
 		return r.readImage(path)
 	case ".pdf":
-		return r.readPDF(path, offset, limit, explicitLimit)
+		pagesSpec := ""
+		if raw, ok := params["pages"]; ok && raw != nil {
+			s, err := coerceString(raw)
+			if err != nil {
+				return nil, fmt.Errorf("pages must be string: %w", err)
+			}
+			pagesSpec = s
+		}
+		return r.readPDF(path, pagesSpec, offset, limit, explicitLimit)
 	case ".ipynb":
 		return r.readNotebook(path, state)
 	}
@@ -292,7 +304,7 @@ func (r *ReadTool) readImage(path string) (*tool.ToolResult, error) {
 // [PDF page N] 行计入总行数参与分页——页头只在落入读取窗口时输出，且显式
 // limit 超出 25K token 输出上限同样报错并给可照抄的续读参数（遗留补齐：
 // 票 04 原实现对 PDF 整文档一次返回、不分页）。
-func (r *ReadTool) readPDF(path string, offset, limit int, explicitLimit bool) (*tool.ToolResult, error) {
+func (r *ReadTool) readPDF(path, pagesSpec string, offset, limit int, explicitLimit bool) (*tool.ToolResult, error) {
 	data, err := r.readRawFile(path, pdfMaxBytes)
 	if err != nil {
 		return nil, err
@@ -300,6 +312,14 @@ func (r *ReadTool) readPDF(path string, offset, limit int, explicitLimit bool) (
 	pages, err := pdfextract.Extract(data)
 	if err != nil {
 		return nil, err
+	}
+	// 票 05 子项 1：pages 物理页区间过滤（"1-3,5"），越界/非法由 pdfextract
+	// 报错并附总页数；未传或空串 = 整文档（旧行为）。
+	if strings.TrimSpace(pagesSpec) != "" {
+		pages, err = pdfextract.SelectPages(pages, pagesSpec)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var allLines []string
 	for _, page := range pages {

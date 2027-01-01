@@ -543,3 +543,31 @@ func TestEditToolAmbiguousReportsMatchLines(t *testing.T) {
 		t.Fatalf("expected ambiguous error with line numbers, got %v", err)
 	}
 }
+
+// 票 05 子项 2：非 UTF-8（GBK）文件 Edit 拒改且提示转码；UTF-8 文件不受影响。
+func TestEditRejectsNonUTF8File(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "gbk.txt")
+	if err := os.WriteFile(p, []byte("\xC4\xE3\xBA\xC3 old"), 0o644); err != nil { // GBK "你好"
+		t.Fatal(err)
+	}
+	rt := NewEditToolWithRoot(dir)
+	_, err := rt.Execute(context.Background(), map[string]interface{}{
+		"file_path": p, "old_string": "old", "new_string": "new",
+	})
+	if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("expected non-UTF-8 rejection, got %v", err)
+	}
+
+	// UTF-8 文件行为不变。
+	utf := filepath.Join(dir, "utf.txt")
+	if err := os.WriteFile(utf, []byte("hello old world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := rt.Execute(context.Background(), map[string]interface{}{
+		"file_path": utf, "old_string": "old", "new_string": "new",
+	})
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("utf-8 edit should still work: res=%v err=%v", res, err)
+	}
+}
