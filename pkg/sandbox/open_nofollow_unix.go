@@ -5,22 +5,100 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-func openNoFollow(path string) error {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return fmt.Errorf("sandbox: symlink loop detected %s", path)
+// openResolveUnix 逐组件 openat(O_NOFOLLOW|O_DIRECTORY) 下钻，最终在原子
+// 打开语义下返回绑定真实 inode 的句柄（票 02-a / GB-102 阶段 2 第一步）。
+// 任一段是 symlink（ELOOP）或缺失/非目录即拒绝，不回退。openat2 不可移植，
+// openat + O_NOFOLLOW 逐段挡死 symlink 穿透即为最终防线（设计 §2.2）。
+func openResolveUnix(clean string, dir bool) (*os.File, error) {
+	parts := splitComponentsUnix(clean)
+	if len(parts) == 0 {
+		// clean 本身是根 "/"：直接打开根目录句柄。
+		fd, err := unix.Openat(unix.AT_FDCWD, "/", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: open root failed: %w", err)
 		}
-		// Some files may not allow opening O_RDONLY (e.g. directories on BSD require O_DIRECTORY).
-		// Fall back to a metadata-only stat in that case.
-		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EISDIR) {
-			return nil
-		}
-		return fmt.Errorf("sandbox: O_NOFOLLOW open failed for %s: %w", path, err)
+		return os.NewFile(uintptr(fd), "/"), nil
 	}
-	syscall.Close(fd)
-	return nil
+
+	parentFd := -1
+	defer func() {
+		if parentFd != -1 {
+			syscall.Close(parentFd)
+		}
+	}()
+
+	// 下钻起点：根目录句柄（AT_FDCWD 打开 "/"，进程 cwd 不参与）。
+	fd, err := unix.Openat(unix.AT_FDCWD, "/", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: open root failed: %w", err)
+	}
+	parentFd = fd
+
+	last := len(parts) - 1
+	for i, part := range parts {
+		isLast := i == last
+		childFd, err := unixOpenat(parentFd, part, isLast, dir)
+		if err != nil {
+			return nil, err
+		}
+		syscall.Close(parentFd)
+		parentFd = -1
+		if isLast {
+			name := "/" + strings.Join(parts, "/")
+			return os.NewFile(uintptr(childFd), name), nil
+		}
+		parentFd = childFd
+	}
+	// 不可达：parts 非空时循环必然 return。
+	return nil, fmt.Errorf("sandbox: unreachable openat walk for %s", clean)
 }
+
+func splitComponentsUnix(clean string) []string {
+	trimmed := strings.TrimPrefix(clean, "/")
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, "/")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			// "." 与 ".." 理论上已被 normalize/快筛清理；".." 兜底拒绝。
+			if part == ".." {
+				return nil
+			}
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+// unixOpenat 在父目录句柄上打开下一个组件；非最终段或 dir=true 要求目录
+// （O_DIRECTORY），最终文件组件加 O_NOFOLLOW（O_DIRECTORY 本身不跟随
+// symlink，显式声明语义）。
+func unixOpenat(parentFd int, name string, isLast, dir bool) (int, error) {
+	flags := syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_DIRECTORY
+	if isLast && !dir {
+		flags &^= syscall.O_DIRECTORY
+	}
+	fd, err := unix.Openat(parentFd, name, flags, 0)
+	if err != nil {
+		switch {
+		case errors.Is(err, syscall.ELOOP):
+			return -1, fmt.Errorf("sandbox: symlink rejected at component %q: %w", name, ErrSymlinkDetected)
+		case errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENOENT):
+			return -1, fmt.Errorf("sandbox: path component %q missing or not a directory: %w", name, ErrPathDenied)
+		default:
+			return -1, fmt.Errorf("sandbox: openat failed for %q: %w", name, err)
+		}
+	}
+	return fd, nil
+}
+

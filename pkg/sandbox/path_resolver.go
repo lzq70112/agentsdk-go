@@ -67,6 +67,44 @@ func (r *PathResolver) Resolve(path string) (string, error) {
 	return current, nil
 }
 
+// OpenResolve 在逐段下钻的同时原子打开：任一段是 symlink/reparse point 或
+// 缺失即拒绝（错误同 Resolve 分类）；成功时返回绑定真实 inode 的句柄
+// （票 02-a）。".."/空段先拒；非绝对路径先转绝对。
+func (r *PathResolver) OpenResolve(path string, dir bool) (*os.File, error) {
+	cleanInput := strings.TrimSpace(path)
+	if cleanInput == "" {
+		return nil, fmt.Errorf("sandbox: empty path")
+	}
+	abs, err := filepath.Abs(cleanInput)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: abs path failed: %w", err)
+	}
+	clean := filepath.Clean(abs)
+
+	depth := 0
+	_, parts := splitPathForWalk(clean)
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return nil, fmt.Errorf("sandbox: parent traversal detected in %q", path)
+		}
+		depth++
+		if r.maxDepth > 0 && depth > r.maxDepth {
+			return nil, fmt.Errorf("sandbox: path exceeds max depth %d", r.maxDepth)
+		}
+	}
+	return openResolved(clean, dir)
+}
+
+
+// testAfterValidateHook 是设计 §5.2 的竞态测试注入点（仅测试构建内赋值，
+// 生产代码恒 nil、零开销）：快筛成功后、真实打开前调用。票 02-b 落地，供
+// 工具消费面与票 14 竞态用例复用。
+var testAfterValidateHook func(path string)
+
+
 func ensureNoSymlink(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {

@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -75,10 +77,7 @@ func (p *FileSystemAllowList) Validate(path string) error {
 
 	resolved, err := resolver.Resolve(trimmed)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "symlink") {
-			return fmt.Errorf("%w: %w", ErrSymlinkDetected, err)
-		}
-		return fmt.Errorf("%w: %w", ErrPathDenied, err)
+		return classifyResolverError(err)
 	}
 
 	clean := normalize(resolved)
@@ -92,6 +91,64 @@ func (p *FileSystemAllowList) Validate(path string) error {
 	}
 	return fmt.Errorf("%w: %s", ErrPathDenied, clean)
 }
+
+// OpenValidated 在一次系统调用序列内完成「校验 + 打开」，返回的 *os.File
+// 已绑定真实 inode，调用方必须通过该句柄读写，不得再用路径二次打开
+// （票 02-a / GB-102 阶段 2 第一步）。dir=true 时返回目录句柄。
+// 先走 normalize/allowlist 快筛（拒绝 ".." 与 allowlist 外前缀），再委托
+// resolver 的逐段下钻（openat/O_NOFOLLOW 或 CreateFile/reparse 拒绝）。
+func (p *FileSystemAllowList) OpenValidated(path string, dir bool) (*os.File, error) {
+	if p == nil {
+		return nil, fmt.Errorf("%w: policy not initialised", ErrPathDenied)
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty path", ErrPathDenied)
+	}
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = NewPathResolver()
+	}
+
+	// 快筛 1：allowlist 前缀必须命中（复用 Allow 逃生门语义——用户注册的
+	// 真实目标路径前缀内才继续下钻）。
+	clean := normalize(trimmed)
+	p.mu.RLock()
+	roots := append([]string(nil), p.allow...)
+	p.mu.RUnlock()
+	prefixOK := false
+	for _, root := range roots {
+		if within(clean, root) {
+			prefixOK = true
+			break
+		}
+	}
+	if !prefixOK {
+		return nil, fmt.Errorf("%w: %s", ErrPathDenied, clean)
+	}
+
+	// 快筛 2 + 最终防线：resolver 逐段下钻并原子打开。
+	f, err := resolver.OpenResolve(trimmed, dir)
+	if err != nil {
+		return nil, classifyResolverError(err)
+	}
+	return f, nil
+}
+
+// classifyResolverError 把 resolver/平台实现的错误统一分类到 sentinel 链：
+// ErrSymlinkDetected / ErrPathDenied（票 02-b 低危残留 2：取代字符串匹配，
+// 平台实现的错误已自带 sentinel 包装，errors.Is 直接判定）。
+func classifyResolverError(err error) error {
+	if errors.Is(err, ErrSymlinkDetected) {
+		return err
+	}
+	if errors.Is(err, ErrPathDenied) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrPathDenied, err)
+}
+
+
 
 func normalize(path string) string {
 	if strings.TrimSpace(path) == "" {

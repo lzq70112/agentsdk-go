@@ -3,7 +3,17 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"os"
 )
+
+// OpenValidatedPolicy 是 FileSystemPolicy 的可选能力扩展（票 02-a）：实现方
+// 支持在一次系统调用序列内完成「校验 + 打开」，返回的 *os.File 已绑定真实
+// inode，调用方必须通过该句柄读写，不得再用路径二次打开。未实现该接口的
+// 策略（第三方/noop/测试桩）继续走旧 Validate 路径，行为不劣于现状。
+type OpenValidatedPolicy interface {
+	FileSystemPolicy
+	OpenValidated(path string, dir bool) (*os.File, error)
+}
 
 var (
 	// ErrPathDenied indicates the path escapes the configured filesystem allowlist.
