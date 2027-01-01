@@ -102,3 +102,60 @@ func unixOpenat(parentFd int, name string, isLast, dir bool) (int, error) {
 	return fd, nil
 }
 
+// openResolvedCreateUnix 写侧实现（票 02-b）：父目录逐段 openat 下钻（同
+// openResolveUnix 的中段语义），最终组件按 create 语义打开：
+//   - create=true：openat(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW) 排他创建，
+//     杜绝路径级 Create 跟随 symlink（设计 §2.2.4）；已存在报 EEXIST。
+//   - create=false：openat(O_WRONLY|O_NOFOLLOW) 打开既有文件（覆盖写）。
+func openResolvedCreateUnix(clean string, create bool) (*os.File, error) {
+	parts := splitComponentsUnix(clean)
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("sandbox: cannot create root %s: %w", clean, ErrPathDenied)
+	}
+	runAfterValidateHook(clean)
+
+	fd, err := unix.Openat(unix.AT_FDCWD, "/", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: open root failed: %w", err)
+	}
+	parentFd := fd
+	defer func() {
+		if parentFd != -1 {
+			syscall.Close(parentFd)
+		}
+	}()
+
+	last := len(parts) - 1
+	for i, part := range parts {
+		isLast := i == last
+		if !isLast {
+			childFd, err := unixOpenat(parentFd, part, false, true)
+			if err != nil {
+				return nil, err
+			}
+			syscall.Close(parentFd)
+			parentFd = childFd
+			continue
+		}
+		flags := syscall.O_WRONLY | syscall.O_CLOEXEC | syscall.O_NOFOLLOW
+		if create {
+			flags |= syscall.O_CREAT | syscall.O_EXCL
+		}
+		childFd, err := unix.Openat(parentFd, part, flags, 0o666)
+		if err != nil {
+			switch {
+			case errors.Is(err, syscall.ELOOP):
+				return nil, fmt.Errorf("sandbox: symlink rejected at component %q: %w", part, ErrSymlinkDetected)
+			case errors.Is(err, syscall.ENOENT):
+				return nil, fmt.Errorf("sandbox: path component %q missing: %w", part, ErrPathDenied)
+			case errors.Is(err, syscall.EEXIST):
+				return nil, fmt.Errorf("sandbox: create target %q already exists: %w", part, ErrPathDenied)
+			default:
+				return nil, fmt.Errorf("sandbox: openat create failed for %q: %w", part, err)
+			}
+		}
+		name := "/" + strings.Join(parts, "/")
+		return os.NewFile(uintptr(childFd), name), nil
+	}
+	return nil, fmt.Errorf("sandbox: unreachable create walk for %s", clean)
+}

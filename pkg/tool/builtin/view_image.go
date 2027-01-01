@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/lzq70112/agentsdk-go/pkg/media"
@@ -107,19 +108,47 @@ func (v *ViewImageTool) Execute(ctx context.Context, params map[string]interface
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat image: %w", err)
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%s is a directory", path)
-	}
-	if info.Size() > viewImageMaxBytes {
-		return nil, fmt.Errorf("image exceeds %d bytes limit", viewImageMaxBytes)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read image: %w", err)
+	var data []byte
+	// 票 02-b：句柄化读取（OpenValidated 原子打开）；旧策略回落 os.ReadFile。
+	if op, ok := v.base.SandboxPolicy().(sandbox.OpenValidatedPolicy); ok {
+		fh, herr := op.OpenValidated(path, false)
+		if herr != nil {
+			return nil, herr
+		}
+		info, serr := fh.Stat()
+		if serr != nil {
+			fh.Close()
+			return nil, fmt.Errorf("stat image: %w", serr)
+		}
+		if info.IsDir() {
+			fh.Close()
+			return nil, fmt.Errorf("%s is a directory", path)
+		}
+		if info.Size() > viewImageMaxBytes {
+			fh.Close()
+			return nil, fmt.Errorf("image exceeds %d bytes limit", viewImageMaxBytes)
+		}
+		data, serr = io.ReadAll(fh)
+		fh.Close()
+		if serr != nil {
+			return nil, fmt.Errorf("read image: %w", serr)
+		}
+	} else {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("stat image: %w", err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s is a directory", path)
+		}
+		if info.Size() > viewImageMaxBytes {
+			return nil, fmt.Errorf("image exceeds %d bytes limit", viewImageMaxBytes)
+		}
+		d, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil, fmt.Errorf("read image: %w", rerr)
+		}
+		data = d
 	}
 	processed, err := media.Process(data)
 	if err != nil {

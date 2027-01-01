@@ -152,3 +152,59 @@ func openReparseHandle(path string, isDir, expectDir bool) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
+// openResolvedCreateWindows 写侧实现（票 02-b，设计 §2.3.3）：逐段 reparse
+// 检查 + 目录句柄验证（同 openResolveWindows），最终组件按 create 语义打开：
+//   - create=true：CREATE_NEW 排他创建（等价 O_EXCL），杜绝路径级 Create
+//     跟随 symlink；已存在报 ERROR_FILE_EXISTS → ErrPathDenied。
+//   - create=false：OPEN_EXISTING + GENERIC_WRITE 打开既有文件（覆盖写）。
+// 打开前最终组件再做一次 reparse 属性复检，命中即 ErrSymlinkDetected。
+func openResolvedCreateWindows(clean string, create bool) (*os.File, error) {
+	root := volumeRoot(clean)
+	parts := splitComponentsWindows(clean, root)
+	if parts == nil {
+		return nil, fmt.Errorf("sandbox: parent traversal detected in %q", clean)
+	}
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("sandbox: cannot create root %s: %w", clean, ErrPathDenied)
+	}
+	runAfterValidateHook(clean)
+
+	if err := checkNotReparseByPath(root); err != nil {
+		return nil, err
+	}
+	current := root
+	for i, part := range parts {
+		current = joinWin(current, part)
+		if err := checkNotReparseByPath(current); err != nil {
+			return nil, err
+		}
+		if i < len(parts)-1 {
+			f, err := openReparseHandle(current, true, true)
+			if err != nil {
+				return nil, err
+			}
+			f.Close()
+		}
+	}
+
+	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.SECURITY_SQOS_PRESENT | windows.SECURITY_ANONYMOUS)
+	access := uint32(windows.GENERIC_WRITE)
+	share := uint32(windows.FILE_SHARE_READ)
+	creation := uint32(windows.OPEN_EXISTING)
+	if create {
+		creation = uint32(windows.CREATE_NEW)
+	}
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(current), access, share, nil, creation, flags, 0)
+	if err != nil {
+		switch {
+		case errors.Is(err, windows.ERROR_FILE_EXISTS), errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
+			if create && errors.Is(err, windows.ERROR_FILE_EXISTS) {
+				return nil, fmt.Errorf("sandbox: create target %q already exists: %w", current, ErrPathDenied)
+			}
+			return nil, fmt.Errorf("sandbox: path component %q missing: %w", current, ErrPathDenied)
+		default:
+			return nil, fmt.Errorf("sandbox: createfile failed for %s: %w", current, err)
+		}
+	}
+	return os.NewFile(uintptr(h), current), nil
+}

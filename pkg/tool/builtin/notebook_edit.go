@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,9 +161,23 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", path)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
+	// 票 02-b：句柄化读取（OpenValidated 原子打开）；旧策略回落 os.ReadFile。
+	var raw []byte
+	if op, ok := n.base.SandboxPolicy().(sandbox.OpenValidatedPolicy); ok {
+		fh, herr := op.OpenValidated(path, false)
+		if herr != nil {
+			return nil, herr
+		}
+		raw, err = io.ReadAll(fh)
+		fh.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read file: %w", err)
+		}
+	} else {
+		raw, err = os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read file: %w", err)
+		}
 	}
 	// 官方细节③：非 UTF-8 notebook 拒改（错误提示转码）。
 	if !utf8.Valid(raw) {

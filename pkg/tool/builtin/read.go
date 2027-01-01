@@ -77,7 +77,6 @@ type ReadTool struct {
 	visionEnabled bool
 }
 
-
 // SetVisionEnabled 接线模型 vision 能力（票 04）：默认 true；宿主探测到
 // 模型不支持多模态时置 false，Read 图片走固定拒绝文案。
 func (r *ReadTool) SetVisionEnabled(enabled bool) {
@@ -804,3 +803,28 @@ func coerceInt(value interface{}) (int, error) {
 		return 0, fmt.Errorf("unsupported type %T", value)
 	}
 }
+	"io"
+	// 票 02-b：句柄化读取（OpenValidated 原子打开，W1/W2 消除）；旧策略回落
+	// 路径级 os.ReadFile。
+	if op, ok := r.base.SandboxPolicy().(sandbox.OpenValidatedPolicy); ok {
+		fh, herr := op.OpenValidated(path, false)
+		if herr != nil {
+			return nil, herr
+		}
+		defer fh.Close()
+		info, err := fh.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat file: %w", err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s is a directory", path)
+		}
+		if info.Size() > maxBytes {
+			return nil, fmt.Errorf("file exceeds %d bytes limit", maxBytes)
+		}
+		data, err := io.ReadAll(fh)
+		if err != nil {
+			return nil, fmt.Errorf("read file: %w", err)
+		}
+		return data, nil
+	}

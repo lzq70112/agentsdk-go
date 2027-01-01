@@ -745,6 +745,12 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		staleBefore = stalePathSet(t.fileState.StaleFiles())
 	}
 	result, err := t.executor.Execute(ctx, callSpec)
+	// 票 02-b / GB-102：ErrSymlinkDetected 统一拒绝码——FS 工具经
+	// OpenValidated 句柄面拒绝的 symlink/reparse 穿透在此收敛为机器可判
+	// 的 error code（Data["error"]="symlink_detected"），票 14 的 guard
+	// 呈现与上层错误分类直接消费 errors.Is(err, sandbox.ErrSymlinkDetected)，
+	// 不再解析错误文案。不改变 err 本身与既有呈现。
+	annotateSymlinkDenial(result, err)
 	// skill 执行期收窄窗口置位（票 01 剩余缺口）：skill 调用成功且结果声明
 	// allowed-tools 非空时，窗口在本 executor（=本回合）内生效——不在清单内
 	// 的后续调用被拒；回合结束 executor 丢弃，工具面自动恢复。
@@ -1018,4 +1024,26 @@ func sortedKeys(set map[string]struct{}) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// annotateSymlinkDenial 票 02-b：把 sandbox.ErrSymlinkDetected 拒绝标注为
+// 统一拒绝码（Data["error"]="symlink_detected"；无 Result 的裸 err 调用补
+// 一个失败 Result 使下游 data 通道可判）。不吞错误、不改成功路径。
+func annotateSymlinkDenial(result *tool.CallResult, err error) {
+	if err == nil || result == nil || !errors.Is(err, sandbox.ErrSymlinkDetected) {
+		return
+	}
+	if result.Result == nil {
+		result.Result = &tool.ToolResult{
+			Success: false,
+			Output:  fmt.Sprintf(`{"error":"symlink_detected","detail":%q}`, err.Error()),
+			Data:    map[string]any{"error": "symlink_detected"},
+		}
+		return
+	}
+	if data, ok := result.Result.Data.(map[string]any); ok {
+		if _, exists := data["error"]; !exists {
+			data["error"] = "symlink_detected"
+		}
+	}
 }

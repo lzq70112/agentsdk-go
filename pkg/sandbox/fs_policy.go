@@ -148,7 +148,68 @@ func classifyResolverError(err error) error {
 	return fmt.Errorf("%w: %w", ErrPathDenied, err)
 }
 
+// OpenValidatedCreate 实现写侧「校验 + 打开/创建」（票 02-b，设计 §2.2.4/§2.3.3）：
+// 目录段逐段校验（复用快筛 1 + OpenResolveCreate 的逐段下钻），最终组件按
+// create 语义排他创建（O_EXCL / CREATE_NEW）或以写访问打开既有文件。
+// create=true 且目标已存在时报 ErrPathDenied（等价 O_EXCL EEXIST，调用方
+// 据此回落覆盖写路径）。
+func (p *FileSystemAllowList) OpenValidatedCreate(path string, create bool) (*os.File, error) {
+	if p == nil {
+		return nil, fmt.Errorf("%w: policy not initialised", ErrPathDenied)
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty path", ErrPathDenied)
+	}
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = NewPathResolver()
+	}
 
+	clean := normalize(trimmed)
+	p.mu.RLock()
+	roots := append([]string(nil), p.allow...)
+	p.mu.RUnlock()
+	prefixOK := false
+	for _, root := range roots {
+		if within(clean, root) {
+			prefixOK = true
+			break
+		}
+	}
+	if !prefixOK {
+		return nil, fmt.Errorf("%w: %s", ErrPathDenied, clean)
+	}
+
+	f, err := resolver.OpenResolveCreate(trimmed, create)
+	if err != nil {
+		return nil, classifyResolverError(err)
+	}
+	return f, nil
+}
+
+// RenameValidated 实现 allowlist 内 temp→目标 的原子 rename（票 02-b，W3 面）：
+// rename 前对目标做逐段 symlink/reparse 复检（复用 Resolve 的逐段检查），
+// 目标被换成 symlink 指向 allowlist 外时拒绝，os.Rename 不再跟随。
+// oldPath 须已在 allowlist 内且存在；复检与 rename 之间的残窗与 Windows
+// 中段窗口同级（设计 §4.2 已裁定接受的毫秒级残留），不放大。
+func (p *FileSystemAllowList) RenameValidated(oldPath, newPath string) error {
+	if p == nil {
+		return fmt.Errorf("%w: policy not initialised", ErrPathDenied)
+	}
+	oldTrim := strings.TrimSpace(oldPath)
+	newTrim := strings.TrimSpace(newPath)
+	if oldTrim == "" || newTrim == "" {
+		return fmt.Errorf("%w: empty path", ErrPathDenied)
+	}
+	if err := p.Validate(newTrim); err != nil {
+		return fmt.Errorf("rename target: %w", err)
+	}
+	if err := p.Validate(oldTrim); err != nil {
+		return fmt.Errorf("rename source: %w", err)
+	}
+	return os.Rename(oldTrim, newTrim)
+}
 
 func normalize(path string) string {
 	if strings.TrimSpace(path) == "" {

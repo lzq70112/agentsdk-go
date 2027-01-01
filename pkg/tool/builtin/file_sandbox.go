@@ -6,10 +6,11 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"runtime"
+	"strings"
 
 	"github.com/lzq70112/agentsdk-go/pkg/media"
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
@@ -92,6 +93,12 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 	if f == nil {
 		return "", errors.New("file sandbox is not initialised")
 	}
+	// 票 02-b：句柄化读取——策略支持 OpenValidatedPolicy 时走原子打开句柄
+	//（Validate→Open 合一，W1/W2 窗口消除），io.ReadAll 读句柄；旧策略/测试
+	// 桩回落路径级 os.ReadFile（行为不劣于现状，设计 §2.5）。
+	if op, ok := f.policy.(sandbox.OpenValidatedPolicy); ok {
+		return f.readFileHandle(op, path)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", fmt.Errorf("stat file: %w", err)
@@ -106,6 +113,43 @@ func (f *fileSandbox) readFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read file: %w", err)
 	}
+	return f.postProcessRead(path, data)
+}
+
+// readFileHandle 经 OpenValidated 句柄读取（票 02-b）：size 上限用 f.Stat()，
+// 目录拒绝、二进制/大小防呆口径与路径级读取一致。
+func (f *fileSandbox) readFileHandle(op sandbox.OpenValidatedPolicy, path string) (string, error) {
+	// 预检目录/大小（错误文案与旧路径级读取一致；Windows 无 BACKUP_SEMANTICS
+	// 打不开目录句柄，句柄面错误会变成 Access denied——仅为文案保真，安全
+	// 判定仍由 OpenValidated 原子打开承担）。
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return "", fmt.Errorf("%s is a directory", path)
+	}
+	fh, err := op.OpenValidated(path, false)
+	if err != nil {
+		return "", err
+	}
+	defer fh.Close()
+	info, err := fh.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat file: %w", err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%s is a directory", path)
+	}
+	if f.maxBytes > 0 && info.Size() > f.maxBytes {
+		return "", fmt.Errorf("file exceeds %d bytes limit", f.maxBytes)
+	}
+	data, err := io.ReadAll(fh)
+	if err != nil {
+		return "", fmt.Errorf("read file: %w", err)
+	}
+	return f.postProcessRead(path, data)
+}
+
+// postProcessRead 二进制扩展名黑名单与 NUL/图片嗅探（票 05 子项 4，读取路径
+// 两分支共用）。
+func (f *fileSandbox) postProcessRead(path string, data []byte) (string, error) {
 	// 票 05 子项 4：官方显式二进制扩展名黑名单（与下方内容探测取并集，
 	// 宁严）——扩展名命中即拒，不做内容校验（伪装成文本的二进制也不进
 	// 文本管道）。多模态直读扩展名（图片/PDF）不在黑名单，由 read 分支处理。
@@ -160,9 +204,57 @@ func (f *fileSandbox) writeFile(path string, content string, mode os.FileMode) e
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("ensure directory: %w", err)
 	}
+	// 票 02-b：写侧句柄化 + W3 收口——策略支持 CreateValidatedPolicy 时走
+	// RenameValidated（rename 前对目标逐段 symlink/reparse 复检，os.Rename
+	// 不再跟随被换出的 symlink，W3 窗口消除）；旧策略/测试桩回落既有
+	// writeFileAtomicRaw（行为不劣于现状，设计 §2.5）。
+	if cp, ok := f.policy.(sandbox.CreateValidatedPolicy); ok {
+		return f.writeFileValidated(cp, path, data, mode)
+	}
 	if err := writeFileAtomicRaw(path, data, mode); err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
+	return nil
+}
+
+// writeFileValidated 经 CreateValidatedPolicy 完成一次句柄化原子写（票 02-b）：
+// temp 以 OpenValidatedCreate(create=true) 排他创建（目录段逐段校验，杜绝
+// 路径级 Create 跟随 symlink），写完经 RenameValidated 复检后发布；mode!=0
+// 时 rename 后按原权限 chmod（与 writeFileAtomicRaw 口径一致）。
+func (f *fileSandbox) writeFileValidated(cp sandbox.CreateValidatedPolicy, path string, data []byte, mode os.FileMode) error {
+	tmpName, err := uniqueTempName(path)
+	if err != nil {
+		return err
+	}
+	fh, err := cp.OpenValidatedCreate(tmpName, true)
+	if err != nil {
+		return fmt.Errorf("create temp handle: %w", err)
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = fh.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := fh.Write(data); err != nil {
+		return err
+	}
+	if err := fh.Sync(); err != nil {
+		return err
+	}
+	if err := fh.Close(); err != nil {
+		return err
+	}
+	if err := cp.RenameValidated(tmpName, path); err != nil {
+		return err
+	}
+	if mode != 0 {
+		if err := os.Chmod(path, mode); err != nil {
+			return err
+		}
+	}
+	success = true
 	return nil
 }
 
