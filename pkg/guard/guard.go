@@ -105,8 +105,18 @@ func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) 
 		if reason, hit := g.IsCriticalDeletion(cmd); hit {
 			return reason, true
 		}
-		if target := redirectTarget(cmd); target != "" && g.isProtectedPath(target) {
-			return "bash 重定向写保护文件 " + target, true
+		// 票 07 / GB-203：重定向检测收集段内全部目标逐一判定，不再命中即 return。
+		for _, target := range redirectTargets(cmd) {
+			if g.isProtectedPath(target) {
+				return "bash 重定向写保护文件 " + target, true
+			}
+		}
+		// 票 07 / GB-209：写命令族（tee/cp/mv/ln/sed -i/chmod）落保护路径兜底
+		// 拦截——rm 拦、tee 不拦即保护面自相矛盾。
+		for _, seg := range shellmatch.SplitSegments(cmd) {
+			if reason, hit := g.segmentWriterTarget(seg); hit {
+				return reason, true
+			}
 		}
 	case "write", "edit", "notebookedit":
 		path, _ := params["file_path"].(string)
@@ -115,6 +125,50 @@ func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) 
 		}
 		if path != "" && g.isProtectedPath(path) {
 			return "写类工具落保护文件 " + path, true
+		}
+	}
+	return "", false
+}
+
+// writerCommands 是以目标路径为写面的兜底命令族（票 07 / GB-209）：tee/cp/
+// mv/ln 落保护路径与重定向写同罪；sed -i 与 chmod 原地改写保护文件同罪。
+var writerCommands = map[string]bool{
+	"tee": true, "cp": true, "mv": true, "ln": true,
+	"sed": true, "chmod": true,
+}
+
+// segmentWriterTarget 判定单个段内的写命令族目标是否落保护路径。目标抽取：
+// 跳过命令自身的 flag（含 -i/-i.bak/--target=x 等，-= 形态取值判），位置参数
+// 逐一过 isProtectedPath；cp/mv/ln 的来源参数不写盘，但 mv 是移动、且从严
+// 口径下保护面不容变量模糊，全量判定。引号内目标已由段级保留原样；变量/
+// 命令替换目标（$VAR、`...`、$(...)）字符串层不可判权，按命中处理（宁严勿松，
+// 与 critical 路径 rm 的变量目标口径一致）。
+func (g *Guard) segmentWriterTarget(seg string) (string, bool) {
+	base := strings.TrimSpace(shellmatch.StripEnvPrefixes(seg))
+	base = strings.TrimPrefix(base, "(")
+	base = strings.TrimSuffix(base, ")")
+	words := strings.Fields(shellmatch.Normalize(shellmatch.StripWrappers(base)))
+	if len(words) == 0 || !writerCommands[strings.ToLower(words[0])] {
+		return "", false
+	}
+	name := strings.ToLower(words[0])
+	for _, w := range words[1:] {
+		if strings.HasPrefix(w, "-") {
+			// flag（含 -i、-i.bak、--backup、--target=x 等）：-= 形态取值判。
+			if eq := strings.IndexByte(w, '='); eq >= 0 {
+				w = w[eq+1:]
+				if w == "" {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		if strings.HasPrefix(w, "$") || strings.HasPrefix(w, "`") || strings.HasPrefix(w, "$(") {
+			return "bash 写命令族 " + name + " 变量目标不可判权（宁严勿松）", true
+		}
+		if g.isProtectedPath(w) {
+			return "bash 写命令族 " + name + " 落保护文件 " + w, true
 		}
 	}
 	return "", false
@@ -780,10 +834,13 @@ func isBareOrUnderKnownRoot(g *Guard, path string) bool {
 	return false
 }
 
-// redirectTarget 提取 bash 命令中引号外的输出重定向目标（> / >>）。命中
-// fd 目标（>&1、2>&1、>/dev/null）返回空串。复用 shellmatch 的判定语义。
-func redirectTarget(cmd string) string {
+// redirectTargets 提取 bash 命令中引号外的全部输出重定向目标（> / >>），
+// 按出现顺序返回；fd/黑洞目标（>&1、2>&1、>/dev/null）跳过。票 07 / GB-203：
+// 逐个收集而非首个命中即返回，`cat x > /tmp/a > .claude/settings.json` 的
+// 第二目标不漏检。复用 shellmatch 的引号/转义判定语义。
+func redirectTargets(cmd string) []string {
 	var (
+		out     []string
 		quote   byte
 		escaped bool
 	)
@@ -810,7 +867,7 @@ func redirectTarget(cmd string) string {
 				j++
 			}
 			if j < len(cmd) && cmd[j] == '&' {
-				return "" // >&1 / >&2 / >&-
+				continue // >&1 / >&2 / >&-
 			}
 			k := j
 			for k < len(cmd) && cmd[k] != ' ' && cmd[k] != '\t' && cmd[k] != ';' && cmd[k] != '&' && cmd[k] != '|' && cmd[k] != '\n' {
@@ -818,10 +875,11 @@ func redirectTarget(cmd string) string {
 			}
 			target := cmd[j:k]
 			if strings.EqualFold(target, "/dev/null") || target == "" {
-				return ""
+				continue
 			}
-			return target
+			out = append(out, target)
+			i = k - 1
 		}
 	}
-	return ""
+	return out
 }

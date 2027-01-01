@@ -342,3 +342,47 @@ func TestProtectedGlobPrefix(t *testing.T) {
 		}
 	}
 }
+
+// 票 07 / GB-209 + GB-203：保护面兜底三洞。
+//  - 写命令族（tee/cp/mv/ln/sed -i/chmod）落保护路径必须与 rm/重定向同口径
+//    拦截（bypass 档 rm 拦、tee 不拦即自相矛盾）；
+//  - 写非保护路径不得过拦（无过拦红线）；
+//  - 重定向检测必须收集段内全部目标，`cat x > /tmp/a > .claude/settings.json`
+//    第二目标命中（原实现取第一个目标即返回导致漏检）。
+func TestProtectedWriterCommandsAndMultiRedirect(t *testing.T) {
+	g := newTestGuard(t, `E:\work\proj`)
+	hits := []string{
+		"echo x | tee .claude/settings.json",
+		"tee .agents/settings.json < seed",
+		"cp a.txt .claude/settings.json",
+		"cp src/a src/b .git/",
+		"mv a.txt ~/.gitconfig",
+		"ln -s /etc/passwd .claude/evil",
+		"sed -i 's/a/b/' .claude/settings.json",
+		"sed -i.bak 's/a/b/' .git/config",
+		"chmod 600 ~/.ssh/config",
+		// 多目标重定向：第二目标命中。
+		"cat x > /tmp/a > .claude/settings.json",
+		"cat x > .agents/settings.json > /tmp/b",
+		"echo hi >> .claude/settings.json 2>/dev/null",
+	}
+	for _, cmd := range hits {
+		if _, h := g.Evaluate("bash", map[string]any{"command": cmd}); !h {
+			t.Errorf("Evaluate(bash %q) = miss, want hit", cmd)
+		}
+	}
+	misses := []string{
+		"echo x | tee out.txt",
+		"cp a.txt b.txt",
+		"mv a.txt b.txt",
+		"sed -i 's/a/b/' src/main.go",
+		"chmod 755 build.sh",
+		"cat x > /tmp/a > /tmp/b",
+		"echo hi > out.txt 2>/dev/null",
+	}
+	for _, cmd := range misses {
+		if _, h := g.Evaluate("bash", map[string]any{"command": cmd}); h {
+			t.Errorf("Evaluate(bash %q) = hit, want miss", cmd)
+		}
+	}
+}
