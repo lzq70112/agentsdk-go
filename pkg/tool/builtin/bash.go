@@ -701,6 +701,22 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 		return result, fmt.Errorf("command output exceeded disk limit of %d bytes; persisted output: %s", diskLimit, outputFile)
 	}
 
+	// spool 初始化失败（票 13 GA-S3-08）：输出全程 io.Discard，模型拿到的是
+	// 空输出——若仍标 Success:true 极易误判命令成功。标失败并保留
+	// spool_error 细节（非零退出语义在下方，需先于它判定）。
+	if spool.initErr != nil {
+		result.Success = false
+		// exitCode<0 的 error 路径经 runtime_tool_executor 收敛为模型侧
+		// is_error（票 13 GA-S3-08）；ExitError 通道在下方会覆盖 Success，
+		// 须保持失败语义不被非零退出语义洗回成功。
+		result.Error = fmt.Errorf("command output could not be captured (spool init failed); command output was discarded: %w", spool.initErr)
+		if exitCode > 0 {
+			result.Output = appendExitCodeNote(output, exitCode)
+			return result, result.Error
+		}
+		return result, result.Error
+	}
+
 	if runErr != nil {
 		if execCtx.Err() != nil {
 			// 超时与用户取消按失败处理（树杀已完成，无残留进程）；强杀产生
