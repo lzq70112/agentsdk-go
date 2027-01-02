@@ -209,6 +209,9 @@ func classifySegment(seg string) ReadOnlyVerdict {
 			if strings.EqualFold(words[1], "config") && isGitConfigQuery(words[2:]) {
 				return ReadOnlyYes
 			}
+			if strings.EqualFold(words[1], "remote") && isGitRemoteReadOnly(words[2:]) {
+				return ReadOnlyYes
+			}
 			return ReadOnlyDangerous
 		}
 		// git -C other status：切仓执行，官方 "git in another repository" prompt。
@@ -249,6 +252,42 @@ func isGitConfigQuery(args []string) bool {
 		}
 	}
 	return true
+}
+
+// isGitRemoteReadOnly 报告 git remote 的参数是否为纯读形态（票 10）：
+// 裸列（无参数）、-v/--verbose、get-url（携带 --all/--push 等展示 flag）。
+// add/rename/remove/set-url/prune/update 等写形态及未知 flag 一律 false
+// （逐形态枚举放行，宁严勿松——remote 子命令名不等于整个命令面只读）。
+func isGitRemoteReadOnly(args []string) bool {
+	if len(args) == 0 {
+		return true // git remote 裸列为只读
+	}
+	switch strings.ToLower(args[0]) {
+	case "-v", "--verbose":
+		// -v 后不得再带位置参数（add/set-url 等写在 remote 子命令位）。
+		return len(args) == 1
+	case "get-url":
+		// 位置参数：get-url 只接受 remote 名一个（多出即非 get-url 形态，
+		// 宁严勿松）；--all/--push 为展示 flag，不计入位置参数。
+		positionals := 0
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "-") {
+				switch strings.ToLower(strings.TrimLeft(a, "-")) {
+				case "all", "push":
+					continue
+				default:
+					return false
+				}
+			}
+			positionals++
+			if positionals > 1 {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // dangerousFlag 按官方逐条清单检查只读命令的危险 flag。

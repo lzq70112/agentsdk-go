@@ -126,3 +126,38 @@ func TestClassifyReadOnlyGitConfig(t *testing.T) {
 		})
 	}
 }
+
+// 票 10（residual-closeout）：git remote 的只读形态逐枚举放行——裸列、-v、
+// get-url（含 --all/--push 展示 flag）；写形态（add/rename/remove/set-url/
+// prune/update）与未知 flag 仍从严转审批。意图：只读白名单只放纯读形态，
+// 不因 subcommand 名放行整命令面。
+func TestClassifyReadOnlyGitRemote(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want ReadOnlyVerdict
+	}{
+		{"bare list", "git remote", ReadOnlyYes},
+		{"verbose", "git remote -v", ReadOnlyYes},
+		{"verbose long", "git remote --verbose", ReadOnlyYes},
+		{"get-url", "git remote get-url origin", ReadOnlyYes},
+		{"get-url all", "git remote get-url --all origin", ReadOnlyYes},
+		{"get-url push", "git remote get-url --push origin", ReadOnlyYes},
+		// 验收回炉小修：get-url 位置参数上限 <=1（多出即非 get-url 形态）。
+		{"get-url extra positional", "git remote get-url origin extra", ReadOnlyDangerous},
+		{"add", "git remote add origin x", ReadOnlyDangerous},
+		{"set-url", "git remote set-url origin x", ReadOnlyDangerous},
+		{"remove", "git remote remove origin", ReadOnlyDangerous},
+		{"rename", "git remote rename a b", ReadOnlyDangerous},
+		{"prune", "git remote prune origin", ReadOnlyDangerous},
+		{"update", "git remote update", ReadOnlyDangerous},
+		{"unknown flag", "git remote --unknown origin", ReadOnlyDangerous},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyReadOnly(c.cmd); got != c.want {
+				t.Fatalf("ClassifyReadOnly(%q) = %v, want %v", c.cmd, got, c.want)
+			}
+		})
+	}
+}

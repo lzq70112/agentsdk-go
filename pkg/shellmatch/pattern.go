@@ -107,6 +107,27 @@ func StripPairedQuotes(s string) string {
 	return b.String()
 }
 
+// UnescapeQuotes 还原引号外的 `\"` / `\'` 转义引号为字面引号。bash 语义下
+// 引号外 `\"` 等价于引号分组，`sh \"-c\" foo` 与 `sh "-c" foo` 实参相同——
+// 字段层按带反斜杠原样比对即漏检（票 10）。反斜杠只在其紧邻引号时移除，
+// 其余反斜杠原样保留（不做完整 shell lexer，票面边界）。
+func UnescapeQuotes(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\'') {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // MatchSegment 报告单个命令段是否命中模式。段先剥环境前缀（VAR=x / export）
 // 再折叠归一化；段内含依赖展开的语法（命令替换/间接变量/重定向）时恒不匹配
 // ——该段的真实行为要到 bash 展开后才确定，字符串层放行等于放走任意命令。
@@ -187,12 +208,15 @@ func HasXargsRelay(cmd string) bool {
 // HasShellRelay 报告命令是否含 sh/bash -c 承接段（`sh -c "rm -rf x"`）：
 // 承接脚本内容是不可判权的任意命令串，deny 语义下从严命中（宁多拒）。
 // 无 -c 的裸 sh/bash（交互入口）不在此列。
+// 票 10（residual-closeout）：段文本先还原转义引号与成对引号再取字段——
+// bash 语义下引号外 `\"` 是字面引号、'-c'/"-c" 是分组语法，`sh \"-c\" "foo;
+// relay"` 与 `sh -c "foo; relay"` 实参相同，带引号原样比对即逃逸段级检测。
 func HasShellRelay(cmd string) bool {
 	for _, seg := range SplitSegments(cmd) {
 		if hasIndirectInSegment(seg) {
 			continue
 		}
-		rest := Fold(Normalize(StripWrappers(StripEnvPrefixes(seg))))
+		rest := Fold(Normalize(StripPairedQuotes(UnescapeQuotes(StripWrappers(StripEnvPrefixes(seg))))))
 		fields := strings.Fields(rest)
 		if len(fields) >= 2 && (fields[0] == "sh" || fields[0] == "bash") && fields[1] == "-c" {
 			return true

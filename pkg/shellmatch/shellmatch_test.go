@@ -267,3 +267,31 @@ func TestSplitSegmentsStripsComments(t *testing.T) {
 		t.Fatalf("non-word-start hash is not a comment: %q", segs)
 	}
 }
+
+// 票 10（residual-closeout）：HasShellRelay 必须还原转义引号——bash 语义下
+// 引号外 `\"` 是字面引号、'-c'/"-c" 是分组语法，`sh \"-c\" "foo; relay"` 与
+// `sh -c "foo; relay"` 实参相同；字段层若按带引号原样比对即逃逸段级检测。
+// 意图：引号内分号不构成段边界、转义引号不掩护 relay 承接段（deny 语义宁多拒）。
+func TestHasShellRelayEscapedQuotes(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want bool
+	}{
+		{"plain relay", `sh -c "foo; relay-cmd"`, true},
+		{"escaped quote inside script", `sh -c "foo\"; relay-cmd"`, true},
+		{"escaped quotes around -c", `sh \"-c\" "foo; relay-cmd"`, true},
+		{"single-quoted -c", `sh '-c' foo; relay-cmd`, true},
+		{"quoted sh word", `\"sh\" -c "foo; relay-cmd"`, true},
+		{"bash variant", `bash \"-c\" "foo; relay-cmd"`, true},
+		{"bare sh no -c", `sh foo`, false},
+		{"other command", `echo \"-c\" foo`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := HasShellRelay(c.cmd); got != c.want {
+				t.Fatalf("HasShellRelay(%q) = %v, want %v", c.cmd, got, c.want)
+			}
+		})
+	}
+}
