@@ -28,6 +28,10 @@ var protectedRelPaths = []string{
 	// 与扩展定义面。整目录前缀保护（commands 子树的写入摩擦见 guard_test.go
 	// TestProtectedExpansion 注释——写仍需审批，读/加载不受影响）。
 	".claude/",
+	// .agents/ 目录族：本仓自创对应面（官方没有），settings/agents/commands/
+	// skills 等配置与扩展定义面 + history 会话历史整树保护；唯一例外是
+	// .agents/tmp 草稿子树 carve-out（isProtectedPath 的 agentsTmpCarveOut，
+	// 票 H：临时草稿目录是工作流高频写入面，拦截摩擦大于保护价值）。
 	".agents/",
 	// 环境变量/凭据面。
 	".env",
@@ -785,6 +789,18 @@ func (g *Guard) isCriticalPath(path string) bool {
 	return false
 }
 
+// agentsTmpCarveOut 判定路径是否落在 .agents/tmp 草稿子树（票 H carve-out）：
+// .agents/ 整树保护中唯一放行的子树。glob 形态（.agents/tmp*）目标面不可
+// 判定，不经此处（globProtectedPrefix 独立判定，保持宁严）。
+func agentsTmpCarveOut(norm string) bool {
+	if norm == ".agents/tmp" || strings.HasPrefix(norm, ".agents/tmp/") {
+		return true
+	}
+	// 绝对/深层形态：路径中恰有一段 .agents/tmp（与目录型条目的
+	// strings.Contains(norm, "/"+pSlash) 命中口径对齐）。
+	return strings.Contains(norm, "/.agents/tmp/") || strings.HasSuffix(norm, "/.agents/tmp")
+}
+
 // isProtectedPath 判定写目标是否落在保护文件/保护目录子树上。项目内相对
 // 工作目录，家目录内按文件名/已知 rc 路径判定（~/.gitconfig、~/.bashrc 等）。
 // 目录型条目（尾缀 /）按前缀整树命中。
@@ -796,6 +812,11 @@ func (g *Guard) isProtectedPath(path string) bool {
 	// 家目录形态（~/x、$HOME/x）直接按展开后的相对名比对。
 	norm := strings.ToLower(filepath.ToSlash(trimmed))
 	norm = strings.TrimSuffix(norm, "/")
+	// 票 H carve-out：.agents/tmp 草稿子树不属保护面（其余 .agents/ 树与
+	// 其他条目判定不受影响）。
+	if agentsTmpCarveOut(norm) {
+		return false
+	}
 	// .env 家族（.env、.env.local、.env.production 等）：按 basename 前缀
 	// 命中，仍受 isBareOrUnderKnownRoot 限定（防 src/env 文件误伤）。
 	if base := norm[strings.LastIndexByte(norm, '/')+1:]; base == ".env" || strings.HasPrefix(base, ".env.") {

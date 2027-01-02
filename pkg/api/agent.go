@@ -590,11 +590,12 @@ func (rt *Runtime) Run(ctx context.Context, req Request) (*Response, error) {
 	rt.emitSessionStartHook(sessionID, prep.recorder)
 	// 回合开始前（含本轮用户消息），并把结果报告为 context.Canceled。
 	// 票 07 #53：Options.Timeout > 0 时消费为单回合 deadline（对齐官方回合
-	// 超时语义），到点按 ctx 取消路径收尾。
+	// 超时语义），到点按 ctx 取消路径收尾。票 G：deadline 可暂停——审批/
+	// 提问等待期间不计时（官方 "the thread waits until you answer it"）。
 	runCtx, cancel := context.WithCancel(prep.ctx)
 	if rt.opts.Timeout > 0 {
 		var cancelTimeout context.CancelFunc
-		runCtx, cancelTimeout = context.WithTimeout(runCtx, rt.opts.Timeout)
+		runCtx, cancelTimeout = tool.WithTurnDeadline(runCtx, rt.opts.Timeout)
 		defer cancelTimeout()
 	}
 	defer cancel()
@@ -685,10 +686,11 @@ func (rt *Runtime) RunStream(ctx context.Context, req Request) (<-chan StreamEve
 
 		// 登记可取消的在途回合：用户经 CancelSession 取消时回滚本轮写入的 history。
 		// 票 07 #53：Options.Timeout > 0 时消费为单回合 deadline（与 Run 同口径）。
+		// 票 G：deadline 可暂停（与 Run 同口径）。
 		runCtx, cancel := context.WithCancel(prep.ctx)
 		if rt.opts.Timeout > 0 {
 			var cancelTimeout context.CancelFunc
-			runCtx, cancelTimeout = context.WithTimeout(runCtx, rt.opts.Timeout)
+			runCtx, cancelTimeout = tool.WithTurnDeadline(runCtx, rt.opts.Timeout)
 			defer cancelTimeout()
 		}
 		prep.ctx = runCtx

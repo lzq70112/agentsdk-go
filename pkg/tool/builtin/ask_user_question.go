@@ -88,11 +88,18 @@ func (t *AskUserQuestionTool) Execute(ctx context.Context, params map[string]int
 	if err != nil {
 		return nil, err
 	}
-	answer, err := asker.Ask(ctx, tool.Question{
-		Question: question,
-		Options:  options,
-		Timeout:  timeout,
-	})
+	// 票 G：提问等待期间回合 deadline 暂停计时（官方 "the thread waits until
+	// you answer it"）——不传 timeout_seconds（不限时）时用户无论多久回答，
+	// 回合都不会被预算掐死；显式限时的超时与父取消不受影响。
+	tool.PauseTurnDeadline(ctx)
+	answer, err := func() (string, error) {
+		defer tool.ResumeTurnDeadline(ctx)
+		return asker.Ask(ctx, tool.Question{
+			Question: question,
+			Options:  options,
+			Timeout:  timeout,
+		})
+	}()
 	if errors.Is(err, tool.ErrQuestionTimeout) {
 		seconds := int(timeout / time.Second)
 		return &tool.ToolResult{

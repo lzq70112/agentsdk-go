@@ -184,7 +184,13 @@ func (t *runtimeToolExecutor) handlePlanModeTool(
 			res, err := denied(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(t.permMode, ExitPlanModeToolName)))
 			return true, res, err
 		}
-		approved, err := request()
+		// 票 G：plan 审批等待期间回合 deadline 暂停计时（与工具审批同款），
+		// 决议后恢复；父取消（手动停止）穿透暂停仍生效。
+		tool.PauseTurnDeadline(ctx)
+		approved, err := func() (bool, error) {
+			defer tool.ResumeTurnDeadline(ctx)
+			return request()
+		}()
 		switch {
 		case err != nil:
 			res, err := denied(fmt.Errorf("%w: plan approval failed: %v", ErrToolUseDenied, err))

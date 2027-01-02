@@ -686,7 +686,14 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 			}
 			return nil, false
 		}(); ok {
-			approved, err := request()
+			// 票 G：审批等待期间回合 deadline 暂停计时（官方 "the thread
+			// waits until you answer it"），决议/超时/取消退出后恢复；
+			// 父取消（手动停止）穿透暂停仍生效。
+			tool.PauseTurnDeadline(ctx)
+			approved, err := func() (bool, error) {
+				defer tool.ResumeTurnDeadline(ctx)
+				return request()
+			}()
 			switch {
 			case err != nil:
 				t.recordApprovalDenial()
