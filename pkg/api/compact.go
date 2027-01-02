@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/hooks"
 	"github.com/lzq70112/agentsdk-go/pkg/message"
@@ -49,6 +50,19 @@ const (
 	defaultSafetyBufferTokens      = 13000
 
 	defaultThrashingLimit = 3
+
+	// compactPreserveWindowMaxChars 是「原样保留」最近消息窗口的总量上限
+	// （票 compact-preserve-volume-guard，UTF-8 字节口径，与 token 估算的
+	// len/4 同源）：保留策略按条数不按体积时，巨型消息（2027-01-02 生产实证
+	// 单条 45 万字符）会把保留窗口撑回压缩前体量、压缩收益归零。取 32K：
+	// 与摘要目标量级相当（生产摘要 ~5K 字符），摘要+窗口合计 ~3.7 万字符，
+	// 落在票面「压缩后 <4 万量级」的验收带内；若按摘要输出预算 20000 tokens
+	// 折算 80K 字节则超出该验收带，故取固定 32K 而非配置化。
+	compactPreserveWindowMaxChars = 32768
+	// compactSummaryInputMaxChars 是摘要输入对单条消息正文的截断阈值：45 万
+	// 字符的巨型单条原样进摘要提示会直接爆掉摘要 LLM 请求。头 4K 字符 +
+	// 省略标记足以让九段摘要转述要点；完整原文由归档承载，截断不丢数据。
+	compactSummaryInputMaxChars = 4096
 )
 
 func (c CompactConfig) withDefaults() CompactConfig {
@@ -270,13 +284,7 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 		return false, nil
 	}
 
-	cut := len(snapshot) - preserve
-	for _, span := range toolTransactionSpans(snapshot) {
-		if span.start < cut && cut < span.end {
-			cut = span.start
-			break
-		}
-	}
+	cut := compactCutIndex(snapshot, preserve)
 	if cut <= 0 {
 		return false, nil
 	}
@@ -341,6 +349,70 @@ func toolTransactionSpans(msgs []message.Message) []toolTransactionSpan {
 		i = end - 1
 	}
 	return spans
+}
+
+// messageCharSize 估算单条消息参与上下文的正文字符量（UTF-8 字节口径）。计
+// Content、多模态文本块与 tool result：巨文不只是 45 万字符的 Content 粘贴
+// （生产实证），巨型工具输出同样会把保留窗口撑爆（其原文在 ToolCalls.Result
+// 而非 Content，漏计会让护栏对 tool result 形态失明）。Arguments 不计：非
+// string 字段且不构成本票防的巨型正文形态，多计会把普通带工具消息误挤出。
+func messageCharSize(msg message.Message) int {
+	n := len(msg.Content)
+	for _, b := range msg.ContentBlocks {
+		n += len(b.Text)
+	}
+	for _, tc := range msg.ToolCalls {
+		n += len(tc.Result)
+	}
+	return n
+}
+
+// compactCutIndex 计算压缩边界：snapshot[:cut] 折进摘要，snapshot[cut:] 原样
+// 保留。三条压缩路径（阈值/手动/反应式）必须共用本函数。两道约束按序生效：
+//  1. PreserveCount 条数窗口（保留最近 N 条），cut 落进工具事务 span 时回退到
+//     span 起点，绝不出孤儿 tool；
+//  2. 体积护栏（票 compact-preserve-volume-guard）：窗口按完整单位（独立单条
+//     或完整工具事务 span）从最新往旧累计正文字符量，累计首次超过
+//     compactPreserveWindowMaxChars 的单位连同更旧消息整体并入压缩区间——
+//     被挤出的消息走摘要+归档既有路径，不新造机制。单条巨消息（>64K 字符）
+//     不需要单独规则：窗口上限远小于该阈值，巨条必然被按单位累计挤出，既不
+//     原样保留、也不伪造截断消息污染上下文（完整原文在归档）。
+//
+// 挤出使 cut 变大（含 cut == len(snapshot) 的窗口清空形态）；cut <= 0 表示
+// 无可压缩区间，由调用方处理。
+func compactCutIndex(snapshot []message.Message, preserve int) int {
+	cut := len(snapshot) - preserve
+	spans := toolTransactionSpans(snapshot)
+	for _, span := range spans {
+		if span.start < cut && cut < span.end {
+			cut = span.start
+			break
+		}
+	}
+	if cut <= 0 {
+		return cut
+	}
+	total := 0
+	for i := len(snapshot) - 1; i >= cut; {
+		start, end := i, i+1
+		for _, span := range spans {
+			if i >= span.start && i < span.end {
+				start, end = span.start, span.end
+				break
+			}
+		}
+		for j := start; j < end; j++ {
+			total += messageCharSize(snapshot[j])
+		}
+		if total > compactPreserveWindowMaxChars {
+			if end > cut {
+				cut = end
+			}
+			break
+		}
+		i = start - 1
+	}
+	return cut
 }
 
 func stripToolIO(msgs []message.Message) []message.Message {
@@ -474,6 +546,21 @@ func compressMessages(ctx context.Context, mdl model.Model, msgs []message.Messa
 	return compressMessagesWithExtra(ctx, mdl, msgs, "")
 }
 
+// truncateForSummaryInput 把摘要输入的单条正文截为 compactSummaryInputMaxChars
+// 头部 + 省略标记。截断点回退到 UTF-8 rune 边界，保证产物仍是合法 UTF-8（中文
+// 粘贴是常态）。这是历史遗留巨型消息（票 A 修复前产生）仍能被正常压缩的关键：
+// 45 万字符原样进摘要请求会直接爆掉摘要 LLM 调用；完整原文只走归档。
+func truncateForSummaryInput(s string) string {
+	if len(s) <= compactSummaryInputMaxChars {
+		return s
+	}
+	cut := compactSummaryInputMaxChars
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("\n[...truncated, %d chars omitted; full text preserved in compact archive...]", len(s)-cut)
+}
+
 // compressMessagesWithExtra 是 compressMessages 的侧重指令变体（票 01）：
 // extra 非空时拼在摘要系统提示词尾部（focus / CLAUDE.md Compact Instructions
 // 的侧重指令段）；空串时与 compressMessages 逐字节一致。
@@ -482,6 +569,14 @@ func compressMessagesWithExtra(ctx context.Context, mdl model.Model, msgs []mess
 		return "", errors.New("api: compressMessages: model is nil")
 	}
 	base := convertMessages(msgs)
+	// 摘要输入侧耐受性：巨型单条正文截断为头部 + 省略标记，历史遗留巨消息
+	// 才能正常进摘要；历史本体与归档原文不受影响（base 是转换副本）。
+	for i := range base {
+		base[i].Content = truncateForSummaryInput(base[i].Content)
+		for j := range base[i].ContentBlocks {
+			base[i].ContentBlocks[j].Text = truncateForSummaryInput(base[i].ContentBlocks[j].Text)
+		}
+	}
 	user := model.Message{
 		Role:    "user",
 		Content: "Compress the above conversation into a short summary.",

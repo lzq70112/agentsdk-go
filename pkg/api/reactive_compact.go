@@ -68,13 +68,7 @@ func (c *compactor) reactiveCompact(ctx context.Context, hist *message.History, 
 		return false, nil
 	}
 
-	cut := len(snapshot) - preserve
-	for _, span := range toolTransactionSpans(snapshot) {
-		if span.start < cut && cut < span.end {
-			cut = span.start
-			break
-		}
-	}
+	cut := compactCutIndex(snapshot, preserve)
 	if cut <= 0 {
 		return false, nil
 	}

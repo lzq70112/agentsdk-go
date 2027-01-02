@@ -84,7 +84,10 @@ func TestCompactSummarizesSyntheticMessages(t *testing.T) {
 func TestCompactSummarizesRealUserMessages(t *testing.T) {
 	t.Parallel()
 
-	longUser := strings.Repeat("长", 5000)
+	// 3000 字节 < 摘要输入单条截断阈值（compactSummaryInputMaxChars）：
+	// 票 compact-preserve-volume-guard 只对超 4K 的巨型单条截断，此长度的
+	// 粘贴全文仍应原样进摘要输入（转述素材零损耗）。
+	longUser := strings.Repeat("长", 1000)
 	hist := message.NewHistory()
 	hist.Append(message.Message{Role: "user", Content: "u0"})
 	hist.Append(message.Message{Role: "assistant", ToolCalls: []message.ToolCall{{ID: "t1", Name: "bash", Arguments: map[string]any{"cmd": "one"}}}})
@@ -116,9 +119,10 @@ func TestCompactSummarizesRealUserMessages(t *testing.T) {
 			}
 		}
 	}
-	// 摘要输入必须包含 user 原文（含超长粘贴全文，转述素材不截断）。
+	// 摘要输入必须包含 user 原文（未超单条截断阈值的超长粘贴全文，转述素材
+	// 不截断；超阈值的巨消息由票 compact-preserve-volume-guard 截断、原文走归档）。
 	input := summaryInputText(stub)
-	if !strings.Contains(input, "u0") || !strings.Contains(input, strings.Repeat("长", 5000)) {
+	if !strings.Contains(input, "u0") || !strings.Contains(input, strings.Repeat("长", 1000)) {
 		t.Fatal("real user messages (full text) must feed the summary input")
 	}
 }

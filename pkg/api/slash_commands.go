@@ -89,13 +89,7 @@ func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.Hi
 		return false, 0, nil
 	}
 
-	cut := len(snapshot) - preserve
-	for _, span := range toolTransactionSpans(snapshot) {
-		if span.start < cut && cut < span.end {
-			cut = span.start
-			break
-		}
-	}
+	cut := compactCutIndex(snapshot, preserve)
 	if cut <= 0 {
 		return false, 0, nil
 	}
