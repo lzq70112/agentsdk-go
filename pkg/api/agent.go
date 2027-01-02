@@ -1104,6 +1104,12 @@ func (rt *Runtime) ReloadSkill(name string) error {
 	if err != nil {
 		return fmt.Errorf("api: reload skill %s: %w", name, err)
 	}
+	// 热重载路径同样对超大 SKILL.md 打 warn（与启动扫描 loadSkillDir 同款
+	// 文案）：LoadSingleSkill 单 error 返回不宜承载非致命告警，这里以纯日
+	// 志形态补齐缺口（票 skill-progressive-disclosure 回修③）。
+	if w := skills.OversizeSkillWarning(filepath.Join(skillDir, "SKILL.md")); w != "" {
+		runtimeLogger.warnf("skill loader warning: %v", w)
+	}
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()

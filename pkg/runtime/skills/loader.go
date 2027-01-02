@@ -266,6 +266,43 @@ func LoadSingleSkill(skillDir string, fsLayer *config.FS) (SkillRegistration, er
 
 var loadSkillDirFn = loadSkillDir
 
+// oversizeSkillWarnBytes 单个 SKILL.md 的告警阈值：超过即经 errs 通道产出
+// 拆分提示（调用方 New 以 warn 级别落日志）。渐进披露后正文只经 skill 工具
+// 按需加载，超大正文会一次性占满 tool result，拆分是唯一根治。
+const oversizeSkillWarnBytes = 64 << 10
+
+// oversizeSkillWarning 返回超大 SKILL.md 的告警文案（含路径与体积）；未
+// 超限或 stat 失败时返回空串，加载不受影响。
+func oversizeSkillWarning(path string, fsLayer *config.FS) string {
+	info, err := fsLayer.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	if info.Size() <= oversizeSkillWarnBytes {
+		return ""
+	}
+	return oversizeWarnMessage(path, info.Size())
+}
+
+// oversizeWarnMessage 统一告警文案（启动扫描与热重载两条路径同款）。
+func oversizeWarnMessage(path string, size int64) string {
+	return fmt.Sprintf("skills: %s is %d bytes (> %d); consider splitting this skill", path, size, oversizeSkillWarnBytes)
+}
+
+// OversizeSkillWarning 是 oversizeSkillWarning 的盘路径版（os.Stat），供
+// 热重载调用方（pkg/api ReloadSkill）以纯日志形态告警——LoadSingleSkill
+// 的单 error 返回不宜承载非致命告警。未超限或 stat 失败返回空串。
+func OversizeSkillWarning(path string) string {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	if info.Size() <= oversizeSkillWarnBytes {
+		return ""
+	}
+	return oversizeWarnMessage(path, info.Size())
+}
+
 func loadSkillDir(root string, fsLayer *config.FS) ([]SkillFile, []error) {
 	var (
 		results []SkillFile
@@ -313,6 +350,9 @@ func loadSkillDir(root string, fsLayer *config.FS) ([]SkillFile, []error) {
 		}
 
 		results = append(results, file)
+		if w := oversizeSkillWarning(path, fsLayer); w != "" {
+			errs = append(errs, errors.New(w))
+		}
 		return nil
 	}); walkErr != nil {
 		errs = append(errs, fmt.Errorf("skills: walk %s: %w", root, walkErr))
@@ -360,6 +400,9 @@ func loadEmbeddedSkillDir(projectRoot string, embed fs.FS) ([]SkillFile, []error
 			return nil
 		}
 		results = append(results, file)
+		if w := oversizeSkillWarning(fullPath, fsLayer); w != "" {
+			errs = append(errs, errors.New(w))
+		}
 		return nil
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("skills: walk %s: %w", embedRoot, err))

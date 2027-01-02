@@ -627,6 +627,8 @@ func (rt *Runtime) executeSkills(ctx context.Context, prompt string, activation 
 		return nil, prompt, nil
 	}
 	prefix := ""
+	injectBudget := skillInjectTotalLimit
+	activated := make([]string, 0, len(matches))
 	execs := make([]SkillExecution, 0, len(matches))
 	seen := map[string]struct{}{}
 	for _, match := range matches {
@@ -639,18 +641,27 @@ func (rt *Runtime) executeSkills(ctx context.Context, prompt string, activation 
 			continue
 		}
 		seen[name] = struct{}{}
+		activated = append(activated, name)
 		res, err := skill.Execute(ctx, activation)
 		execs = append(execs, SkillExecution{Definition: skill.Definition(), Result: res, Err: err})
 		if err != nil {
 			runtimeLogger.warnf("[api:executeSkills] skill=%s failed: %v", name, err)
 			return execs, "", err
 		}
-		if text, ok := skillOutputText(res.Output); ok {
-			prefix = combinePrompt(prefix, text)
+		if isSkillBodyOutput(res.Output) {
+			// 渐进披露（票 skill-progressive-disclosure）：SKILL.md 正文不进
+			// 预加载段，全文只经 skill 工具按需加载（tool result）。
+		} else if text, ok := skillOutputText(res.Output); ok {
+			var injected string
+			injected, injectBudget = clipSkillInjection(name, text, injectBudget)
+			prefix = combinePrompt(prefix, injected)
 		}
 		activation.Metadata = mergeMetadata(activation.Metadata, res.Metadata)
 		mergeTags(req, res.Metadata)
 		applyCommandMetadata(req, res.Metadata)
+	}
+	if len(activated) > 0 {
+		prefix = prependPrompt(prefix, skillActivationNotice(activated))
 	}
 	prompt = prependPrompt(prompt, prefix)
 	if len(activation.Metadata) > 0 {
@@ -821,4 +832,89 @@ func skillOutputText(output any) (string, bool) {
 		}
 	}
 	return anyToString(output)
+}
+
+const (
+	// skillInjectPerSkillLimit 单个 skill 非正文输出的注入字符（rune）上限，
+	// 超限截断并附告警行（票 skill-progressive-disclosure 兜底护栏）。SKILL.md
+	// 正文已不进预加载段，该上限只约束程序化 handler 的残留注入路径。
+	skillInjectPerSkillLimit = 8 << 10
+	// skillInjectTotalLimit 单回合 skill 注入总量硬上限（字节）：即使全部
+	// 输出超限，预加载段也不越过该预算（锚定生产案例 449,721 字符的 5%
+	// 红线 22,486 字符之下，留余量）。
+	skillInjectTotalLimit = 16 << 10
+	// skillTruncationMarkerReserve 截断告警行的预算预留（字节）：截断后文本
+	// 连同告警行不越过剩余预算。
+	skillTruncationMarkerReserve = 128
+)
+
+// skillActivationNotice 渲染本轮激活提示（渐进披露）：只带激活名单与按需
+// 加载指引。name+description 全量清单已由 system prompt 的
+// "# Available skills" 段承载（buildSkillsListing），此处不重复第二份清单。
+func skillActivationNotice(names []string) string {
+	return fmt.Sprintf("<skill-activation>\nAuto-activated skills this turn: %s. Full SKILL.md text is not preloaded; load it on demand with the skill tool ({\"command\":\"<name>\"}) before following the skill.\n</skill-activation>", strings.Join(names, ", "))
+}
+
+// isSkillBodyOutput 判定 handler 输出是否为 SKILL.md 正文形态（loader
+// loadSkillContent 产出的 body map）。该形态一律不进预加载段；程序化
+// handler 的其余输出保留注入，但受 clipSkillInjection 上限约束。
+func isSkillBodyOutput(output any) bool {
+	m, ok := output.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch m["body"].(type) {
+	case string, []byte:
+		return true
+	}
+	return false
+}
+
+// clipSkillInjection 施加单条与总量上限：返回注入文本与剩余预算。降级语义
+// 是截断而非弃置：单条超 8K rune 先截；rune 上限内仍超字节预算的（CJK 重度
+// 输出 rune 少而字节多）按字节再截到预算内——两者都附告警行。只有预算真耗
+// 尽（剩余连告警行都放不下）才整条弃置，只走日志不进 prompt。截断按 rune
+// 边界切（byte 切会把多字节字符切出无效 UTF-8）。
+func clipSkillInjection(name, text string, budget int) (string, int) {
+	drop := func() (string, int) {
+		runtimeLogger.warnf("[api:executeSkills] skill=%s output dropped: skill injection budget exhausted", name)
+		return "", budget
+	}
+	if budget <= 0 {
+		return drop()
+	}
+	usable := budget - skillTruncationMarkerReserve
+	limit := skillInjectPerSkillLimit
+	if usable < limit {
+		limit = usable
+	}
+	if limit <= 0 {
+		return drop()
+	}
+	truncated := false
+	if stringLen(text) > limit {
+		text = truncateRunes(text, limit)
+		truncated = true
+	}
+	if len(text) > usable {
+		text = truncateUTF8(text, usable)
+		truncated = true
+	}
+	if truncated {
+		text += fmt.Sprintf("\n[skill %s: output truncated at %d bytes]", name, len(text))
+	}
+	if len(text) > budget {
+		// 防御性兜底：截断后文本 ≤ usable + 预留 = budget，正常不会走到。
+		return drop()
+	}
+	return text, budget - len(text)
+}
+
+// truncateRunes rune 边界安全截断（按 rune 数）。
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
