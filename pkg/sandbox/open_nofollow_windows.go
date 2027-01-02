@@ -15,7 +15,9 @@ import (
 // 任一段命中 reparse point（junction/symlink/挂载点）即拒绝，不回退到路径级
 // open（票 02-a / GB-102 阶段 2 第一步，设计 §2.3）。OPEN_REPARSE_POINT 使
 // reparse 段以其本体被打开，随后 FSCTL_GET_REPARSE_POINT 判定——比
-// Lstat+ModeSymlink 更强，junction 盲区彻底消失。
+// Lstat+ModeSymlink 更强，junction 盲区彻底消失。CreateFile 成功后对**句柄
+// 本身**再发一次 FSCTL_GET_REPARSE_POINT（票 13）——把「校验对象」与「使用
+// 对象」绑定为同一句柄，关闭「复检→打开」之间的毫秒级 TOCTOU 中段窗口。
 // SECURITY_SQOS_PRESENT(SECURITY_ANONYMOUS) 抑制句柄上的命名管道 SQOS 欺骗。
 // Windows 无 openat-by-handle，下钻按「前缀路径逐段拼接 + 每段 CreateFile +
 // reparse 拒绝」等价实现；句柄以 os.NewFile 交付，调用方经句柄读写。
@@ -149,7 +151,33 @@ func openReparseHandle(path string, isDir, expectDir bool) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: createfile failed for %s: %w", path, err)
 	}
+	if err := checkNotReparseByHandle(h, path); err != nil {
+		windows.CloseHandle(h)
+		return nil, err
+	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+// checkNotReparseByHandle（票 13）对已获得的句柄发 FSCTL_GET_REPARSE_POINT：
+// 属性复检与 CreateFile 之间存在毫秒级 TOCTOU 残窗（路径可能在复检后被换成
+// symlink/junction），句柄到手后再验一次才能把「校验对象」与「使用对象」
+// 绑定为同一句柄。非 reparse → success；命中 reparse → 调用方关句柄拒绝。
+func checkNotReparseByHandle(h windows.Handle, path string) error {
+	// FSCTL_GET_REPARSE_POINT = CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42,
+	// METHOD_BUFFERED, FILE_ANY_ACCESS) = 0x000900A8。x/sys/windows 已提供常量。
+	var buf [windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE]byte
+	var bytesReturned uint32
+	err := windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT,
+		nil, 0, &buf[0], uint32(len(buf)), &bytesReturned, nil)
+	if err == nil {
+		return fmt.Errorf("sandbox: symlink rejected %s (handle reparse): %w", path, ErrSymlinkDetected)
+	}
+	// 非 reparse 点的普通文件/目录发该 FSCTL 报 NOT_A_REPARSE_POINT / ACCESS_DENIED，
+	// 均视为「确认无 reparse」放行；其余错误视为探测失败 fail-closed。
+	if errors.Is(err, windows.ERROR_NOT_A_REPARSE_POINT) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return nil
+	}
+	return fmt.Errorf("sandbox: handle reparse check failed for %s: %w", path, err)
 }
 
 // openResolvedCreateWindows 写侧实现（票 02-b，设计 §2.3.3）：逐段 reparse
@@ -205,6 +233,10 @@ func openResolvedCreateWindows(clean string, create bool) (*os.File, error) {
 		default:
 			return nil, fmt.Errorf("sandbox: createfile failed for %s: %w", current, err)
 		}
+	}
+	if err := checkNotReparseByHandle(h, current); err != nil {
+		windows.CloseHandle(h)
+		return nil, err
 	}
 	return os.NewFile(uintptr(h), current), nil
 }

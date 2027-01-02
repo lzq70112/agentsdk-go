@@ -217,8 +217,11 @@ func normalize(path string) string {
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return filepath.Clean(path)
+		abs = path
 	}
+	// 票 14：Windows 侧把 8.3 短名（PROGRA~1 形态）折叠为长名，保证
+	// allowlist 前缀比对对短名/长名等价；非 Windows 原样返回。
+	abs = expandShortNamesWindows(abs)
 	return filepath.Clean(abs)
 }
 
