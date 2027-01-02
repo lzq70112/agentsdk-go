@@ -89,8 +89,9 @@ func TestLoadFromFSDefaultsAutoActivationOff(t *testing.T) {
 	for _, reg := range regs {
 		byName[reg.Definition.Name] = reg
 	}
-	if !byName["implicit"].Definition.DisableAutoActivation {
-		t.Fatalf("implicit skill should default to auto-activation off")
+	// 票 T28/#76：默认对齐官方——未写时参与自动激活（false）。
+	if byName["implicit"].Definition.DisableAutoActivation {
+		t.Fatalf("implicit skill should default to auto-activation on (official semantics)")
 	}
 	if !byName["explicit-on"].Definition.DisableAutoActivation {
 		t.Fatalf("explicit true should keep auto-activation off")

@@ -18,6 +18,10 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 )
 
+// emptyUserPlaceholder 票 37 / #108：空 user 内容的统一填充字符（零宽空格），
+// 不污染输入语义；anthropic / openai / openai_responses 共用。
+const emptyUserPlaceholder = "\u200b"
+
 // AnthropicConfig wires a plain anthropic-sdk-go client into the Model interface.
 type AnthropicConfig struct {
 	APIKey      string
@@ -340,13 +344,29 @@ func (m *anthropicModel) doWithRetry(ctx context.Context, fn func(context.Contex
 	}
 }
 
+// isAnthropicStatusRetryable 票 19 / #100：与 openai.go isOpenAIStatusRetryable
+// 同口径——4xx 仅 408/429 瞬时错误可重试，400/401/403/404/422 等永久错误
+// 绝不重试；5xx 服务端瞬时故障可重试；其余状态码不重试。
+func isAnthropicStatusRetryable(statusCode int) bool {
+	switch {
+	case statusCode == http.StatusRequestTimeout, statusCode == http.StatusTooManyRequests:
+		return true
+	case statusCode >= 400 && statusCode < 500:
+		return false
+	case statusCode >= 500 && statusCode < 600:
+		return true
+	default:
+		return false
+	}
+}
+
 func isRetryable(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var apiErr *anthropicsdk.Error
 	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode != http.StatusUnauthorized
+		return isAnthropicStatusRetryable(apiErr.StatusCode)
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
@@ -356,7 +376,8 @@ func isRetryable(err error) bool {
 		//nolint:staticcheck // Temporary is deprecated but retained to treat non-timeout transient errors as retryable (tests rely on this behaviour).
 		return netErr.Temporary()
 	}
-	return true
+	// 票 19 / #100：未知错误保守不重试，与 openai 侧一致。
+	return false
 }
 
 func (m *anthropicModel) selectModel(override string) anthropicsdk.Model {
@@ -430,7 +451,7 @@ func convertMessages(msgs []Message, enableCache bool, defaults ...string) ([]an
 			} else {
 				text := msg.Content
 				if strings.TrimSpace(text) == "" {
-					text = "."
+					text = emptyUserPlaceholder
 				}
 				content = []anthropicsdk.ContentBlockParamUnion{
 					anthropicsdk.NewTextBlock(text),
@@ -447,7 +468,7 @@ func convertMessages(msgs []Message, enableCache bool, defaults ...string) ([]an
 		messageParams = append(messageParams, anthropicsdk.MessageParam{
 			Role: anthropicsdk.MessageParamRoleUser,
 			Content: []anthropicsdk.ContentBlockParamUnion{
-				anthropicsdk.NewTextBlock("."),
+				anthropicsdk.NewTextBlock(emptyUserPlaceholder),
 			},
 		})
 	}
@@ -505,7 +526,7 @@ func buildAssistantContent(msg Message) []anthropicsdk.ContentBlockParamUnion {
 		blocks = append(blocks, anthropicsdk.NewToolUseBlock(id, cloneValue(call.Arguments), name))
 	}
 	if len(blocks) == 0 {
-		blocks = append(blocks, anthropicsdk.NewTextBlock("."))
+		blocks = append(blocks, anthropicsdk.NewTextBlock(emptyUserPlaceholder))
 	}
 	return blocks
 }
@@ -543,7 +564,7 @@ func convertContentBlocks(blocks []ContentBlock) []anthropicsdk.ContentBlockPara
 		case ContentBlockText:
 			text := b.Text
 			if strings.TrimSpace(text) == "" {
-				text = "."
+				text = emptyUserPlaceholder
 			}
 			out = append(out, anthropicsdk.NewTextBlock(text))
 		case ContentBlockImage:
@@ -561,7 +582,7 @@ func convertContentBlocks(blocks []ContentBlock) []anthropicsdk.ContentBlockPara
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, anthropicsdk.NewTextBlock("."))
+		out = append(out, anthropicsdk.NewTextBlock(emptyUserPlaceholder))
 	}
 	return out
 }

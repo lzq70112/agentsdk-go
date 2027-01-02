@@ -469,18 +469,21 @@ func formatLineRanges(ranges []lineRange) string {
 	return strings.Join(parts, ", ")
 }
 
-// FileFingerprint 是写前置比对用的 stat 指纹。dev/ino 仅在非 Windows 平台
-// 有效（Windows 无 inode，等价文件以 size+mtime 区分）。
+// FileFingerprint 是写前置比对用的 stat 指纹。Windows 平台补 creation time
+// （fileid 因 FileInfo 调用面无路径不可得，见票 #32 笔记）；非 Windows 平台
+// dev/ino 为 stat.Dev/Ino。
 type FileFingerprint struct {
 	dev       uint64
 	ino       uint64
 	size      int64
 	mtimeNsec int64
+	ctimeNsec int64
 }
 
 func (f FileFingerprint) equal(other FileFingerprint) bool {
 	return f.dev == other.dev && f.ino == other.ino &&
-		f.size == other.size && f.mtimeNsec == other.mtimeNsec
+		f.size == other.size && f.mtimeNsec == other.mtimeNsec &&
+		f.ctimeNsec == other.ctimeNsec
 }
 
 // fingerprintOf 对现存文件取 stat 指纹。

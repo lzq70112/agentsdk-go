@@ -1118,8 +1118,40 @@ func (f mcpToolFilter) matches(set map[string]struct{}, names ...string) bool {
 		if _, ok := set[name]; ok {
 			return true
 		}
+		// 票 16 #42：官方 enabled/disabled 面支持 `mcp__server`（或裸 server
+		// 名）前缀语义——条目命中工具名的 server 段即整 server 匹配，禁用
+		// 整 server 无须逐工具列名。精确匹配优先级不变（先查精确再查前缀）。
+		for entry := range set {
+			if entry == "" || entry == name {
+				continue
+			}
+			if isMCPServerPrefixEntry(entry, name) {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+// isMCPServerPrefixEntry 判定过滤器条目 entry 是否是工具名 name 的 server 级
+// 前缀：支持 `mcp__server` 与裸 `server` 两种写法（官方 `mcp__server__*` 通配
+// 的等价形态——工具名本身即 `server__tool` / `mcp__server__tool`）。
+func isMCPServerPrefixEntry(entry, name string) bool {
+	entry = strings.TrimSuffix(entry, "__*")
+	if entry == "" || entry == name {
+		return false
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		// 全局登记形态 `mcp__server__tool`：条目同样带 `mcp__` 前缀时原样
+		// 比对；条目裸写时补齐前缀差再比对。
+		if strings.HasPrefix(entry, "mcp__") {
+			return strings.HasPrefix(name, entry+"__")
+		}
+		return strings.HasPrefix(name, "mcp__"+entry+"__")
+	}
+	// 本地 `server__tool` 形态：条目裸写（srv）或带 mcp__ 前缀（mcp__srv）
+	// 均剥齐后按 server 段比对。
+	return strings.HasPrefix(name, strings.TrimPrefix(entry, "mcp__")+"__")
 }
 
 func cloneMCPServerOptions(src MCPServerOptions) MCPServerOptions {
@@ -1152,6 +1184,11 @@ func applyMCPTransportOptions(transport mcp.Transport, opts MCPServerOptions) er
 
 	switch impl := transport.(type) {
 	case *mcp.CommandTransport:
+		// 票 25 / GAP #71：stdio 传输没有 HTTP 层，headers 无处注入——静默
+		// 忽略会让用户误以为鉴权已生效，改为显式报错提示迁移到 SSE/HTTP。
+		if len(opts.Headers) > 0 {
+			return errors.New("mcp stdio transport does not support headers; use SSE/HTTP transport for header injection")
+		}
 		if len(opts.Env) == 0 {
 			return nil
 		}
@@ -1321,10 +1358,10 @@ func convertMCPSchema(raw any) (*JSONSchema, error) {
 	if err := json.Unmarshal(data, &generic); err != nil {
 		return nil, err
 	}
-	// 只搬运本仓库 JSONSchema 子集认识的键；未识别键（anyOf/$ref/
-	// additionalProperties 等）静默丢弃会造成 LLM 端能力契约与校验端不一致，
-	// 记日志留痕（GA-S4-01）。
-	for _, k := range []string{"type", "properties", "required"} {
+	// 只搬运本仓库 JSONSchema 子集认识的键；未识别键（anyOf/$ref 等）静默
+	// 丢弃会造成 LLM 端能力契约与校验端不一致，记日志留痕（GA-S4-01）。
+	// additionalProperties 自票 16 #44 起进校验子集，不再属于丢弃键。
+	for _, k := range []string{"type", "properties", "required", "additionalProperties"} {
 		delete(generic, k)
 	}
 	for k := range generic {
@@ -1342,6 +1379,9 @@ func convertMCPSchema(raw any) (*JSONSchema, error) {
 				schema.Required = append(schema.Required, name)
 			}
 		}
+	}
+	if ap, ok := generic["additionalProperties"].(bool); ok {
+		schema.AdditionalProperties = &ap
 	}
 	return &schema, nil
 }
@@ -1472,11 +1512,15 @@ func (r *remoteTool) Execute(ctx context.Context, params map[string]interface{})
 	}, nil
 }
 
+// firstTextContent 提取响应中全部 text 段。票 25 / GAP #71：多段 Content
+// （分片长输出）必须拼接全部段（换行连接），只取首段会静默丢数据；非文本
+// 段跳过且不产空行。
 func firstTextContent(content []mcp.Content) string {
+	var parts []string
 	for _, part := range content {
 		if txt, ok := part.(*mcp.TextContent); ok {
-			return txt.Text
+			parts = append(parts, txt.Text)
 		}
 	}
-	return ""
+	return strings.Join(parts, "\n")
 }

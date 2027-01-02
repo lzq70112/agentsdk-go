@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -138,6 +139,14 @@ func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool,
 		return e.fillEmptyFile(path, info, newString, state)
 	}
 
+	// 票 #31：FF FE / FE FF 开头是 UTF-16 BOM。极端 UTF-16 内容（首字节非
+	// NUL）可绕过 readFile 的 NUL 嗅探进到这里， readFile 也可能在嗅探层就
+	// 拒掉；先读文件头显式检测，两条路径都给专门文案引导先转码。
+	if head, herr := readEditFileHead(path, 2); herr == nil && len(head) >= 2 &&
+		((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) {
+		return nil, fmt.Errorf("%s is a UTF-16 encoded file; convert the file to UTF-8 encoding before editing", displayPath(path, e.base.root))
+	}
+
 	content, err := e.base.readFile(path)
 	if err != nil {
 		return nil, err
@@ -150,10 +159,18 @@ func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool,
 		return nil, fmt.Errorf("%s is not valid UTF-8; convert the file to UTF-8 encoding before editing", displayPath(path, e.base.root))
 	}
 
-	// 匹配统一在 LF 归一形态上进行；new_string 同步归一，写回前按原文件风格恢复 CRLF。
-	working := normalizeLineEndings(content)
-	oldNorm := normalizeLineEndings(oldString)
-	newNorm := normalizeLineEndings(newString)
+	// 票 23 #67：混合换行文件改为按行精确匹配（CRLF/LF 逐行原样比较），
+	// 不再整体归一后按多数风格重写未替换行。仅当字节级匹配不到、且差异仅
+	// 来自换行风格时，才降级到 LF 归一形态匹配（含行号前缀/引号降级）；
+	// 降级写回仍沿用下方 detectCRLFStyle 恢复逻辑（归一路径）。
+	working := content
+	oldNorm := oldString
+	newNorm := newString
+	if len(matchRanges(content, oldString)) == 0 {
+		working = normalizeLineEndings(content)
+		oldNorm = normalizeLineEndings(oldString)
+		newNorm = normalizeLineEndings(newString)
+	}
 
 	strategy := matchExact
 	ranges := matchRanges(working, oldNorm)
@@ -211,7 +228,9 @@ func (e *EditTool) applyEdit(path, oldString, newString string, replaceAll bool,
 	} else {
 		updated, _ = replaceRanges(working, useRanges, func(string) string { return newNorm })
 	}
-	if detectCRLFStyle(content) {
+	// 票 23 #67：仅归一降级路径才整体恢复 CRLF；字节级精确路径的未替换行
+	// 保持原换行字节，不做整体重写。
+	if byteExact := len(matchRanges(content, oldString)) > 0; !byteExact && detectCRLFStyle(content) {
 		updated = strings.ReplaceAll(updated, "\n", "\r\n")
 	}
 
@@ -440,4 +459,20 @@ func coerceBool(value interface{}) (bool, error) {
 	default:
 		return false, fmt.Errorf("unsupported bool type %T", value)
 	}
+}
+
+// readEditFileHead 读文件前 n 字节（票 #31 UTF-16 BOM 检测），读失败由调用方
+// 忽略并回落既有错误链。
+func readEditFileHead(path string, n int) ([]byte, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(fh, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return buf[:read], nil
 }

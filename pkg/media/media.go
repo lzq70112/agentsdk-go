@@ -22,6 +22,9 @@ import (
 const (
 	MaxEdge  = 1568
 	MaxBytes = 3750 * 1024
+	// MaxInputBytes 是票 40 #115 的最大输入字节数防护：超限直接拒绝，不做
+	// 解码（超大图解码本身的内存峰值不可控）。
+	MaxInputBytes = 64 * 1024 * 1024
 )
 
 // jpegQualitySteps 是超限图片的 JPEG 质量阶梯（依次降低直到体积达标）。
@@ -47,6 +50,10 @@ func Sniff(data []byte) (mediaType string, ok bool) {
 // 库无编码器，统一转 JPEG，gif 动图只保留首帧）；仍超限时走 JPEG 质量阶梯
 // 85→70→55→40，阶梯用尽返回最后一档。
 func Process(data []byte) (ProcessedImage, error) {
+	// 票 40 #115：输入字节防护——超大输入直接拒绝，解码内存峰值不可控。
+	if len(data) > MaxInputBytes {
+		return ProcessedImage{}, fmt.Errorf("media: 输入图片过大 (%d 字节 > 上限 %d 字节)，拒绝处理", len(data), MaxInputBytes)
+	}
 	mediaType, ok := Sniff(data)
 	if !ok {
 		return ProcessedImage{}, fmt.Errorf("media: 不是图片数据 (%s)", mediaType)
@@ -85,9 +92,12 @@ func Process(data []byte) (ProcessedImage, error) {
 			return ProcessedImage{Data: encoded, MediaType: "image/jpeg", Width: ob.Dx(), Height: ob.Dy()}, nil
 		}
 	}
-	// 阶梯用尽：返回最后一档的编码结果（循环里已编码过，不重复编码）
+	// 票 40 #115：阶梯用尽仍超限——返回明确错误（含尺寸信息），不再静默
+	// 返回超标图片。
 	ob := out.Bounds()
-	return ProcessedImage{Data: encoded, MediaType: "image/jpeg", Width: ob.Dx(), Height: ob.Dy()}, nil
+	return ProcessedImage{}, fmt.Errorf(
+		"media: 质量阶梯用尽仍超限 (编码后 %d 字节 > 上限 %d 字节, 尺寸 %dx%d, 原始 %d 字节)",
+		len(encoded), MaxBytes, ob.Dx(), ob.Dy(), len(data))
 }
 
 // resizeImage 把图片等比缩放到长边 maxEdge 内（只缩不放）。

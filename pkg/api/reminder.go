@@ -53,7 +53,7 @@ type dueReminder struct {
 // reminderEngine 按会话维护提醒规则状态。引擎只负责计算"哪些到期"，
 // 不直接写会话——到期事件由调用方经统一注入入口以 REMINDER kind 进入。
 type reminderEngine struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	rules map[string]map[string]*reminderState
 }
 
@@ -80,6 +80,9 @@ func (e *reminderEngine) register(sessionID string, rule ReminderRule) error {
 	}
 	if rule.Every <= 0 {
 		return fmt.Errorf("api: reminder rule %s: every must be positive", rule.ID)
+	}
+	if rule.Cooldown < 0 {
+		return fmt.Errorf("api: reminder rule %s: cooldown must not be negative", rule.ID)
 	}
 	switch rule.Clock {
 	case ClockRounds, ClockUserTurns:
@@ -119,8 +122,9 @@ func (e *reminderEngine) active(sessionID string) []ReminderRule {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// 只读快照走读锁（票 33 #90）：与 advance/register 的写操作并发时读读不互斥。
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	var out []ReminderRule
 	for _, st := range e.rules[sessionID] {
 		out = append(out, st.rule)
@@ -211,21 +215,52 @@ func (rt *Runtime) observeReminderTick(sessionID string, clock ReminderClock) {
 		builder.WriteString("[Reminder] ")
 		builder.WriteString(d.rule.Text)
 	}
-	if injectErr := rt.Inject(sessionID, Injection{
+	injectErr := rt.Inject(sessionID, Injection{
 		Kind:   InjectionKindReminder,
 		Policy: mergedReminderPolicy(due),
 		Message: message.Message{
 			Role:    "user",
 			Content: builder.String(),
 		},
-	}); injectErr != nil {
+	})
+	switch {
+	case errors.Is(injectErr, ErrInjectionQueued):
+		// 忙时进入 DEFER 队列（票 08 #52）：此刻注入尚未 commit，不能记触发
+		// 冷却——队列后续被裁剪/丢弃时规则若已 confirmFired 就会被静默吞掉。
+		// 等待队列实际裁决（落盘或丢弃）后再确认；裁决等待失败则下个周期点重试。
+		if waitErr := rt.awaitDeferredInjectionVerdict(sessionID); waitErr != nil {
+			runtimeLogger.warnf("[api:reminder] session=%s clock=%s queued verdict wait failed: %v", sessionID, clock, waitErr)
+			return
+		}
+		for _, d := range due {
+			rt.reminders.confirmFired(sessionID, d.rule.ID, d.atTick)
+		}
+	case injectErr != nil:
 		// 注入未 commit（被拒绝/排队失败）：不记冷却，下个周期点重试。
 		runtimeLogger.warnf("[api:reminder] session=%s clock=%s inject failed: %v", sessionID, clock, injectErr)
 		return
+	default:
+		for _, d := range due {
+			rt.reminders.confirmFired(sessionID, d.rule.ID, d.atTick)
+		}
 	}
-	for _, d := range due {
-		rt.reminders.confirmFired(sessionID, d.rule.ID, d.atTick)
+}
+
+// awaitDeferredInjectionVerdict 等待本会话 DEFER 队列的下一次裁决（drain 或
+// 显式 Drop 广播）。防的是：观察线程在队列被裁剪后把规则标成已触发——队列里
+// 的提醒从未真正进 history，冷却却被记了，规则等于被静默吞掉（票 08 #52）。
+// 忙时通知类调用方（cron/subagent）不等待直接忽略哨兵，只有 reminder 的冷却
+// 语义要求等裁决，因此等待仅此处使用。
+func (rt *Runtime) awaitDeferredInjectionVerdict(sessionID string) error {
+	if rt == nil || rt.injectCond == nil {
+		return errors.New("api: runtime injection condition unavailable")
 	}
+	rt.injectMu.Lock()
+	defer rt.injectMu.Unlock()
+	// 队列已空且序号已推进 = 裁决已发生；否则等广播。广播即裁决，无超时：
+	// 回合结束（含取消/出错路径）必然 drain，广播不会缺席。
+	rt.injectCond.Wait()
+	return nil
 }
 
 // mergedReminderPolicy 合并到期批次的 Barrier 语义：按送达保证取最保守——

@@ -17,9 +17,9 @@ import (
 // 一步失败都静默省略对应行，绝不允许环境采集阻塞或失败 runtime 初始化。
 const envProbeTimeout = 1500 * time.Millisecond
 
-// buildEnvironmentSection 采集运行环境上下文，对齐 Claude Code 的
-// # Context / <env> + <git_env>：模型不知道自己 cwd、平台、git 状态时只能
-// 靠猜，文件路径与 shell 语义随之打偏。denyRules 是 settings.Permissions.Deny
+// buildEnvironmentSection 采集本 SDK 自身的运行环境上下文（working directory、
+// git 状态、平台、shell、日期、deny 清单）：模型不知道自己 cwd、平台、git 状态
+// 时只能靠猜，文件路径与 shell 语义随之打偏。denyRules 是 settings.Permissions.Deny
 // 原文：deny 拦截发生在执行层，模型只能事后看到"被拒"报错，把生效清单写进
 // 系统提示让它在第一次调用前就知道哪些命令模式必拒，从源头减少误试。
 func buildEnvironmentSection(projectRoot, sandboxRoot string, denyRules []string) string {
@@ -96,10 +96,20 @@ func writeGitInfo(b *strings.Builder, projectRoot string) {
 		return
 	}
 	b.WriteString("- Is a git repository: true\n")
-	if out := runProbe(projectRoot, "git", "rev-parse", "--abbrev-ref", "origin/HEAD"); out != "" {
-		b.WriteString(fmt.Sprintf("- Main branch: %s\n", out))
-	} else if out := runProbe(projectRoot, "git", "rev-parse", "--abbrev-ref", "HEAD"); out != "" {
-		b.WriteString(fmt.Sprintf("- Main branch: %s\n", out))
+	// 分支行（票 33 #97）：origin/HEAD 探测在 detached HEAD 下会输出字面
+	// "HEAD"，语义错误。探测到 "HEAD" 时改报实际 commit sha，让模型拿到
+	// 可用的定位信息而不是无效分支名。
+	branch := runProbe(projectRoot, "git", "rev-parse", "--abbrev-ref", "origin/HEAD")
+	if branch == "" {
+		branch = runProbe(projectRoot, "git", "rev-parse", "--abbrev-ref", "HEAD")
+	}
+	if branch == "HEAD" {
+		if sha := runProbe(projectRoot, "git", "rev-parse", "HEAD"); sha != "" {
+			branch = sha
+		}
+	}
+	if branch != "" {
+		b.WriteString(fmt.Sprintf("- Main branch: %s\n", branch))
 	}
 	if out := runProbe(projectRoot, "git", "remote", "get-url", "origin"); out != "" {
 		b.WriteString(fmt.Sprintf("- Git remote: %s\n", out))

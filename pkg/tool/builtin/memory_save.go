@@ -45,11 +45,11 @@ var memorySaveSchema = &tool.JSONSchema{
 	Properties: map[string]interface{}{
 		"name": map[string]interface{}{
 			"type":        "string",
-			"description": "Short topic name; becomes the filename (sanitized to letters, digits and hyphens).",
+			"description": "Short topic name; becomes the filename (sanitized to letters, digits and hyphens). Truncated to at most 80 characters if longer.",
 		},
 		"description": map[string]interface{}{
 			"type":        "string",
-			"description": "One-line recall key, specific enough to match future tasks.",
+			"description": "One-line recall key, specific enough to match future tasks. Truncated to at most 200 characters if longer.",
 		},
 		"content": map[string]interface{}{
 			"type":        "string",
@@ -106,8 +106,8 @@ func (t *MemorySaveTool) Execute(ctx context.Context, params map[string]interfac
 	if name == "" {
 		return nil, errors.New("memory save: name must contain at least one letter or digit")
 	}
-	if len(name) > memorySaveMaxName {
-		name = name[:memorySaveMaxName]
+	if len([]rune(name)) > memorySaveMaxName {
+		name = truncateRunes(name, memorySaveMaxName)
 	}
 	memoryType := strings.ToLower(strings.TrimSpace(stringParam(params, "type")))
 	if memoryType == "" {
@@ -122,8 +122,8 @@ func (t *MemorySaveTool) Execute(ctx context.Context, params map[string]interfac
 	if description == "" {
 		return nil, errors.New("memory save: description is required")
 	}
-	if len(description) > memorySaveMaxDescription {
-		description = description[:memorySaveMaxDescription]
+	if len([]rune(description)) > memorySaveMaxDescription {
+		description = truncateRunes(description, memorySaveMaxDescription)
 	}
 	content := stringParam(params, "content")
 	if strings.TrimSpace(content) == "" {
@@ -194,6 +194,16 @@ func sanitizeMemorySlug(raw string) string {
 		slug = strings.ReplaceAll(slug, "--", "-")
 	}
 	return strings.Trim(slug, "-")
+}
+
+// truncateRunes 按字符（rune）数截断到 max，保证不切断半个 rune、截断结果
+// 仍是合法 UTF-8（票 24 #70：此前按字节截断会把中文切成残缺字节）。
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
 }
 
 func stringParam(params map[string]interface{}, key string) string {

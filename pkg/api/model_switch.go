@@ -157,11 +157,18 @@ func (rt *Runtime) emitTurnEntryHooks(ctx context.Context, adapter *runtimeHookA
 			Metadata: map[string]any{metadataTimestamp: time.Now().UnixMilli(), metadataSynthetic: true},
 		})
 	}
+	// 票 06 #6：setupEmitted 的读写全走锁，防并发 Run 时 map 并发写 fatal。
+	// hook 发布在锁外执行，不拖长临界区。
+	rt.setupEmittedMu.Lock()
 	if rt.setupEmitted == nil {
 		rt.setupEmitted = map[string]bool{}
 	}
-	if sessionID != "" && !rt.setupEmitted[sessionID] {
+	firstForSession := sessionID != "" && !rt.setupEmitted[sessionID]
+	if firstForSession {
 		rt.setupEmitted[sessionID] = true
+	}
+	rt.setupEmittedMu.Unlock()
+	if firstForSession {
 		if err := adapter.publish(hooks.Event{Type: hooks.Setup, Payload: hooks.SetupPayload{
 			Source: "startup",
 		}}); err != nil {

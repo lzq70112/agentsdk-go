@@ -775,7 +775,10 @@ func (s *stubMCPServer) serve(in <-chan jsonrpc.Message, out chan<- jsonrpc.Mess
 	for {
 		select {
 		case <-closed:
-			close(out)
+			// 票 25 / GAP #95：退出路径不 close(out)——notifyBeforeList 的
+			// 通知 goroutine 仍持有 out 引用，close 后 send 触发
+			// send-on-closed-channel 竞争（-race 下 flaky）。outgoing 缓冲
+			// 16，不 close 由 GC 回收，读端走 closed/cancel 路径。
 			return
 		case msg := <-in:
 			req, ok := msg.(*jsonrpc.Request)

@@ -504,6 +504,47 @@ func cloneSettings(src *Settings) *Settings {
 	// 方案 B 迁移新键深拷贝（票 T1）。
 	out.BuiltinToolsWhitelist = mergeStringSlices(nil, src.BuiltinToolsWhitelist)
 	out.UnknownKeys = mergeStringSlices(nil, src.UnknownKeys)
+	// 票 35 #118：残余指针族字段深拷贝——out := *src 浅拷贝会让上面清单外
+	// 的 *bool/*int 字段在副本与源间共享底值，副本写穿源值。逐一补齐。
+	if src.RespectGitignore != nil {
+		out.RespectGitignore = cloneBoolPtr(src.RespectGitignore)
+	}
+	if src.CleanupPeriodDays != nil {
+		out.CleanupPeriodDays = intPtr(*src.CleanupPeriodDays)
+	}
+	if src.GoalMaxTurns != nil {
+		out.GoalMaxTurns = intPtr(*src.GoalMaxTurns)
+	}
+	if src.CheckpointStore != nil {
+		out.CheckpointStore = cloneBoolPtr(src.CheckpointStore)
+	}
+	if src.MemoryDreaming != nil {
+		out.MemoryDreaming = cloneBoolPtr(src.MemoryDreaming)
+	}
+	if src.MemoryDreamHours != nil {
+		out.MemoryDreamHours = intPtr(*src.MemoryDreamHours)
+	}
+	if src.ResourceVersionKeep != nil {
+		out.ResourceVersionKeep = intPtr(*src.ResourceVersionKeep)
+	}
+	if src.Vision != nil {
+		out.Vision = cloneBoolPtr(src.Vision)
+	}
+	if src.MaxSessions != nil {
+		out.MaxSessions = intPtr(*src.MaxSessions)
+	}
+	if src.MaxIterations != nil {
+		out.MaxIterations = intPtr(*src.MaxIterations)
+	}
+	if src.TokenLimit != nil {
+		out.TokenLimit = intPtr(*src.TokenLimit)
+	}
+	if src.MaxToolOutputSize != nil {
+		out.MaxToolOutputSize = intPtr(*src.MaxToolOutputSize)
+	}
+	if src.ToolConcurrency != nil {
+		out.ToolConcurrency = intPtr(*src.ToolConcurrency)
+	}
 	return &out
 }
 

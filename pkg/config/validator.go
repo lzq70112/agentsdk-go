@@ -248,6 +248,11 @@ func validateToolPattern(pattern string) error {
 	return nil
 }
 
+// validateHooksConfig 校验 hooks 配置。校验范围注记（票 36 #120）：本函数
+// 只校验官方 7 事件面（PreToolUse/PostToolUse/SessionStart/SessionEnd/
+// SubagentStart/SubagentStop/Stop）；票 05/12 扩展的中间层事件
+// （PreCompact、Notification、Setup 等见 HooksConfig 其余字段）不在此校验、
+// 原样透传——最小实现不改透传行为，此处仅显式声明范围，防止被误读为全覆盖。
 func validateHooksConfig(h *HooksConfig) []error {
 	if h == nil {
 		return nil

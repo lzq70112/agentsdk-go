@@ -122,8 +122,11 @@ type subagentTool struct {
 	// 子会话缓存：subSessions 按子会话标识索引已成功完成的子会话历史快照，
 	// 供主 agent 携带标识追问时在子会话自身上下文续跑（不读主历史、
 	// 不读文件存储）。缓存生命周期与主 Runtime 绑定，Close 时整体清理。
-	subMu       sync.Mutex
-	subSessions map[string]*subSessionEntry
+	subMu        sync.Mutex
+	subSessions  map[string]*subSessionEntry
+	// subSessionOrder 记录写入序（FIFO），淘汰最旧条目用（GAP #78：字典序
+	// 淘汰与注释不符）。同 id 重复写入不追加（视为刷新，仍在原位）。
+	subSessionOrder []string
 }
 
 // subSessionEntry 是一个可追问子会话的内存缓存条目。
@@ -824,6 +827,9 @@ func (t *subagentTool) storeSubSession(subSessionID string, agentType AgentType,
 	if t.subSessions == nil {
 		t.subSessions = make(map[string]*subSessionEntry)
 	}
+	if _, exists := t.subSessions[subSessionID]; !exists {
+		t.subSessionOrder = append(t.subSessionOrder, subSessionID)
+	}
 	t.subSessions[subSessionID] = &subSessionEntry{
 		History:   history,
 		AgentType: agentType,
@@ -832,20 +838,23 @@ func (t *subagentTool) storeSubSession(subSessionID string, agentType AgentType,
 	t.evictSubSessionsLocked()
 }
 
-// evictSubSessionsLocked 按写入序淘汰最旧条目至上限以内（调用方持有 subMu）。
+// evictSubSessionsLocked 按写入序（FIFO）淘汰最旧条目至上限以内（调用方持有
+// subMu）。GAP #78 修复：此前按 id 字典序淘汰，与注释声明不符；现依
+// subSessionOrder 从队首出队，字典序大的先写入者同样先被淘汰。
 func (t *subagentTool) evictSubSessionsLocked() {
 	limit := subSessionCacheLimit(t.opts)
-	for len(t.subSessions) > limit {
-		oldest := ""
-		for id := range t.subSessions {
-			if oldest == "" || id < oldest {
-				oldest = id
-			}
-		}
-		if oldest == "" {
-			return
-		}
+	for len(t.subSessions) > limit && len(t.subSessionOrder) > 0 {
+		oldest := t.subSessionOrder[0]
+		t.subSessionOrder = t.subSessionOrder[1:]
 		delete(t.subSessions, oldest)
+	}
+	// 队列与 map 失配的自愈（forget/clear 已同步维护，正常不会走到）。
+	for i := 0; i < len(t.subSessionOrder); {
+		if _, ok := t.subSessions[t.subSessionOrder[i]]; !ok {
+			t.subSessionOrder = append(t.subSessionOrder[:i], t.subSessionOrder[i+1:]...)
+			continue
+		}
+		i++
 	}
 }
 
@@ -858,6 +867,7 @@ func (t *subagentTool) clearSubSessions() {
 	t.subMu.Lock()
 	defer t.subMu.Unlock()
 	t.subSessions = nil
+	t.subSessionOrder = nil
 }
 
 // forgetSubSession 删除单个子会话缓存，供 SDK 使用者显式清理。
@@ -871,5 +881,11 @@ func (t *subagentTool) forgetSubSession(subSessionID string) bool {
 		return false
 	}
 	delete(t.subSessions, subSessionID)
+	for i, id := range t.subSessionOrder {
+		if id == subSessionID {
+			t.subSessionOrder = append(t.subSessionOrder[:i], t.subSessionOrder[i+1:]...)
+			break
+		}
+	}
 	return true
 }

@@ -25,7 +25,11 @@ func newHookExecutor(opts Options, settings *config.Settings, subagent *subagent
 	if opts.Model != nil {
 		mdl := opts.Model
 		execOpts = append(execOpts, hooks.WithPromptRunner(func(ctx context.Context, hookPrompt, eventPayloadJSON, modelHint string) (string, error) {
+			// 票 07 #24：hookDef.Model（settings hook 配置的模型提示）经
+			// PromptRunner 的 modelHint 传入，落到请求 Model 字段——模型层
+			// 据此选档（此前断在闭包未消费）。
 			req := model.Request{
+				Model:    modelHint,
 				Messages: []model.Message{{
 					Role:    "user",
 					Content: hookPrompt + "\n\nEvent payload (JSON):\n" + eventPayloadJSON +
@@ -86,6 +90,9 @@ func buildSettingsHooks(settings *config.Settings, projectRoot string) []hooks.S
 			normalizedMatcher := normalizeToolSelectorPattern(entry.Matcher)
 			sel, err := hooks.NewSelector(normalizedMatcher, "")
 			if err != nil {
+				// 票 07 #24：非法 matcher 不再静默丢弃——整条 entry（含其下
+				// 全部 hook 定义）都不会注册，必须可诊断。
+				runtimeLogger.warnf("settings hook %q matcher %q invalid, entry dropped: %v", event, entry.Matcher, err)
 				continue
 			}
 			for _, hookDef := range entry.Hooks {

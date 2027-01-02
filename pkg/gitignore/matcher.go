@@ -21,6 +21,11 @@ type pattern struct {
 	negate   bool
 	dirOnly  bool
 	baseName bool // true if pattern contains no slash (matches any directory level)
+	// 票 38 / #104：pattern 来源 .gitignore 的作用域与深度——scope 为来源
+	// 目录相对 root 的斜杠路径（根为 ""），depth 为其路径段数。匹配时
+	// 「最深 .gitignore 优先」（depth 降序、同级按声明序取最后命中）。
+	scope string
+	depth int
 }
 
 // NewMatcher creates a Matcher by loading all .gitignore files from root up to
@@ -80,6 +85,13 @@ func (m *Matcher) loadGitignore(absDir, relDir string) error {
 		line := scanner.Text()
 		p, ok := parseLine(line, relDir)
 		if ok {
+			// 票 38 / #104：记录来源 .gitignore 的作用域与深度。
+			relSlash := filepath.ToSlash(filepath.Clean("/" + relDir))
+			p.scope = strings.TrimPrefix(relSlash, "/")
+			p.depth = 0
+			if p.scope != "" {
+				p.depth = strings.Count(p.scope, "/") + 1
+			}
 			m.patterns = append(m.patterns, p)
 		}
 	}
@@ -89,10 +101,17 @@ func (m *Matcher) loadGitignore(absDir, relDir string) error {
 // parseLine parses a single gitignore line and returns a pattern.
 // relDir is prepended to relative patterns from nested .gitignore files.
 func parseLine(line, relDir string) (pattern, bool) {
-	// Trim trailing spaces (unless escaped)
-	line = strings.TrimRight(line, " \t")
+	// 票 19 / #99：反斜杠转义解包（对齐 git 官方语义）——`\#` `\!` 行首
+	// 转义、行尾 `\ `（转义空格不被 Trim 吞）。`\#`/`\!` 先替换为占位符，
+	// 避免解包后被注释/取反判断误伤，解析完再还原。
+	line = unescapeGitignore(line)
 	if line == "" {
 		return pattern{}, false
+	}
+	if strings.HasPrefix(line, `\#`) {
+		line = "\x00" + line[2:]
+	} else if strings.HasPrefix(line, `\!`) {
+		line = "\x01" + line[2:]
 	}
 
 	// Comment lines
@@ -113,6 +132,11 @@ func parseLine(line, relDir string) (pattern, bool) {
 		p.dirOnly = true
 		line = strings.TrimSuffix(line, "/")
 	}
+	// 票 19 / #99：占位符还原为字面 `#` / `!`（在路径分隔处理之后，避免
+	// 还原字符被误判）。还原后含 `/` 才走锚定分支的口径不变（首字符转义
+	// 场景 pattern 本身极少含路径分隔符）。
+	line = strings.ReplaceAll(line, "\x00", "#")
+	line = strings.ReplaceAll(line, "\x01", "!")
 
 	// If pattern doesn't contain a slash (or only trailing slash removed),
 	// it matches at any directory level
@@ -121,14 +145,41 @@ func parseLine(line, relDir string) (pattern, bool) {
 	} else {
 		// Leading slash anchors to root
 		line = strings.TrimPrefix(line, "/")
-		// Prepend relDir for nested .gitignore patterns
-		if relDir != "" && !strings.HasPrefix(line, relDir) {
-			line = filepath.Join(relDir, line)
+		// 票 38 / #103：嵌套 .gitignore 作用域判定必须路径段感知，
+		// strings.HasPrefix 会把 "a" 前缀误命中 "foobar/bar"。改为按
+		// 分隔符分段比较：仅当 line 以 relDir+"/" 开头（段级前缀）时
+		// 视为已含作用域，否则统一 Join 前缀。
+		if relDir != "" {
+			relDirSlash := filepath.ToSlash(relDir) + "/"
+			if !strings.HasPrefix(line, relDirSlash) {
+				line = filepath.ToSlash(filepath.Join(relDir, line))
+			}
 		}
 	}
 
+	// `\ ` 转义空格先还原为字面空格再归一斜杠，避免 `\ ` 被 ToSlash 变 `/ `。
+	line = strings.ReplaceAll(line, "\\ ", " ")
 	p.pattern = filepath.ToSlash(line)
 	return p, true
+}
+
+// unescapeGitignore 票 19 / #99：行尾未转义空格/Tab 修剪（被 `\ ` 转义的
+// 尾空格保留），并处理行首转义前的公共修剪。
+func unescapeGitignore(line string) string {
+	// 行尾修剪：从末尾向前，遇 `\ ` / `\t`（反斜杠紧邻）停止修剪。
+	end := len(line)
+	for end > 0 {
+		c := line[end-1]
+		if c != ' ' && c != '\t' {
+			break
+		}
+		if end >= 2 && line[end-2] == '\\' {
+			break
+		}
+		end--
+	}
+	line = line[:end]
+	return line
 }
 
 // Match checks if a path should be ignored.
@@ -174,6 +225,15 @@ func matchPattern(p pattern, relPath string, isDir bool) bool {
 	target := relPath
 	patternStr := p.pattern
 
+	// 票 38 / #103：作用域守卫——嵌套 .gitignore 的规则只作用于其来源
+	// 目录子树。裸名（baseName）pattern 尤其会跨目录误命中，须先按路径
+	// 段判断 target 是否位于 scope 内。
+	if p.scope != "" {
+		if !pathHasScopePrefix(target, p.scope) {
+			return false
+		}
+	}
+
 	// For baseName patterns, match against any path component
 	if p.baseName {
 		// Try matching against the full path first
@@ -187,6 +247,18 @@ func matchPattern(p pattern, relPath string, isDir bool) bool {
 
 	// For patterns with path separators, match the full relative path
 	return matchGlob(patternStr, target) || matchGlobPrefix(patternStr, target)
+}
+
+// pathHasScopePrefix 票 38 / #103：路径段感知判断 target 是否位于 scope
+// 子树内（scope 为 "" 表示根，恒真）。逐段比较，"a" 不误命中 "ab/"。
+func pathHasScopePrefix(target, scope string) bool {
+	if scope == "" {
+		return true
+	}
+	if target == scope {
+		return true
+	}
+	return strings.HasPrefix(target, scope+"/")
 }
 
 // matchGlob performs glob-style matching with ** support.

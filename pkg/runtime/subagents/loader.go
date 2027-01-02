@@ -101,7 +101,7 @@ func LoadFromFS(opts LoaderOptions) ([]SubagentRegistration, []error) {
 		def := Definition{
 			Name:         file.Metadata.Name,
 			Description:  file.Metadata.Description,
-			BaseContext:  Context{ToolWhitelist: whitelist, Model: model, Metadata: meta},
+			BaseContext:  buildBaseContext(whitelist, model, meta, file.Metadata.PermissionMode),
 			DefaultModel: model,
 		}
 
@@ -132,10 +132,22 @@ func LoadSingleSubagent(path string) (SubagentRegistration, error) {
 	def := Definition{
 		Name:         file.Metadata.Name,
 		Description:  file.Metadata.Description,
-		BaseContext:  Context{ToolWhitelist: whitelist, Model: model, Metadata: meta},
+		BaseContext:  buildBaseContext(whitelist, model, meta, file.Metadata.PermissionMode),
 		DefaultModel: model,
 	}
 	return SubagentRegistration{Definition: def, Handler: buildHandler(file, meta)}, nil
+}
+
+// buildBaseContext 组装 subagent 的运行上下文（票 T28/#77）：permissionMode
+// =ignore 置 IgnorePermissionMode 标记，供 Manager.Register 注册面消费——
+// ignore 型 agent 只登记不被派发。
+func buildBaseContext(whitelist []string, model string, meta map[string]any, permissionMode string) Context {
+	return Context{
+		ToolWhitelist:        whitelist,
+		Model:                model,
+		Metadata:             meta,
+		IgnorePermissionMode: strings.ToLower(strings.TrimSpace(permissionMode)) == "ignore",
+	}
 }
 
 func loadSubagentDir(root string, fsLayer *config.FS) (map[string]SubagentFile, []error) {

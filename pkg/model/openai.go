@@ -630,7 +630,7 @@ func convertMessagesToOpenAI(msgs []Message, defaults ...string) []openai.ChatCo
 			}
 			content := msg.Content
 			if strings.TrimSpace(content) == "" {
-				content = "\u200b"
+				content = emptyUserPlaceholder
 			}
 			otherMessages = append(otherMessages, openai.UserMessage(content))
 		}
@@ -643,7 +643,7 @@ func convertMessagesToOpenAI(msgs []Message, defaults ...string) []openai.ChatCo
 
 	result := append(systemMessages, otherMessages...)
 	if len(result) == 0 {
-		result = append(result, openai.UserMessage("\u200b"))
+		result = append(result, openai.UserMessage(emptyUserPlaceholder))
 		return result
 	}
 
@@ -651,7 +651,7 @@ func convertMessagesToOpenAI(msgs []Message, defaults ...string) []openai.ChatCo
 	// contain only system/assistant/tool messages. Ensure at least one user
 	// message is present.
 	if !hasUserMessage(result) {
-		result = append(result, openai.UserMessage("\u200b"))
+		result = append(result, openai.UserMessage(emptyUserPlaceholder))
 	}
 
 	return result
@@ -686,7 +686,7 @@ func buildOpenAIUserContentParts(msg Message) []openai.ChatCompletionContentPart
 		}
 	}
 	if len(parts) == 0 {
-		parts = append(parts, openai.TextContentPart("\u200b"))
+		parts = append(parts, openai.TextContentPart(emptyUserPlaceholder))
 	}
 	return parts
 }
@@ -721,7 +721,7 @@ func buildOpenAIAssistantMessage(msg Message) openai.ChatCompletionMessageParamU
 		if len(msg.ToolCalls) > 0 {
 			content = ""
 		} else {
-			content = "\u200b"
+			content = emptyUserPlaceholder
 		}
 	}
 	assistantParam.Content = openai.ChatCompletionAssistantMessageParamContentUnion{

@@ -163,11 +163,14 @@ func (t *runtimeToolExecutor) enforceSessionSandbox(call modelToolCallType) erro
 		if candidate == "" {
 			return nil
 		}
-		if err := t.sandboxPolicy.Validate(joinSandboxPath(t.root, candidate)); err == nil {
+		baselineErr := t.sandboxPolicy.Validate(joinSandboxPath(t.root, candidate))
+		if baselineErr == nil {
 			return nil // 基线放行
 		}
 		if err := g.fs.Validate(joinSandboxPath(t.root, candidate)); err != nil {
-			return fmt.Errorf("%w: denied by session sandbox policy (environment resource): path %q is outside the sandbox root and the session allowed paths", ErrToolUseDenied, candidate)
+			// 票 T31 #83：错误信息带上基线拒绝原因（wrap 原错误），宿主可诊断
+			// 是基线策略还是会话清单导致拒绝，而非只给笼统的「基线外」文案。
+			return fmt.Errorf("%w: denied by session sandbox policy (environment resource): path %q is outside the sandbox root and the session allowed paths (baseline: %v)", ErrToolUseDenied, candidate, baselineErr)
 		}
 	}
 	return nil

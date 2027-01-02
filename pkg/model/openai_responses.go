@@ -316,7 +316,7 @@ func (m *openaiResponsesModel) doWithRetry(ctx context.Context, fn func(context.
 func buildResponsesInput(msgs []Message) responses.ResponseNewParamsInputUnion {
 	if len(msgs) == 0 {
 		return responses.ResponseNewParamsInputUnion{
-			OfString: param.Opt[string]{Value: "."},
+			OfString: param.Opt[string]{Value: emptyUserPlaceholder},
 		}
 	}
 
@@ -329,31 +329,51 @@ func buildResponsesInput(msgs []Message) responses.ResponseNewParamsInputUnion {
 		}
 	}
 
-	// Build a combined prompt from all user messages
-	// The Responses API works best with simple string input
-	var sb strings.Builder
+	// 票 37 / #109：非多模态路径同样按结构化 items 回放历史——
+	// 压平单字符串会静默丢失 assistant 轮与 tool 轮。文本-only 的每条
+	// 消息映射为一条 EasyInputMessage（tool 轮按 responsesRoleForMessage
+	// 落为 user），轮次与角色完整保留。
+	items := buildResponsesTextOnlyInput(msgs)
+	if len(items) == 0 {
+		return responses.ResponseNewParamsInputUnion{
+			OfString: param.Opt[string]{Value: emptyUserPlaceholder},
+		}
+	}
+	return responses.ResponseNewParamsInputUnion{
+		OfInputItemList: items,
+	}
+}
+
+// buildResponsesTextOnlyInput 把非多模态消息映射为结构化 input items；
+// system/developer 轮交由 Instructions 参数处理（调用方口径），此处跳过。
+func buildResponsesTextOnlyInput(msgs []Message) responses.ResponseInputParam {
+	items := make(responses.ResponseInputParam, 0, len(msgs))
 	for _, msg := range msgs {
 		role := strings.ToLower(strings.TrimSpace(msg.Role))
-		if role == "system" {
-			// System messages are handled via Instructions parameter
+		if role == "system" || role == "developer" {
 			continue
 		}
-		if role == "user" {
-			if sb.Len() > 0 {
-				sb.WriteString("\n\n")
+		text := msg.TextContent()
+		if strings.TrimSpace(text) == "" {
+			if role != "assistant" || len(msg.ToolCalls) == 0 {
+				text = emptyUserPlaceholder
 			}
-			sb.WriteString(msg.Content)
 		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		items = append(items, responses.ResponseInputItemUnionParam{
+			OfMessage: &responses.EasyInputMessageParam{
+				Role: responsesRoleForMessage(msg.Role),
+				Content: responses.EasyInputMessageContentUnionParam{
+					OfInputItemContentList: responses.ResponseInputMessageContentListParam{
+						{OfInputText: &responses.ResponseInputTextParam{Text: text}},
+					},
+				},
+			},
+		})
 	}
-
-	content := sb.String()
-	if strings.TrimSpace(content) == "" {
-		content = "."
-	}
-
-	return responses.ResponseNewParamsInputUnion{
-		OfString: param.Opt[string]{Value: content},
-	}
+	return items
 }
 
 func hasOpenAIImageContentBlocks(msgs []Message) bool {

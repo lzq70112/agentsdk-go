@@ -33,14 +33,27 @@ func LoadProjectMCP(workdir string) (map[string]MCPServerConfig, error) {
 	}
 
 	var doc struct {
-		MCPServers map[string]MCPServerConfig `json:"mcpServers"`
+		MCPServers json.RawMessage `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("project .mcp.json: decode %s: %w", path, err)
 	}
-	flat := doc.MCPServers
+	var flat map[string]MCPServerConfig
+	if len(doc.MCPServers) > 0 && !isNullJSON(doc.MCPServers) {
+		// 有 mcpServers 键且非 null：按标准形解析（顶层不再接受 flat 混合）。
+		if err := json.Unmarshal(doc.MCPServers, &flat); err != nil {
+			// 票 36 #120：值为数组/标量等非法形态时错误信息声明两种支持形态
+			// 与实际类型，可纠错性优先。
+			return nil, fmt.Errorf("project .mcp.json: %s: mcpServers must be an object ({\"name\":{...}}) or an array form; got %s: %w", path, jsonKind(doc.MCPServers), err)
+		}
+	}
 	if flat == nil {
-		// 无 mcpServers 键：按插件 flat form 解析。
+		// 无 mcpServers 键：按插件 flat form 解析。值为 null 的 mcpServers
+		// 经 flat form 会在条目校验处得到误导性错误——票 36 #120：直接给
+		// 出形态提示。
+		if len(doc.MCPServers) > 0 && isNullJSON(doc.MCPServers) {
+			return nil, fmt.Errorf("project .mcp.json: %s: mcpServers is null; must be an object ({\"name\":{...}}) or an array form; got null", path)
+		}
 		if err := json.Unmarshal(data, &flat); err != nil {
 			return nil, fmt.Errorf("project .mcp.json: decode %s: %w", path, err)
 		}
@@ -67,4 +80,28 @@ func LoadProjectMCP(workdir string) (map[string]MCPServerConfig, error) {
 		out[name] = srv
 	}
 	return out, nil
+}
+
+// isNullJSON 判断 raw 是否为 JSON null 字面量。
+func isNullJSON(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+// jsonKind 返回 JSON 值的形态名（票 36 #120 错误提示用）。
+func jsonKind(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	switch {
+	case s == "null":
+		return "null"
+	case strings.HasPrefix(s, "{"):
+		return "object"
+	case strings.HasPrefix(s, "["):
+		return "array"
+	case strings.HasPrefix(s, "\""):
+		return "string"
+	case s == "true" || s == "false":
+		return "boolean"
+	default:
+		return "number"
+	}
 }

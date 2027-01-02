@@ -130,7 +130,10 @@ func compoundHazards(segs []string) bool {
 		}
 		switch words[0] {
 		case "cd":
-			if len(words) > 1 && words[1] != "." && words[1] != ".." && !strings.HasPrefix(words[1], "-") {
+			// 票 T18/#49：去掉对 ".." 的豁免——父目录更在工作目录之外，豁免与
+			// 下方「宁严勿松」自述矛盾（`cd ..` 组合命令影响后续段判定）。
+			// "."（当前目录）保留豁免：cd . 不切目录，无切目录副作用。
+			if len(words) > 1 && words[1] != "." && !strings.HasPrefix(words[1], "-") {
 				// 官方："A cd into a path inside your working directories ...
 				// is also read-only"。字符串层无法判路径是否在沙箱内，一律按
 				// 切目录处理（宁严勿松）。相对单级目录名（cd doc，票 19 删除

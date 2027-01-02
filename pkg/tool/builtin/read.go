@@ -397,6 +397,12 @@ func (r *ReadTool) readNotebook(path string, state *tool.FileState) (*tool.ToolR
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", path)
 	}
+	// 票 #8：notebook 与主文本路径一样设读入上限。矩阵 A-19 声明 256KB，
+	// 超限报错文案与主文本路径（file exceeds N bytes limit）风格一致。
+	const maxNotebookBytes = 256 * 1024
+	if info.Size() > maxNotebookBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes limit", maxNotebookBytes)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)

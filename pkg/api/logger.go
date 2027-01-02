@@ -40,6 +40,8 @@ type apiLogger struct {
 	// capture 非空时启用内存 sink（测试注入）：printf/warnf 把日志追加进
 	// 切片而不落文件，便于断言日志同构性。
 	capture *[]string
+	// fileFailed 标记最近一次文件写失败已提示（写失败提示只发一次，防刷屏）。
+	fileFailed bool
 }
 
 // config 返回当前配置快照；未 init 时返回默认空配置（语义同原初始实例）。
@@ -105,8 +107,15 @@ func (l *apiLogger) writeToFile(cfg *apiLogConfig, msg string) {
 	defer l.mu.Unlock()
 	f, err := os.OpenFile(cfg.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		// 写文件失败至少提示一次（票 33 #97）：原实现完全静默，日志文件坏了
+		// 运营无从知晓。只提示一次防每条日志刷屏；再次成功写文件后重新武装。
+		if !l.fileFailed {
+			l.fileFailed = true
+			log.Printf("api: log file write failed (path=%s): %v (further failures silenced)", cfg.path, err)
+		}
 		return
 	}
+	l.fileFailed = false
 	defer f.Close()
 	fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), msg)
 }

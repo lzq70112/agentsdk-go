@@ -37,6 +37,12 @@ const (
 // ErrSessionBusy 是 BarrierReject 在会话忙时返回的错误。
 var ErrSessionBusy = errors.New("api: session busy, injection rejected")
 
+// ErrInjectionQueued 是 BarrierDefer 在会话忙时注入进入 DEFER 队列的哨兵：
+// 调用方（reminder 引擎）收到它意味着注入尚未落到 history——不能当作已
+// commit 记触发冷却；应等待队列实际裁决（投递或丢弃）后再定。调用方可用
+// errors.Is 判别（票 08 #52）。ErrSessionBusy 仍保持独立语义（REJECT 被拒）。
+var ErrInjectionQueued = errors.New("api: session busy, injection deferred to queue")
+
 // Injection 描述一次框架向会话 history 的注入。
 type Injection struct {
 	Kind    InjectionKind
@@ -83,6 +89,15 @@ func (rt *Runtime) Inject(sessionID string, in Injection) error {
 	if busy {
 		switch in.Policy {
 		case BarrierDrop:
+			// 静默丢弃也是一次"裁决"：推进投递序号并广播，让等待队列裁决的
+			// reminder 引擎（票 08 #52）能区分 Drop 与仍在途。测试直构
+			// Runtime 未挂条件变量时跳过（nil 检查，避免 panic）。
+			rt.injectMu.Lock()
+			if rt.injectCond != nil {
+				rt.injectDelivery++
+				rt.injectCond.Broadcast()
+			}
+			rt.injectMu.Unlock()
 			return nil
 		case BarrierReject:
 			return ErrSessionBusy
@@ -93,7 +108,7 @@ func (rt *Runtime) Inject(sessionID string, in Injection) error {
 			}
 			rt.injectQueues[sessionID] = append(rt.injectQueues[sessionID], in)
 			rt.injectMu.Unlock()
-			return nil
+			return ErrInjectionQueued
 		}
 	}
 
@@ -161,6 +176,12 @@ func (rt *Runtime) drainDeferredInjections(sessionID string) {
 	rt.injectMu.Lock()
 	queued := rt.injectQueues[sessionID]
 	delete(rt.injectQueues, sessionID)
+	if rt.injectCond != nil {
+		// 裁决完成广播（票 08 #52）：无论落盘还是丢弃，等待方据此结束等待。
+		// 测试直构 Runtime 未挂条件变量时跳过（nil 检查，避免 panic）。
+		rt.injectDelivery++
+		rt.injectCond.Broadcast()
+	}
 	rt.injectMu.Unlock()
 	if len(queued) == 0 {
 		return

@@ -121,6 +121,12 @@ func (b *BashTool) StreamExecute(ctx context.Context, params map[string]interfac
 		return nil, err
 	}
 
+	// 超时转后台（票 #35）：与 Execute 同口径接入 promoteOnTimeout——超时
+	// 不杀树，命令转后台 job 继续跑，返回 jobId 与已有输出。
+	if b.promoteOnTimeout && timeout > 0 {
+		return b.executeWithPromotion(ctx, command, workdir, timeout)
+	}
+
 	execCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {

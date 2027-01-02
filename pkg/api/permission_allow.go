@@ -126,6 +126,20 @@ func allowSelectorTarget(raw string) string {
 //   - webfetch 域名规则：URL host 命中即放行；
 //   - 文件路径规则（票 03）：同工具的全部路径模式聚合评估（否定挖除命中），
 //     相对模式锚定 workdir（= 沙箱根）。
+//
+// 票 32 / GAP #84：返回值不再只是「第一条命中规则」——多个 allow 规则同时
+// 命中时以 " | " 连接全部命中规则原文返回，审计日志（runtime_tool_executor
+// 的 allow audit printf）因此列出完整命中面，消除「只记第一条」的歧义。
+// 命中判定本身不变（任一规则命中即放行）。
+//
+// 票 32 / GAP #84：powershell 调用继承 bash 工具的 selector 规则（与 deny 侧
+// permission_deny.go matchDeny 的 powershellInheritsBash 对称——规则面按
+// "Bash(curl:*)" 书写是用户对「命令行出网」的意图约束，PS 是第二个命令行执行
+// 体，allow 免审批放行面不得因规则写了 Bash 而把 PS 排除在外）。裸 Bash 规则
+// 不外推（整个 bash 工具放行 ≠ powershell 放行，PS 有独立工具名可单独 allow）。
+// deny 侧为拒绝面（宁多拒），allow 侧为授权面：PS 继承 bash selector 意味着
+// bash 命令的 allow 白名单同样约束 PS 调用——PS 调用必须整条命中白名单才免
+// 审批，否则走审批，语义从严不放宽。
 func matchAllow(rules []allowRule, toolName string, params map[string]any, workdir string) (string, bool) {
 	if len(rules) == 0 {
 		return "", false
@@ -134,12 +148,17 @@ func matchAllow(rules []allowRule, toolName string, params map[string]any, workd
 	if canon == "" {
 		return "", false
 	}
+	powershellInheritsBash := canon == "powershell"
+	var hits []string
 	for _, rule := range rules {
-		if rule.tool != canon {
+		if rule.tool != canon && !(powershellInheritsBash && rule.tool == "bash" && rule.kind != allowBare) {
 			continue
 		}
 		if rule.kind == allowBare {
-			return rule.raw, true
+			if rule.tool == canon {
+				hits = append(hits, rule.raw)
+			}
+			continue
 		}
 		if canon == "webfetch" && rule.kind == allowDomain {
 			rawURL, _ := params["url"].(string)
@@ -148,44 +167,52 @@ func matchAllow(rules []allowRule, toolName string, params map[string]any, workd
 				continue
 			}
 			if webFetchHostMatches(u.Hostname(), allowSelectorTarget(rule.raw)) {
-				return rule.raw, true
+				hits = append(hits, rule.raw)
 			}
 			continue
 		}
-		// selector 规则只对 bash 生效；命令取不到时按不匹配处理（仍走审批）。
-		if canon == "bash" {
+		// selector 规则只对 bash 与 powershell（票 32 / GAP #84 继承）生效；
+		// 命令取不到时按不匹配处理（仍走审批）。
+		if (canon == "bash" || canon == "powershell") && (rule.tool == canon || rule.tool == "bash") {
 			cmd, _ := params["command"].(string)
 			if cmd == "" {
 				continue
 			}
 			if rule.pattern.MatchCommandAll(cmd) {
-				return rule.raw, true
+				hits = append(hits, rule.raw)
 			}
 		}
 		// MCP 参数级规则（票 04）：命中参数即放行。strict=false（票 01 GB-101
 		// 口径对齐）：缺参/复合参数不命中 → 不自动放行，走审批。
 		if rule.kind == allowMCPParam && mcpParamMatches(params, rule.mcpParam, rule.mcpValue, false) {
-			return rule.raw, true
+			hits = append(hits, rule.raw)
 		}
 	}
 	// 文件路径规则（票 03）：同工具全部模式聚合评估（否定挖除命中），命中
 	// 返回规则原文。deny 优先级不变——matchDeny 在 executor 中先于本函数评估。
+	// 票 04 #15：对齐 deny 缺省从严口径（permission_deny.go path=="" 分支）——
+	// path 缺省时工具实际扫全 workdir（Glob/Grep 缺省根目录、view_image 只能
+	// 逐文件），allow 是免审批放行的授权面，缺省路径不自动放行（= 转审批，
+	// 与 deny 单独存在时行为一致）；显式 path 按模式匹配评估。
 	if _, ok := filePathTools[canon]; ok {
-		if path := fileToolCallPath(canon, params); path != "" {
-			var patterns []filePathPattern
+		path := fileToolCallPath(canon, params)
+		var patterns []filePathPattern
+		for _, rule := range rules {
+			if rule.tool == canon && rule.kind == allowFilePath {
+				patterns = append(patterns, rule.filePath)
+			}
+		}
+		if len(patterns) > 0 && path != "" && filePathMatchesRules(workdir, patterns, path) {
 			for _, rule := range rules {
 				if rule.tool == canon && rule.kind == allowFilePath {
-					patterns = append(patterns, rule.filePath)
-				}
-			}
-			if len(patterns) > 0 && filePathMatchesRules(workdir, patterns, path) {
-				for _, rule := range rules {
-					if rule.tool == canon && rule.kind == allowFilePath {
-						return rule.raw, true
-					}
+					hits = append(hits, rule.raw)
 				}
 			}
 		}
 	}
-	return "", false
+	if len(hits) == 0 {
+		return "", false
+	}
+	// 票 32 / GAP #84：全部命中规则以 " | " 连接返回，审计日志列出完整命中面。
+	return strings.Join(hits, " | "), true
 }

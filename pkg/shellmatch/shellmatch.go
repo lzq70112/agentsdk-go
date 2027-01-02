@@ -20,6 +20,10 @@ import (
 // 引号外词首的 # 按注释丢弃（含注释内容中的分隔符）——技能教法常带行内注释
 // （"validate.py out.docx # XSD checks; ..."），注释里的分号若参与切分会
 // 切出无法命中名单的垃圾段；注释对执行层无贡献，剥离不改变判权面。
+// 票 32 / GAP #85：未闭合的 $(（ / 反引号内的分隔符不切分——`echo $(a && b)`
+// 若在 && 处切段会产生残段（"echo $(a" 与 " b)"），残段在 deny 侧剥尾括号后
+// 可能失配漏拒；$() 整体是一条命令替换，其内容作为「引号内」同等对待，切分
+// 保持整段完整，判权交由 HasIndirectExecution / MatchSegment 的间接执行检查。
 // 切出的段保留原样（含引号），未做归一化。
 func SplitSegments(cmd string) []string {
 	var (
@@ -27,6 +31,10 @@ func SplitSegments(cmd string) []string {
 		cur     strings.Builder
 		quote   byte
 		escaped bool
+		// 票 32 / GAP #85：$() 命令替换括号深度与反引号包裹——非零时不切分。
+		// 反引号内不追踪嵌套（bash 的 ` 嵌套需转义，罕见形态从严整体不切）。
+		parenDepth int
+		backtick   bool
 	)
 	atWordStart := func() bool {
 		s := cur.String()
@@ -40,6 +48,15 @@ func SplitSegments(cmd string) []string {
 	}
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
+		// 票 32 / GAP #85：反引号内一切字符原样入段（含其中的 && ; | 等），
+		// 直到闭合反引号。
+		if backtick {
+			if c == '`' {
+				backtick = false
+			}
+			cur.WriteByte(c)
+			continue
+		}
 		switch {
 		case escaped:
 			cur.WriteByte(c)
@@ -50,6 +67,22 @@ func SplitSegments(cmd string) []string {
 		case quote != 0:
 			if c == quote {
 				quote = 0
+			}
+			cur.WriteByte(c)
+		case c == '`':
+			// 票 32 / GAP #85：命令替换起点（非引号内、非转义）。
+			backtick = true
+			cur.WriteByte(c)
+		case c == '$' && i+1 < len(cmd) && cmd[i+1] == '(':
+			parenDepth = 1
+			cur.WriteString("$(")
+			i++
+		case parenDepth > 0:
+			switch c {
+			case '(':
+				parenDepth++
+			case ')':
+				parenDepth--
 			}
 			cur.WriteByte(c)
 		case c == '\'' || c == '"':
@@ -160,7 +193,13 @@ var indirectRe = regexp.MustCompile(`\$\(|` + "`" + `|<\(`)
 //   - 引号内的命令替换 $(...)、`...` 与 ${VAR} 形态——展开结果虽是"参数"，
 //     但参数内容完全可控（--out "$(cat .env)" 可借名单内命令把整份凭据文件
 //     送进输出流），合法技能教法不需要内嵌替换，宁可多拒；双引号内的简单
-//     $VAR 展开放行（值受宿主 env_allowlist 约束，技能引号参数可正常通过）；
+//     $VAR 展开放行（值受宿主 env_allowlist 约束，技能引号参数可正常通过）。
+//     票 32 / GAP #87 机制边界声明：引号内 $VAR 的值是**执行期** shell 展开，
+//     本匹配层不做执行期变量求值，展开结果（含路径穿越等恶意值）不受名单
+//     判权控制——放行依据是值面受宿主 env_allowlist 约束这一宿主侧边界；
+//     该边界失效（宿主未配置 env_allowlist 或放行了含路径分隔符的变量）时，
+//     引号内 $VAR 等价于任意参数注入，属已知机制边界而非已闭合防线，OS 级
+//     边界需由沙箱/容器兜底。
 //   - 引号外的 $VAR 间接调用（$CMDB_QUERY）与 ${VAR}——匹配层不做执行期
 //     变量展开，依赖它的命令无法可靠判权；
 //   - 引号外的重定向：目标为真实文件路径时变更数据流向（dws x > C:\evil

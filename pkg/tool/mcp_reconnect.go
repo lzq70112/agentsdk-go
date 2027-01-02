@@ -166,7 +166,11 @@ func (r *Registry) reconnectMCPServer(serverID string) error {
 	name := info.serverName
 	r.mu.Unlock()
 
-	session, err := newMCPClientWithOptions(nonNilContext(context.Background()), serverID, opts, r.mcpToolsChangedHandler(serverID))
+	// 票 15 #40：建连 ctx 从 closeCh 派生——Close 时取消在途 dial（旧版用
+	// context.Background()，Close 后在途 dial 仍要挂满一个超时周期）。
+	dialCtx, dialCancel := r.contextWithClose(context.Background())
+	defer dialCancel()
+	session, err := newMCPClientWithOptions(nonNilContext(dialCtx), serverID, opts, r.mcpToolsChangedHandler(serverID))
 	if err != nil {
 		return fmt.Errorf("reconnect %s: %w", serverID, err)
 	}
@@ -174,7 +178,7 @@ func (r *Registry) reconnectMCPServer(serverID string) error {
 		return fmt.Errorf("reconnect %s: session is nil", serverID)
 	}
 
-	listCtx, cancel := context.WithTimeout(nonNilContext(context.Background()), 10*time.Second)
+	listCtx, cancel := context.WithTimeout(nonNilContext(dialCtx), 10*time.Second)
 	defer cancel()
 	var tools []*mcp.Tool
 	for t, iterErr := range session.Tools(listCtx, nil) {
@@ -238,6 +242,27 @@ func (r *Registry) reconnectMCPServer(serverID string) error {
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+// contextWithClose 派生一个在 Registry.Close 时取消的 ctx（票 15 #40）：
+// Close 已发生时立即取消，否则挂子 ctx 于 closeCh。
+func (r *Registry) contextWithClose(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	r.mu.RLock()
+	closed := r.closeCh == nil
+	r.mu.RUnlock()
+	if closed {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-r.closeCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // markMCPServerDisabled 记账终态并告警。

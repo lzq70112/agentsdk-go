@@ -74,7 +74,7 @@ var bashSchema = &tool.JSONSchema{
 		},
 		"timeout": map[string]interface{}{
 			"type":        "number",
-			"description": "Optional timeout in seconds (defaults to 600, caps at 3600).",
+			"description": "Optional timeout in seconds (defaults to 600, caps at 3600). A plain numeric value is interpreted as seconds; duration strings like \"2s\" or \"1h\" are also accepted. Pass 0 with run_in_background for no time limit.",
 		},
 		"workdir": map[string]interface{}{
 			"type":        "string",
@@ -89,8 +89,13 @@ var bashSchema = &tool.JSONSchema{
 			"description": "Clear, concise description of what this command does (5-10 words). Shown on the approval card and in logs; ignored by execution.",
 		},
 	},
-	Required: []string{"command"},
+	Required:             []string{"command"},
+	AdditionalProperties: &bashSchemaAdditionalFalse,
 }
+
+// bashSchemaAdditionalFalse 票 22 #64：additionalProperties=false，
+// 未知参数交由校验器拒绝而非静默忽略（与第一波 T16 口径一致）。
+var bashSchemaAdditionalFalse = false
 
 // bashDescriptionParam 提取可选 description 参数（票 05 子项 3）：仅透传
 // 展示，非串或空串一律视为未提供，不参与校验与执行。
@@ -238,6 +243,10 @@ func (b *BashTool) SetChildEnvAllowlist(names []string) {
 			filtered = append(filtered, n)
 		}
 	}
+	// 票 #34：与 session 版同锁——childEnv 读该字段走 childEnvMu，无锁写
+	// 是 data race。
+	b.childEnvMu.Lock()
+	defer b.childEnvMu.Unlock()
 	b.childEnvAllowlist = filtered
 }
 
@@ -296,7 +305,11 @@ func (b *BashTool) childEnv(ctx context.Context, env []string) []string {
 	if b == nil {
 		return bashChildEnv(env, nil)
 	}
-	allowlist := b.childEnvAllowlist
+	allowlist := func() []string {
+		b.childEnvMu.Lock()
+		defer b.childEnvMu.Unlock()
+		return b.childEnvAllowlist
+	}()
 	if sessionID := bashSessionID(ctx); sessionID != "" {
 		if override := b.sessionChildEnvAllowlist(sessionID); override != nil {
 			allowlist = override
@@ -725,7 +738,8 @@ func (b *BashTool) Execute(ctx context.Context, params map[string]interface{}) (
 			if errors.Is(execCtx.Err(), context.Canceled) {
 				return result, fmt.Errorf("command canceled: %w", execCtx.Err())
 			}
-			return result, fmt.Errorf("command timeout after %s", timeout)
+			// 票 22 #62：错误信息带字段名 timeout 与修复提示，便于模型自纠。
+			return result, fmt.Errorf("command timeout after %s (timeout parameter); consider increasing timeout or using run_in_background", timeout)
 		}
 		// 非零退出码全量统一（对齐 Claude Code）：POSIX 的非零只表示「有话
 		// 要说」，各命令语义无法在代码侧枚举，判断权交模型——正常返回并在

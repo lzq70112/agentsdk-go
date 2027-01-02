@@ -78,9 +78,10 @@ func TestToolListChangedHandlerNilInputs(t *testing.T) {
 func TestApplyMCPTransportOptionsEarlyReturns(t *testing.T) {
 	t.Parallel()
 
+	// 票 25 / GAP #71：stdio 配 headers 由静默忽略改为显式报错。
 	transport := &mcp.CommandTransport{Command: nil}
-	if err := applyMCPTransportOptions(transport, MCPServerOptions{Headers: map[string]string{"x": "1"}}); err != nil {
-		t.Fatalf("expected headers-only no-op for stdio transport, got %v", err)
+	if err := applyMCPTransportOptions(transport, MCPServerOptions{Headers: map[string]string{"x": "1"}}); err == nil {
+		t.Fatalf("expected error for headers on stdio transport")
 	}
 
 	if err := applyMCPTransportOptions(&mcp.SSEClientTransport{}, MCPServerOptions{Env: map[string]string{"A": "1"}}); err != nil {

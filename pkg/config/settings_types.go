@@ -266,7 +266,7 @@ type ModelSettingsConfig struct {
 // A duration string uses Go's time.ParseDuration format, e.g. "60s", "5m".
 type StreamStallConfig struct {
 	Timeout         string `json:"timeout,omitempty"`          // How long to wait without new chunks before treating the stream as stalled.
-	FallbackEnabled *bool  `json:"fallback_enabled,omitempty"` // Whether to retry the request as non-streaming after a stall.
+	FallbackEnabled *bool  `json:"fallback_enabled,omitempty"` // Whether to retry the request as non-streaming after a stall. 命名风格注记（票 35 #118）：snake_case 与本文件其余 camelCase 键不一致，为兼容已发布配置保留不改；新增键请用 camelCase。
 }
 
 // GetDefaultSettings returns Anthropic's documented defaults.

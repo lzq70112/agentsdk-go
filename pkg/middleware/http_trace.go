@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log"
 	"net/http"
 	"time"
 )
@@ -46,8 +47,9 @@ func (m *HTTPTraceMiddleware) Wrap(next http.Handler) http.Handler {
 			Status:     sw.statusOrOK(),
 			DurationMS: time.Since(start).Milliseconds(),
 		}); err != nil {
-			// Best-effort tracing: do not break the response path.
-			_ = err
+			// 票 40 #112：写失败记一次 warn 日志（此前静默吞掉，trace 丢失
+			// 不可观测）；仍不打断响应路径。
+			log.Printf("http trace middleware: write trace failed: %v", err)
 		}
 	})
 }

@@ -29,6 +29,9 @@ var (
 	ErrNoMatchingSubagent = errors.New("subagents: no matching subagent")
 	ErrEmptyInstruction   = errors.New("subagents: instruction is empty")
 	ErrUnknownTask        = errors.New("subagents: unknown task")
+	// ErrIgnorePermissionMode：permissionMode=ignore 的 subagent 只登记不
+	// 派发（票 T28/#77——ignore 表示不参与运行，注册面直接拒绝）。
+	ErrIgnorePermissionMode = errors.New("subagents: ignore permission-mode agent is not dispatchable")
 )
 
 type StatusState string
@@ -174,10 +177,17 @@ func (s Status) clone() Status {
 }
 
 type Manager struct {
-	mu                      sync.RWMutex
-	subagents               map[string]*registeredSubagent
-	tasks                   map[string]Status
-	backgroundSlots         chan struct{}
+	mu        sync.RWMutex
+	subagents map[string]*registeredSubagent
+	tasks     map[string]Status
+	// 信号量用计数器实现而非换 channel：热更上限后旧在途任务释放计入新
+	// 上限，不产生「新上限 + 旧槽持有数」的瞬时超限，也不丢槽（#12）。
+	// semNotify 是容量 1 的唤醒信号，release/热更后唤醒等待者重查；等待者
+	// 经 select 同时监听 ctx.Done，取消可退出（Cond.Wait 无法响应取消）。
+	semMu                   sync.Mutex
+	semInUse                int
+	semNotify               chan struct{}
+	backgroundSlots         chan struct{} // Deprecated: 保留字段避免外部结构断言，已不使用
 	maxConcurrentBackground int
 	onComplete              func(Status)
 	nextTaskID              uint64
@@ -188,6 +198,7 @@ func NewManager() *Manager {
 	return &Manager{
 		subagents:               map[string]*registeredSubagent{},
 		tasks:                   map[string]Status{},
+		semNotify:               make(chan struct{}, 1),
 		backgroundSlots:         make(chan struct{}, defaultMaxConcurrentBackground),
 		maxConcurrentBackground: defaultMaxConcurrentBackground,
 	}
@@ -205,6 +216,11 @@ func (m *Manager) Register(def Definition, handler Handler) error {
 	baseCtx.Model = strings.TrimSpace(baseCtx.Model)
 	if baseCtx.Model == "" {
 		baseCtx.Model = strings.TrimSpace(def.DefaultModel)
+	}
+	// 票 T28/#77：ignore 权限模式注册即拒绝（BaseClone 保留标记，派发层不
+	// 再需要二次判断——直接在登记面收口，ignore 型 agent 不可被派发）。
+	if baseCtx.IgnorePermissionMode {
+		return ErrIgnorePermissionMode
 	}
 	normalized := registeredSubagent{
 		definition: Definition{
@@ -298,9 +314,18 @@ func (m *Manager) SetMaxConcurrentBackground(n int) {
 		n = defaultMaxConcurrentBackground
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.maxConcurrentBackground = n
-	m.backgroundSlots = make(chan struct{}, n)
+	m.mu.Unlock()
+
+	// 上限热更（尤其下调）时唤醒等待者重新竞争。
+	m.notifySem()
+}
+
+func (m *Manager) notifySem() {
+	select {
+	case m.semNotify <- struct{}{}:
+	default:
+	}
 }
 
 func (m *Manager) DispatchAsync(ctx context.Context, name, instruction string) (string, error) {
@@ -339,9 +364,9 @@ func (m *Manager) dispatchAsync(ctx context.Context, req Request) (string, error
 
 	m.mu.Lock()
 	m.tasks[taskID] = status
-	sem := m.backgroundSlots
 	onComplete := m.onComplete
 	m.mu.Unlock()
+	limit := m.currentBackgroundLimit()
 
 	go func() {
 		dispatchCtx := ctx
@@ -349,9 +374,7 @@ func (m *Manager) dispatchAsync(ctx context.Context, req Request) (string, error
 			dispatchCtx = context.Background()
 		}
 
-		select {
-		case sem <- struct{}{}:
-		case <-dispatchCtx.Done():
+		if !m.acquireSlot(dispatchCtx, limit) {
 			m.completeTask(Status{
 				TaskID:      taskID,
 				Name:        status.Name,
@@ -362,17 +385,27 @@ func (m *Manager) dispatchAsync(ctx context.Context, req Request) (string, error
 			}, onComplete)
 			return
 		}
-		defer func() { <-sem }()
+		defer m.releaseSlot()
+
+		// 等槽位期间 ctx 被取消：拿到槽位后补检一次，避免取消任务白占槽。
+		if dispatchCtx.Err() != nil {
+			m.completeTask(Status{
+				TaskID:      taskID,
+				Name:        status.Name,
+				Instruction: status.Instruction,
+				SessionID:   status.SessionID,
+				State:       StatusError,
+				Error:       dispatchCtx.Err().Error(),
+			}, onComplete)
+			return
+		}
 
 		m.updateTask(taskID, func(current *Status) {
 			current.State = StatusRunning
 		})
 
 		result, err := m.Dispatch(dispatchCtx, req)
-		output := ""
-		if result.Output != nil {
-			output = strings.TrimSpace(fmt.Sprint(result.Output))
-		}
+		output := formatDispatchOutput(result.Output)
 		final := Status{
 			TaskID:      taskID,
 			Name:        result.Subagent,
@@ -430,7 +463,8 @@ func (m *Manager) matching(ctx skills.ActivationContext) []*registeredSubagent {
 	var candidates []candidate
 	for _, sub := range snapshot {
 		if len(sub.definition.Matchers) == 0 {
-			candidates = append(candidates, candidate{sub, 0.5})
+			// 票 T28/#77：无 target 且无 Matchers 的 subagent 不自动派发
+			//（默认全命中陷阱——未声明激活条件的 agent 被静默选中属假派发）。
 			continue
 		}
 		var best skills.MatchResult
@@ -480,6 +514,65 @@ func (m *Manager) matching(ctx skills.ActivationContext) []*registeredSubagent {
 		filtered = append(filtered, cand.sub)
 	}
 	return filtered
+}
+
+// acquireSlot 等待直到在途任务数低于上限或 ctx 取消。上限热更后旧任务
+// 释放会计入新上限（可重置计数器语义，对齐 #12 修复要求）。
+func (m *Manager) acquireSlot(ctx context.Context, limit int) bool {
+	for {
+		m.semMu.Lock()
+		if m.semInUse < limit {
+			m.semInUse++
+			m.semMu.Unlock()
+			return true
+		}
+		m.semMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-m.semNotify:
+		}
+	}
+}
+
+func (m *Manager) releaseSlot() {
+	m.semMu.Lock()
+	m.semInUse--
+	m.semMu.Unlock()
+	m.notifySem()
+}
+
+// currentBackgroundLimit 读取当前后台并发上限。
+func (m *Manager) currentBackgroundLimit() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxConcurrentBackground
+}
+
+// formatDispatchOutput 把 dispatchAsync 的结果输出渲染为可读文本（票
+// T28/#92）：map 输出逐键值列出（fmt.Sprint(map) 地址不可读），字符串/
+// 其他类型按原样。键按字典序保证确定性。
+func formatDispatchOutput(output any) string {
+	if output == nil {
+		return ""
+	}
+	switch v := output.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%s: %v\n", k, v[k])
+		}
+		return strings.TrimRight(b.String(), "\n")
+	default:
+		return strings.TrimSpace(fmt.Sprint(output))
+	}
 }
 
 func (m *Manager) updateTask(taskID string, update func(*Status)) {

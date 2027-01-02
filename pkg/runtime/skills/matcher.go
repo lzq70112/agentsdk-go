@@ -91,6 +91,8 @@ type KeywordMatcher struct {
 }
 
 // Match implements Matcher.
+// 词边界匹配（票 T28/#76）：token 两侧不得是字母/数字（裸子串 "test" 命中
+// "latest" 属假激活）；分隔符（空格/标点/连字符等）与提示串边界算词边界。
 func (m KeywordMatcher) Match(ctx ActivationContext) MatchResult {
 	all := normalizeTokens(m.All)
 	any := normalizeTokens(m.Any)
@@ -102,7 +104,7 @@ func (m KeywordMatcher) Match(ctx ActivationContext) MatchResult {
 		return MatchResult{}
 	}
 	for _, token := range all {
-		if !strings.Contains(prompt, token) {
+		if !containsWord(prompt, token) {
 			return MatchResult{}
 		}
 	}
@@ -110,7 +112,7 @@ func (m KeywordMatcher) Match(ctx ActivationContext) MatchResult {
 	anyMatched := len(any) == 0
 	matchedToken := ""
 	for _, token := range any {
-		if strings.Contains(prompt, token) {
+		if containsWord(prompt, token) {
 			anyMatched = true
 			matchedToken = token
 			break
@@ -369,6 +371,44 @@ func clampScore(score float64) float64 {
 	default:
 		return score
 	}
+}
+
+// containsWord 判定 token 是否在 text 中以完整词出现：token 首尾字符若为
+// 字母/数字，则其紧邻字符不得同为字母/数字（中文等非字母数字字符天然算
+// 边界）；token 首尾本就是标点/符号时退化为子串匹配。
+func containsWord(text, token string) bool {
+	if token == "" {
+		return false
+	}
+	for i := 0; ; {
+		idx := strings.Index(text[i:], token)
+		if idx < 0 {
+			return false
+		}
+		start := i + idx
+		end := start + len(token)
+		if !wordCharAdjacent(text, start-1, token[0]) && !wordCharAdjacent(text, end, token[len(token)-1]) {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+// wordCharAdjacent 判定 text 中 offset 处字符与 ch 是否同为「字」——双方
+// 都是字母或数字才算粘连（构成更长词）；任一方是符号/中文/越界则不粘连。
+func wordCharAdjacent(text string, offset int, ch byte) bool {
+	if offset < 0 || offset >= len(text) {
+		return false
+	}
+	c := text[offset]
+	if !isWordByte(c) || !isWordByte(ch) {
+		return false
+	}
+	return true
+}
+
+func isWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 func ratio(count, total int) float64 {

@@ -488,6 +488,22 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 不豁免（强制 permissionNeedApproval）；plan 只读门的 denyMode 恒更严，
 	// 保持原判定不放宽。
 	heldDecision := permissionPass
+
+	// permissions.ask 三态消费（票 05，gap-fix #13）：allow 评估之后接入——
+	// deny 已在前段先行短路，ask 命中即转审批（heldDecision 置 needApproval
+	// 并清 allowHit，不再走 allow 直通），优先级 deny > ask > allow 天然成立。
+	// 走既有审批桥（requestApproval），无桥按既有 mode_hold 语义拒绝。
+	if askRules, askUnenf := t.askRulesFor(); len(askRules) > 0 {
+		for _, rule := range askUnenf {
+			runtimeLogger.warnf("permissions.ask rule %q is not enforced: only bare tool names and Bash/WebFetch/file-path selectors take effect", rule)
+		}
+		if rule, hit := matchAsk(askRules, call.Name, call.Arguments, t.root); hit {
+			allowHit = false
+			heldDecision = permissionNeedApproval
+			runtimeLogger.printf("[api:toolExec] audit: tool %q held for approval by permissions.ask rule %q (session=%s)", call.Name, rule, t.sessionID)
+		}
+	}
+
 	// guardAuditLogged 是本调用的 guard 命中 audit 记账（残留收口票 07）：
 	// 覆参复检再次命中时不再落第二条 "safety guard held"——一次 guard 命中
 	// 事件一条审计记录，重复记录会污染审计计数。
@@ -701,17 +717,9 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		}
 	}
 
-	// 会话 ID 必须在 hooks 之前注入：memoryWriteGuard 的 origin_session_id
-	// 溯源补写在 PreToolUse 内从 ctx 解析当前会话，晚注入会让主对话自写记忆
-	// 时解析不到 ID、溯源键丢失。
-	ctx = WithToolSessionID(ctx, t.sessionID)
-	// 会话工具门卫：宿主按会话身份拒调，与 deny 同在 hooks 之前评估——被拒
-	// 的调用不应触发 hook 副作用；命中走 deniedCallResult。
-	if t.toolGate != nil {
-		if gateErr := t.toolGate(t.sessionID, call.Name); gateErr != nil {
-			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, gateErr))
-		}
-	}
+	// 票 06 #17：此处原有一段 toolGate 重复评估（与 WithToolSessionID 上方
+	// 同函数第一处逐字相同，被拒路径到不了这里）已删除，保持单次评估语义。
+
 	// 票 01：PreToolUse 评估点已前移至权限模式判定之前（hook allow/ask 决议
 	// 先于 mode 审批分支产出）；此处只消费决议。
 

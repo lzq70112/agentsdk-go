@@ -13,6 +13,14 @@ type TokenCounter interface {
 // 1 token）口径不同属有意选择：这里做整条消息的保守高估，勿合并两处口径。
 type NaiveCounter struct{}
 
+// EstimateStringTokens 估算纯文本（system prompt、工具定义等非 Message 载体）
+// 的 token 成本，口径与 NaiveCounter 同源（字节长 / 4）。压缩水位体系的所有
+// 字符串估算必须走本函数单一实现——pkg/api 曾有独立 len/3 估算，与 NaiveCounter
+// len/4 双源驱动同一压缩水位，产生系统性偏移（票 08 #27，勿再分裂口径）。
+func EstimateStringTokens(s string) int {
+	return len(s) / 4
+}
+
 // Count implements TokenCounter.
 func (NaiveCounter) Count(msg Message) int {
 	tokens := len(msg.Content)/4 + len(msg.Role)/10

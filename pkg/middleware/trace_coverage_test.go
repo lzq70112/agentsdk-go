@@ -133,7 +133,7 @@ func TestTraceDurationAndUsageHelpers(t *testing.T) {
 		t.Fatalf("expected start key cleared")
 	}
 
-	if durationSince(nil, "k", now) != 0 {
+	if durationSinceLocked(nil, "k", now) != 0 {
 		t.Fatalf("expected zero duration for nil map")
 	}
 

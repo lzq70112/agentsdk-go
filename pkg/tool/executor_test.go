@@ -388,7 +388,7 @@ func TestExecutorTruncatesLargeOutputUsingGlobalLimit(t *testing.T) {
 	if cr == nil || cr.Result == nil {
 		t.Fatalf("expected tool result")
 	}
-	if got, want := cr.Result.Output, "12345\n... [truncated, showing first 5 of 10 bytes]"; got != want {
+	if got, want := cr.Result.Output, "12345\n... [truncated: no_persister, showing first 5 of 10 bytes]"; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
 	}
 }
@@ -408,7 +408,7 @@ func TestExecutorTruncatesLargeOutputUsingToolSpecificLimit(t *testing.T) {
 	if cr == nil || cr.Result == nil {
 		t.Fatalf("expected tool result")
 	}
-	if got, want := cr.Result.Output, "abc\n... [truncated, showing first 3 of 10 bytes]"; got != want {
+	if got, want := cr.Result.Output, "abc\n... [truncated: no_persister, showing first 3 of 10 bytes]"; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
 	}
 }

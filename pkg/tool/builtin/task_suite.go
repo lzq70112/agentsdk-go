@@ -178,9 +178,12 @@ func cloneTaskEntry(e *TaskEntry) TaskEntry {
 	return c
 }
 
-func emitTaskEvent(ctx context.Context, eventType string, entry TaskEntry) {
+// emitTaskEvent 按事件来源工具上报 Name：调用点与工具一一对应（TaskCreate→
+// TaskCreate，TaskUpdate 完成→TaskUpdate），消费方据此路由（票 T27/#74，
+// 原实现硬编码 "TaskCreate" 导致 TaskUpdate 事件错标）。
+func emitTaskEvent(ctx context.Context, eventType, sourceTool string, entry TaskEntry) {
 	if sink := tool.ToolEventSinkFromContext(ctx); sink != nil {
-		sink(ctx, tool.ToolEvent{Type: eventType, Name: "TaskCreate", Payload: entry})
+		sink(ctx, tool.ToolEvent{Type: eventType, Name: sourceTool, Payload: entry})
 	}
 }
 
@@ -266,7 +269,7 @@ func (t *TaskCreateTool) Execute(ctx context.Context, params map[string]interfac
 	if err != nil {
 		return nil, fmt.Errorf("TaskCreate: %w", err)
 	}
-	emitTaskEvent(ctx, TaskCreatedEventType, entry)
+	emitTaskEvent(ctx, TaskCreatedEventType, "TaskCreate", entry)
 	return &tool.ToolResult{Success: true, Output: renderTaskEntry(entry), Data: entry}, nil
 }
 
@@ -370,7 +373,7 @@ func (t *TaskUpdateTool) Execute(ctx context.Context, params map[string]interfac
 		}
 	}
 	if entry.Status == TaskEntryStatusCompleted {
-		emitTaskEvent(ctx, TaskCompletedEventType, entry)
+		emitTaskEvent(ctx, TaskCompletedEventType, "TaskUpdate", entry)
 	}
 	return &tool.ToolResult{Success: true, Output: renderTaskEntry(entry), Data: entry}, nil
 }

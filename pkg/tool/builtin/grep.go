@@ -354,6 +354,9 @@ func (g *GrepTool) Execute(ctx context.Context, params map[string]interface{}) (
 		}
 		if m.skippedTooBig > 0 {
 			data["size_capped_files"] = m.skippedTooBig
+			// 票 T18/#29：截尾信息在结果正文内联可感知，不只依赖 data 通道。
+			formatted.output = fmt.Sprintf("%s\n%d file(s) skipped (too large, searched first %d bytes only)",
+				formatted.output, m.skippedTooBig, grepFileReadCap)
 		}
 	}
 

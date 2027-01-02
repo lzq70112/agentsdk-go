@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -83,6 +84,10 @@ const (
 	sseSchemePrefix   = "sse://"
 	httpHintType      = "http"
 	sseHintType       = "sse"
+
+	// specConnectTimeout 是 NewSpecClient 兼容层的 Connect 握手超时。
+	// 票 25 / GAP #114：原为字面量 10s，提为命名常量便于配置与测试引用。
+	specConnectTimeout = 10 * time.Second
 )
 
 type connectConfig struct {
@@ -106,7 +111,7 @@ type SpecClient interface {
 //
 // Deprecated: prefer using the full go-sdk ClientSession directly.
 func NewSpecClient(spec string) (SpecClient, error) {
-	return newSpecClientWith(spec, 10*time.Second, ConnectSession, EnsureSessionInitialized)
+	return newSpecClientWith(spec, specConnectTimeout, ConnectSession, EnsureSessionInitialized)
 }
 
 type specClientConnectFunc func(ctx context.Context, spec string) (*ClientSession, error)
@@ -201,6 +206,11 @@ func ConnectSessionWithOptions(ctx context.Context, spec string, opts ...Connect
 		cancel()
 		return nil, err
 	}
+	// 票 25 / GAP #102（降级 S3）：dialCtx 与 session 生命周期脱钩是既有语义
+	// ——连接建立后 dialCtx 保持不 cancel，监听 goroutine 在 close(done) 后
+	// 已正常退出（无资源泄漏）；session 由 session.Close() 管理，调用方 ctx
+	// 取消不终止已建立 session。切勿在成功路径 cancel：SSE/Streamable 传输
+	// 的挂起 GET 绑定 dialCtx，cancel 会立即断开活连接（TestNewSpecClient 实证）。
 	return session, nil
 }
 
@@ -310,15 +320,77 @@ func buildSessionTransport(ctx context.Context, spec string) (Transport, error) 
 
 func buildStdioTransport(ctx context.Context, cmdSpec string) (Transport, error) {
 	cmdSpec = strings.TrimSpace(cmdSpec)
-	parts := strings.Fields(cmdSpec)
+	parts, err := splitStdioCommand(cmdSpec)
+	if err != nil {
+		return nil, err
+	}
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("mcp stdio command is empty")
+	}
+	// 票 25 / GAP #114：可执行路径含空格且未加引号时 Fields 式切分必然错位
+	// （首 token 是被截断的路径前缀）。仅当按切错结果找不到可执行文件、而按
+	// 「首两段拼回」能找到时才报错——正常 `exe --flag` 不受影响，测试环境
+	// 文件不存在时保持旧行为不误伤。
+	if len(parts) > 1 && looksLikeSplitExecutablePath(parts) {
+		return nil, fmt.Errorf("mcp stdio command %q contains spaces but is not quoted; wrap the path in double quotes, e.g. \"C:\\Program Files\\server.exe\" --flag", parts[0]+" "+parts[1])
 	}
 	command := exec.Command(parts[0], parts[1:]...) // #nosec G204
 	// windowsgui 宿主（无控制台可继承）下 console 型 MCP server 会各自弹黑框
 	// （生产实证：charger 桌面壳化后 cua-driver 等 stdio server 启动即弹窗）。
 	sysproc.HideConsole(command)
 	return &CommandTransport{Command: command}, nil
+}
+
+// splitStdioCommand 切分 stdio command。票 25 / GAP #114：strings.Fields 不
+// 支持含空格路径；改为支持双引号包裹段的解析（Windows 惯例），未加引号的
+// 内嵌空格仍报明确错误提示用引号包裹。
+func splitStdioCommand(cmdSpec string) ([]string, error) {
+	var parts []string
+	var cur strings.Builder
+	inQuotes := false
+	hasContent := false
+	flush := func() {
+		if hasContent {
+			parts = append(parts, cur.String())
+		}
+		cur.Reset()
+		hasContent = false
+	}
+	for i := 0; i < len(cmdSpec); i++ {
+		ch := cmdSpec[i]
+		switch {
+		case ch == '"':
+			inQuotes = !inQuotes
+			hasContent = true
+		case (ch == ' ' || ch == '\t') && !inQuotes:
+			flush()
+		default:
+			cur.WriteByte(ch)
+			hasContent = true
+		}
+	}
+	if inQuotes {
+		return nil, fmt.Errorf("mcp stdio command has unterminated quote; wrap paths containing spaces in double quotes, e.g. \"C:\\Program Files\\server.exe\"")
+	}
+	flush()
+	return parts, nil
+}
+
+// looksLikeSplitExecutablePath 判定 parts[0] 是否是被空格截断的可执行路径
+// 前缀（GAP #114）：首段与次段都含路径分隔符/盘符时，几乎只可能是
+// 「含空格路径未加引号」被 Fields 式切错——正常参数极少包含路径分隔符。
+// 文件存在性校验作为辅助：单独首段已存在（有效可执行）则不判错。
+func looksLikeSplitExecutablePath(parts []string) bool {
+	first := parts[0]
+	pathLike := strings.ContainsAny(first, `\/`) || strings.Contains(first, ":")
+	secondPathLike := strings.ContainsAny(parts[1], `\/`) || strings.Contains(parts[1], ":")
+	if !pathLike || !secondPathLike {
+		return false
+	}
+	if _, err := os.Stat(first); err == nil {
+		return false
+	}
+	return true
 }
 
 func buildSSETransport(endpoint string, allowSchemeGuess bool) (Transport, error) {

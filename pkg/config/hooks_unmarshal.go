@@ -31,6 +31,25 @@ func (h *HooksConfig) UnmarshalJSON(data []byte) error {
 		{name: "PostModelSwitch", target: &h.PostModelSwitch},
 		{name: "FileChanged", target: &h.FileChanged},
 		{name: "Notification", target: &h.Notification},
+		// 票 19 / #98：补齐第二批 19 个字段（与 settings_types.go HooksConfig
+		// 全字段对齐），避免自定义 UnmarshalJSON 下静默丢弃。
+		{name: "UserPromptSubmit", target: &h.UserPromptSubmit},
+		{name: "PostToolUseFailure", target: &h.PostToolUseFailure},
+		{name: "PostToolBatch", target: &h.PostToolBatch},
+		{name: "TaskCreated", target: &h.TaskCreated},
+		{name: "TaskCompleted", target: &h.TaskCompleted},
+		{name: "Interrupt", target: &h.Interrupt},
+		{name: "CwdChanged", target: &h.CwdChanged},
+		{name: "StopFailure", target: &h.StopFailure},
+		{name: "PermissionRequest", target: &h.PermissionRequest},
+		{name: "PermissionDenied", target: &h.PermissionDenied},
+		{name: "PreSkillShellCommand", target: &h.PreSkillShellCommand},
+		{name: "Setup", target: &h.Setup},
+		{name: "InstructionsLoaded", target: &h.InstructionsLoaded},
+		{name: "ConfigChange", target: &h.ConfigChange},
+		{name: "DirectoryAdded", target: &h.DirectoryAdded},
+		{name: "WorktreeCreate", target: &h.WorktreeCreate},
+		{name: "WorktreeRemove", target: &h.WorktreeRemove},
 	}
 
 	for _, field := range fields {

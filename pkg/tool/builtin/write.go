@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
@@ -39,12 +40,16 @@ func NewWriteTool() *WriteTool {
 
 // NewWriteToolWithRoot builds a WriteTool rooted at the provided directory.
 func NewWriteToolWithRoot(root string) *WriteTool {
-	return &WriteTool{base: newFileSandbox(root)}
+	return &WriteTool{base: newWriteFileSandbox(root)}
 }
 
 // NewWriteToolWithSandbox builds a WriteTool using a custom sandbox.
 func NewWriteToolWithSandbox(root string, policy sandbox.FileSystemPolicy) *WriteTool {
-	return &WriteTool{base: newFileSandboxWithSandbox(root, policy)}
+	base := newFileSandboxWithSandbox(root, policy)
+	// 票 23 #66：Write 路径不受 1MiB maxBytes 限制（官方 Write 无此限），
+	// 读路径上限保留。
+	base.writeExemptMaxBytes = true
+	return &WriteTool{base: base}
 }
 
 func (w *WriteTool) Name() string { return "write" }
@@ -100,8 +105,14 @@ func (w *WriteTool) Execute(ctx context.Context, params map[string]interface{}) 
 // 旧内容全量），新建文件不需要；写回保留原文件权限，成功后提交写后状态。
 func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*tool.ToolResult, error) {
 	mode := os.FileMode(0)
+	nonUTF8Overwrite := false
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode()
+		// 票 23 #66：覆盖已有非 UTF-8 文件时附警告（不阻断写入，对齐官方
+		// 「警告不拦截」口径）；新建文件不涉及。
+		if data, rerr := os.ReadFile(path); rerr == nil && !utf8.Valid(data) {
+			nonUTF8Overwrite = true
+		}
 		if state != nil {
 			if err := state.GuardWrite(path); err != nil {
 				return nil, err
@@ -117,9 +128,13 @@ func (w *WriteTool) applyWrite(path, content string, state *tool.FileState) (*to
 			state.CommitWrite(path, tool.FingerprintFromFileInfo(info), lineCountLF(content))
 		}
 	}
+	output := fmt.Sprintf("wrote %d bytes to %s", len(content), displayPath(path, w.base.root))
+	if nonUTF8Overwrite {
+		output += "\nWarning: the overwritten file was not valid UTF-8; new content is written as UTF-8 and the original encoding (e.g. GBK) may be lost."
+	}
 	return &tool.ToolResult{
 		Success: true,
-		Output:  fmt.Sprintf("wrote %d bytes to %s", len(content), displayPath(path, w.base.root)),
+		Output:  output,
 		Data: map[string]interface{}{
 			"path":  displayPath(path, w.base.root),
 			"bytes": len(content),

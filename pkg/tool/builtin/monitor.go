@@ -30,6 +30,11 @@ const monitorMaxOutputChunk = 16000
 // 状态摘要——长时命令的输出天然稀疏，无限等 EOF 会让监视挂满 timeout。
 const monitorIdleLimit = 10 * time.Minute
 
+// monitorMaxTimeout 是显式 timeout 的封顶（票 T14/#38）：复用 bash 工具域
+// 的 maxBashTimeout（60min）——monitor 的一次调用会挂住整个回合直至终态，
+// 超长 timeout 等同无限期占用回合，封顶与 bash 同源。
+const monitorMaxTimeout = maxBashTimeout // 60min，与 bash 工具域封顶同源（票 T14/#38）
+
 const monitorDescription = `监视一个后台 bash 任务（run_in_background 启动）直到其结束、超时或被取消。
 流式推送增量输出（事件通道，非轮询心智）；任务终态（completed/failed/stopped）后返回最终状态与退出码注解。`
 const monitorSchemaJSON = `{"job_id":{"type":"string","description":"要监视的后台任务标识（启动返回的 job_id）"},"timeout":{"type":"number","description":"可选监视时长上限（秒），默认 600，到点结束监视并返回当前状态"},"interval":{"type":"number","description":"可选输出采样间隔（秒），最小 0.1，默认 0.5"}}`
@@ -96,32 +101,58 @@ func (t *MonitorTool) Execute(ctx context.Context, params map[string]interface{}
 		return nil, fmt.Errorf("background job %s not found (already cleaned up or never started)", jobID)
 	}
 
-	timeout := monitorDefaultTimeout
+	// 票 T14/#38：timeout/interval 解析抽一处（Execute 与 StreamExecute 共用），
+	// timeout 统一 clamp 封顶。
+	timeout, interval, err := monitorParams(params)
+	if err != nil {
+		return nil, err
+	}
+
+	// 票 T14/#38：非流式路径 emit 缺省为 no-op，增量会丢——聚合进缓存，
+	// 终态时随结果输出（最终输出包含增量内容，不再只给状态尾块）。
+	var chunks []string
+	collect := func(chunk string) { chunks = append(chunks, chunk) }
+	result, mErr := t.monitor(ctx, job, timeout, interval, collect)
+	if mErr == nil && len(chunks) > 0 {
+		var agg strings.Builder
+		agg.WriteString(result.Output)
+		agg.WriteString("\n监视期间捕获的增量输出：\n")
+		for _, c := range chunks {
+			agg.WriteString(c)
+		}
+		result.Output = agg.String()
+	}
+	return result, mErr
+}
+
+// monitorParams 解析并 clamp timeout/interval（票 T14/#38：Execute 与
+// StreamExecute 的两份重复逻辑抽此处）。
+func monitorParams(params map[string]interface{}) (timeout, interval time.Duration, err error) {
+	timeout = monitorDefaultTimeout
 	if raw, ok := params["timeout"]; ok && raw != nil {
-		dur, err := durationFromParam(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid timeout: %w", err)
+		dur, derr := durationFromParam(raw)
+		if derr != nil {
+			return 0, 0, fmt.Errorf("invalid timeout: %w", derr)
 		}
 		if dur > 0 {
+			// 封顶 clamp：超上限取上限（含负值外已由 durationFromParam 拒绝）。
+			if dur > monitorMaxTimeout {
+				dur = monitorMaxTimeout
+			}
 			timeout = dur
 		}
 	}
-	interval := monitorPollInterval
+	interval = monitorPollInterval
 	if raw, ok := params["interval"]; ok && raw != nil {
-		dur, err := durationFromParam(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid interval: %w", err)
+		dur, derr := durationFromParam(raw)
+		if derr != nil {
+			return 0, 0, fmt.Errorf("invalid interval: %w", derr)
 		}
-		if dur > 0 && dur < monitorPollInterval {
-			interval = dur
-		} else if dur > 0 {
+		if dur > 0 {
 			interval = dur
 		}
 	}
-
-	// 终态前逐块经 emit 推送；emit 缺省为 no-op（非流式调用）。
-	emit := func(chunk string) {}
-	return t.monitor(ctx, job, timeout, interval, emit)
+	return timeout, interval, nil
 }
 
 // StreamExecute 实现 StreamingTool：monitor 的增量输出经既有 StreamEvent
@@ -143,25 +174,11 @@ func (t *MonitorTool) StreamExecute(ctx context.Context, params map[string]inter
 		return nil, fmt.Errorf("background job %s not found (already cleaned up or never started)", jobID)
 	}
 
-	timeout := monitorDefaultTimeout
-	if raw, ok := params["timeout"]; ok && raw != nil {
-		dur, derr := durationFromParam(raw)
-		if derr != nil {
-			return nil, fmt.Errorf("invalid timeout: %w", derr)
-		}
-		if dur > 0 {
-			timeout = dur
-		}
-	}
-	interval := monitorPollInterval
-	if raw, ok := params["interval"]; ok && raw != nil {
-		dur, derr := durationFromParam(raw)
-		if derr != nil {
-			return nil, fmt.Errorf("invalid interval: %w", derr)
-		}
-		if dur > 0 {
-			interval = dur
-		}
+	// 票 T14/#38：timeout/interval 解析抽一处（Execute 与 StreamExecute 共用），
+	// timeout 统一 clamp 封顶。
+	timeout, interval, err := monitorParams(params)
+	if err != nil {
+		return nil, err
 	}
 	push := func(chunk string) {
 		if emit != nil {
@@ -172,9 +189,13 @@ func (t *MonitorTool) StreamExecute(ctx context.Context, params map[string]inter
 }
 
 // monitor 订阅循环：tail 输出文件增量推送，终态/超时/取消返回。
+// idle 接线（票 T27/#74）：连续无新增输出的时长累计达 monitorIdleLimit 时
+// 提前结束监视并返回状态摘要——长时命令的输出天然稀疏，无限等 EOF 会让
+// 监视挂满 timeout；遇新输出或任务终态即清零/退出。
 func (t *MonitorTool) monitor(ctx context.Context, job *bashJob, timeout, interval time.Duration, emit func(string)) (*tool.ToolResult, error) {
 	deadline := time.Now().Add(timeout)
 	cursor := int64(0)
+	idle := time.Duration(0)
 
 	for {
 		// 终态优先检查：终态后文件不再追加，读完剩余增量即收尾。
@@ -185,11 +206,17 @@ func (t *MonitorTool) monitor(ctx context.Context, job *bashJob, timeout, interv
 		}
 		cursor = newCursor
 		if chunk != "" {
+			idle = 0
 			emit(monitorClip(chunk))
+		} else {
+			idle += interval
 		}
 
 		if status != bashJobRunning {
 			return monitorResult(job, status, chunk, hasMore, cursor), nil
+		}
+		if idle >= monitorIdleLimit {
+			return monitorIdleResult(job, cursor, idle), nil
 		}
 		if !deadline.After(time.Now()) {
 			return monitorTimeoutResult(job, cursor, timeout), nil
@@ -251,6 +278,20 @@ func monitorResult(job *bashJob, status, chunk string, hasMore bool, cursor int6
 		fmt.Fprintf(&bld, "\n输出未读完：用 job_output cursor=%d 继续读取。", cursor)
 	}
 	return &tool.ToolResult{Success: status != bashJobFailed, Output: bld.String(), Data: data}
+}
+
+// monitorIdleResult 静默超限收尾：任务仍在运行，监视因连续无新增输出达
+// monitorIdleLimit 提前结束（票 T27/#74 idle 接线），任务本身不受影响。
+func monitorIdleResult(job *bashJob, cursor int64, idle time.Duration) *tool.ToolResult {
+	return &tool.ToolResult{
+		Success: true,
+		Output: fmt.Sprintf("监视静默超限（连续 %s 无新增输出）：任务 %s 仍在运行，监控已提前退出但任务不受影响（可用 job_output / monitor 后续跟进）。",
+			idle.Truncate(time.Second), job.id),
+		Data: map[string]any{
+			"job_id": job.id, "status": bashJobRunning, "cursor": cursor, "idle_exited": true,
+			"output_file": job.outputPath,
+		},
+	}
 }
 
 func monitorTimeoutResult(job *bashJob, cursor int64, timeout time.Duration) *tool.ToolResult {

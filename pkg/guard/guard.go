@@ -97,9 +97,14 @@ func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) 
 	if canon != "bash" && canon != "powershell" {
 		switch canon {
 		case "write", "edit", "notebookedit":
+			// 票 T03/#4：notebookedit 的真实键为 notebook_path（官方 Required），
+			// 键回落链补齐 file_path → path → notebook_path，三键皆空不误拦。
 			path, _ := params["file_path"].(string)
 			if path == "" {
 				path, _ = params["path"].(string)
+			}
+			if path == "" {
+				path, _ = params["notebook_path"].(string)
 			}
 			if path != "" && g.isProtectedPath(path) {
 				return "写类工具落保护文件 " + path, true
@@ -129,6 +134,11 @@ func (g *Guard) Evaluate(toolName string, params map[string]any) (string, bool) 
 	// 拦截——rm 拦、tee 不拦即保护面自相矛盾。
 	for _, seg := range shellmatch.SplitSegments(cmd) {
 		if reason, hit := g.segmentWriterTarget(seg); hit {
+			return reason, true
+		}
+		// 票 T03/#3：PowerShell 删除族映射进既有删除判定链——Remove-Item/
+		// del/rd 等按 rm 同罪处理（写/删不论 shell 方言走同一审批面）。
+		if reason, hit := g.psDeleteTargets(seg); hit {
 			return reason, true
 		}
 	}
@@ -897,9 +907,23 @@ func redirectTargets(cmd string) []string {
 
 // writerCommands 是以目标路径为写面的兜底命令族（票 07 / GB-209）：tee/cp/
 // mv/ln 落保护路径与重定向写同罪；sed -i 与 chmod 原地改写保护文件同罪。
+// 票 T03/#3：PowerShell 写/删等价 cmdlet 与 bash 写族同罪同判（Set-Content/
+// Out-File/New-Item/Add-Content/Copy-Item/Move-Item），与删除族 psDeleteCommands
+// 分别维护：写族走目标逐一判定（与 tee/cp 同口径），删除族按删除执行体处理。
 var writerCommands = map[string]bool{
 	"tee": true, "cp": true, "mv": true, "ln": true,
 	"sed": true, "chmod": true,
+	// PowerShell 写族（票 T03/#3）：cmdlet 名与 bash 侧别名一并入表。
+	"set-content": true, "out-file": true, "new-item": true, "add-content": true,
+	"copy-item": true, "move-item": true,
+	"sc": true, "ni": true, "ac": true, "copy": true, "mi": true,
+}
+
+// psDeleteCommands 是 PowerShell 删除族（票 T03/#3）：Remove-Item 及别名
+//（ri/del/erase/rd）。bash 侧 rm/rmdir 已由 IsCriticalRemoval 覆盖，这里只
+// 需把 PS 删除执行体映射进既有删除判定链（命令名对齐后走同一目标判定）。
+var psDeleteCommands = map[string]bool{
+	"remove-item": true, "ri": true, "del": true, "erase": true, "rd": true,
 }
 
 // segmentWriterTarget 判定单个段内的写命令族目标是否落保护路径。目标抽取：
@@ -934,6 +958,31 @@ func (g *Guard) segmentWriterTarget(seg string) (string, bool) {
 		}
 		if g.isProtectedPath(w) {
 			return "bash 写命令族 " + name + " 落保护文件 " + w, true
+		}
+	}
+	return "", false
+}
+
+// psDeleteTargets 判定单段内 PowerShell 删除 cmdlet 的目标是否落 critical/
+// protected 面（票 T03/#3）。剥路径前缀与包装命令后按命令名比对
+// psDeleteCommands；目标 token 复用 tokenCriticalDeletion（变量/命令替换从严
+// 口径与 rm 一致）。
+func (g *Guard) psDeleteTargets(seg string) (string, bool) {
+	fields := strings.Fields(shellmatch.Normalize(shellmatch.StripWrappers(strings.TrimSpace(shellmatch.StripEnvPrefixes(seg)))))
+	if len(fields) == 0 {
+		return "", false
+	}
+	fields = stripCommandPrefixes(fields)
+	if !psDeleteCommands[strings.ToLower(fields[0])] {
+		return "", false
+	}
+	name := strings.ToLower(fields[0])
+	for _, tok := range fields[1:] {
+		if strings.HasPrefix(tok, "-") && tok != "-" && tok != "--" {
+			continue
+		}
+		if reason, hit := g.tokenCriticalDeletion(tok); hit {
+			return "PowerShell 删除族 " + name + " " + reason, true
 		}
 	}
 	return "", false

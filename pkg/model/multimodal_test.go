@@ -112,7 +112,7 @@ func TestConvertContentBlocks_Empty(t *testing.T) {
 	if len(result) != 1 {
 		t.Fatalf("expected fallback block, got %d", len(result))
 	}
-	if text := result[0].GetText(); text == nil || *text != "." {
+	if text := result[0].GetText(); text == nil || *text != emptyUserPlaceholder {
 		t.Fatalf("expected fallback '.', got %v", text)
 	}
 }
@@ -125,7 +125,7 @@ func TestConvertContentBlocks_EmptyTextFallback(t *testing.T) {
 	if len(result) != 1 {
 		t.Fatalf("expected 1 block, got %d", len(result))
 	}
-	if text := result[0].GetText(); text == nil || *text != "." {
+	if text := result[0].GetText(); text == nil || *text != emptyUserPlaceholder {
 		t.Fatalf("expected '.', got %v", text)
 	}
 }
@@ -203,7 +203,7 @@ func TestConvertContentBlocks_SkipsEmptyImageAndDoc(t *testing.T) {
 	if len(result) != 1 {
 		t.Fatalf("expected 1 fallback block, got %d", len(result))
 	}
-	if text := result[0].GetText(); text == nil || *text != "." {
+	if text := result[0].GetText(); text == nil || *text != emptyUserPlaceholder {
 		t.Fatalf("expected '.', got %v", text)
 	}
 }

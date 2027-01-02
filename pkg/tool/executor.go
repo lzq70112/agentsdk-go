@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,13 +16,35 @@ import (
 // Executor wires tool registry lookup with sandbox enforcement.
 // A nil sandbox manager disables enforcement.
 type Executor struct {
-	registry      *Registry
-	sandbox       *sandbox.Manager
-	persister     *OutputPersister
-	maxOutputSize int
+	registry       *Registry
+	sandbox        *sandbox.Manager
+	persister      *OutputPersister
+	maxOutputSize  int
+	perToolTimeout time.Duration
 }
 
 const defaultMaxToolOutputSize = 100 * 1024
+
+// truncationNoPersisterMarker 附加在「超出输出上限被截断、且未配置
+// OutputPersister」的结果尾部（票 26 / GAP #73）——此前截断只有文本尾巴，
+// 无结构化标记可判定。
+const truncationNoPersisterMarker = "[truncated: no_persister]"
+
+// TimeoutProvider 允许工具声明自身执行超时（优先于 Executor 兜底）。
+type TimeoutProvider interface {
+	Timeout() time.Duration
+}
+
+// perToolTimeoutOf 解析单次工具调用的有效超时：工具显式声明优先，未声明
+// 时用 executor 兜底（<=0 表示不启用）。
+func perToolTimeoutOf(tool Tool, fallback time.Duration) time.Duration {
+	if provider, ok := tool.(TimeoutProvider); ok {
+		if d := provider.Timeout(); d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
 
 // NewExecutor constructs an executor backed by the provided registry. When
 // registry is nil a fresh Registry is created so callers never receive a nil
@@ -65,23 +88,57 @@ func (e *Executor) Execute(ctx context.Context, call Call) (*CallResult, error) 
 		return nil, err
 	}
 
+	// 票 11（gap-fix #9）：主链路 schema 校验。此前校验仅存于 Registry.Execute
+	//（runtime_tool_executor 主链路经本方法直达工具实现，required/enum/type
+	// 全不校验）。与本方法同一 registry 的 validator（DefaultValidator 缺省）
+	// 同口径先校验，错误形态与 Registry.Execute 一致（"tool %s validation
+	// failed: %w"）。Registry.Execute 自行校验、不经本方法，无双份开销。
+	if schema := tool.Schema(); schema != nil {
+		e.registry.mu.RLock()
+		validator := e.registry.validator
+		e.registry.mu.RUnlock()
+		if validator != nil {
+			if err := validator.Validate(call.Params, schema); err != nil {
+				return nil, fmt.Errorf("tool %s validation failed: %w", call.Name, err)
+			}
+		}
+	}
+
 	params := call.cloneParams()
 	started := time.Now()
 	var (
 		res     *ToolResult
 		execErr error
 	)
+	// 票 26 / GAP #73：per-tool 超时兜底。工具显式声明的 Timeout（TimeoutProvider）
+	// 优先；未声明时套 executor 兜底上限（未配置兜底则不包装）——防止单个工具
+	// 卡死挂住整个回合。
+	if timeout := perToolTimeoutOf(tool, e.perToolTimeout); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	if streamingTool, ok := tool.(StreamingTool); ok && call.StreamSink != nil {
 		res, execErr = streamingTool.StreamExecute(ctx, params, call.StreamSink)
 	} else {
 		res, execErr = tool.Execute(ctx, params)
+	}
+	if execErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && perToolTimeoutOf(tool, e.perToolTimeout) > 0 {
+		execErr = fmt.Errorf("tool %s timeout after %s: %w", call.Name, perToolTimeoutOf(tool, e.perToolTimeout), execErr)
 	}
 	if e.persister != nil && res != nil {
 		// MaybePersist errors are logged internally; ignore return value
 		e.persister.MaybePersist(call, res) //nolint:errcheck
 	}
 	if res != nil {
+		truncatedNoPersister := e.persister == nil && res.OutputRef == nil
 		applyOutputLimit(tool, res, e.maxOutputSize)
+		// 票 26 / GAP #73：未配 persister 时截断只发生在 applyOutputLimit 的
+		// 文本尾巴，无结构化标记——在截断说明行内附加常量标记供运行时/测试
+		// 可靠判定（含在 `[truncated, ...]` 行内，不破坏既有尾部断言格式）。
+		if truncatedNoPersister && strings.Contains(res.Output, "[truncated") {
+			res.Output = strings.Replace(res.Output, "[truncated,", "[truncated: no_persister,", 1)
+		}
 	}
 	cr := &CallResult{
 		Call:        call,
@@ -132,6 +189,19 @@ func (e *Executor) WithSandbox(sb *sandbox.Manager) *Executor {
 	}
 	clone := *e
 	clone.sandbox = sb
+	return &clone
+}
+
+// WithPerToolTimeout 设置 per-tool 超时兜底（票 26 / GAP #73）：工具显式
+// 声明 Timeout 优先；<=0 关闭兜底。
+func (e *Executor) WithPerToolTimeout(d time.Duration) *Executor {
+	if e == nil {
+		exec := NewExecutor(nil, nil)
+		exec.perToolTimeout = d
+		return exec
+	}
+	clone := *e
+	clone.perToolTimeout = d
 	return &clone
 }
 

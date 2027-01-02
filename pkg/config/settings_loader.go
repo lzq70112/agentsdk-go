@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,12 @@ import (
 )
 
 var filepathAbs = filepath.Abs
+
+// userHomeDirFunc 是 os.UserHomeDir 的可注入缝（票 36 #110 测试用）。
+var userHomeDirFunc = os.UserHomeDir
+
+// errHomeUnavailable 模拟 home 解析失败（票 36 #110 测试用）。
+var errHomeUnavailable = errors.New("home unavailable")
 
 // SettingsLoader composes settings using the simplified precedence model.
 // Higher-priority layers override lower ones while preserving unspecified fields.
@@ -46,10 +53,16 @@ func (l *SettingsLoader) Load() (*Settings, error) {
 	home := strings.TrimSpace(os.Getenv("HOME"))
 	if home == "" {
 		var homeErr error
-		home, homeErr = os.UserHomeDir()
+		home, homeErr = userHomeDirFunc()
 		if homeErr != nil {
 			home = ""
 		}
+	}
+	if home == "" {
+		// 票 36 #110：home 解析失败会让 global/global-local 两层静默跳过，
+		// 用户级 settings 丢失无感知。跳层行为不变（降级条目最小修复），
+		// 但以非 verbose 级别 warn 说明跳过了哪层与原因。
+		log.Printf("settings: [warn] global layer skipped: user home directory unavailable (HOME unset and os.UserHomeDir failed); user-level ~/.agents/settings.json and settings.local.json are NOT applied")
 	}
 
 	layers := []struct {
@@ -237,4 +250,19 @@ func applySettingsLayerCandidates(dst *Settings, name string, paths []string, fi
 // applySettingsLayer is kept for internal tests that target edge branches.
 func applySettingsLayer(dst *Settings, name, path string, filesystem *FS) error {
 	return applySettingsLayerCandidates(dst, name, []string{path}, filesystem, true)
+}
+
+// captureStdlog 捕获标准 log 输出（票 36 #110 测试辅助：assert warn 日志）。
+func captureStdlog(fn func()) string {
+	var buf bytes.Buffer
+	flags := log.Flags()
+	out := log.Writer()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(out)
+		log.SetFlags(flags)
+	}()
+	fn()
+	return buf.String()
 }

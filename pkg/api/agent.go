@@ -97,8 +97,10 @@ type Runtime struct {
 	workdirOverrides *toolbuiltin.SessionWorkdirOverrides
 	// setupEmitted 是 Setup hook 已发记账（票 05 hooks batch2）：会话 ID →
 	// 已发。同一 Runtime 复跑多回合时 Setup 仅首回合发一次。
-	setupEmitted map[string]bool
-	memory    *memoryRuntime
+	// 票 06 #6：并发 Run 时 map 并发写会 fatal panic，读写一律走 setupEmittedMu。
+	setupEmitted   map[string]bool
+	setupEmittedMu sync.Mutex
+	memory         *memoryRuntime
 	// fileStates 是会话 → 文件状态表，为内置 read/edit/write 提供"先读后写"
 	// 前置与外部修改检测（未初始化时工具行为与历史版本一致）。
 	fileStates *sessionFileStates
@@ -136,8 +138,14 @@ type Runtime struct {
 	activeRuns map[string]*activeRun
 
 	// injectMu 保护 injectQueues（会话 → DEFER 排队的注入），回合结束时 drain。
+	// injectCond 广播队列裁决完成：reminder 引擎据此在排队交付后再记触发
+	// 冷却（票 08 #52，防 busy+DEFER 把规则静默吞掉）。
 	injectMu     sync.Mutex
+	injectCond   *sync.Cond
 	injectQueues map[string][]Injection
+	// injectDelivery 是队列投递的递增序号：每轮 drain 后 +1，等待方凭它判断
+	// 「自己排队的那一批是否已被裁决（落盘或丢弃）」。
+	injectDelivery uint64
 
 	// steerMu 保护 steerQueues（会话 → 运行中收到的用户插话），runLoop 在
 	// 工具批次与下一轮模型调用之间 drain 进 history（轮间 fold），回合结束
@@ -426,6 +434,8 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		// 器；无磁盘 settings 源（纯内存配置）时为 nil，零行为变化。
 		settingsAllowReload: settingsAllowReload,
 	}
+	// 票 08 #52：队列裁决广播条件变量（与 injectMu 配对）。
+	rt.injectCond = sync.NewCond(&rt.injectMu)
 	if subagent != nil {
 		subagent.bindRuntime(rt)
 	}
@@ -498,6 +508,7 @@ func applyStreamStallFromSettings(opts Options, settings *config.Settings) Optio
 		}
 	}
 	if cfg.FallbackEnabled != nil {
+		opts.StreamStall.FallbackSet = cfg.FallbackEnabled
 		opts.StreamStall.FallbackEnabled = *cfg.FallbackEnabled
 	}
 	return opts
@@ -505,6 +516,43 @@ func applyStreamStallFromSettings(opts Options, settings *config.Settings) Optio
 
 func (rt *Runtime) endRun() {
 	rt.runWG.Done()
+}
+
+// hasActiveRun 报告会话是否有在途回合（票 07 #53：同会话并发 Run 拒绝）。
+func (rt *Runtime) hasActiveRun(sessionID string) bool {
+	if rt == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	rt.activeMu.Lock()
+	defer rt.activeMu.Unlock()
+	_, ok := rt.activeRuns[sessionID]
+	return ok
+}
+
+// emitSessionStartHook 在会话首个 Run/RunStream 回合入口发布 SessionStart
+// （票 07 #16：此前 adapter.SessionStart 全仓无调用点，settings.SessionStart
+// 为死配置）。对齐官方语义：会话启动（每次 Run 开新会话）触发一次，载荷
+// 携带会话 ID 与入口来源。旁路事件，失败仅记日志；录制经 prep.recorder
+// 与 SessionEnd 同口径。无会话级记账——Run 每次调用即一次会话启动事件，
+// 与 SessionEnd 生命周期对称。
+func (rt *Runtime) emitSessionStartHook(sessionID string, recorder *hookRecorder) {
+	if rt.hooks == nil {
+		return
+	}
+	evt := hooks.Event{
+		Type:      hooks.SessionStart,
+		SessionID: sessionID,
+		Payload: hooks.SessionStartPayload{
+			SessionID: sessionID,
+			Source:    "api",
+		},
+	}
+	if err := rt.hooks.Publish(evt); err != nil {
+		runtimeLogger.warnf("agentsdk: SessionStart hook failed: session=%s err=%v", sessionID, err)
+	}
+	if recorder != nil {
+		recorder.Record(evt)
+	}
 }
 
 // Run executes the unified pipeline synchronously.
@@ -524,25 +572,55 @@ func (rt *Runtime) Run(ctx context.Context, req Request) (*Response, error) {
 	}
 	req.SessionID = sessionID
 
+	// 票 07 #53：同会话互斥——已有在途回合时拒绝并发 Run
+	//（ErrConcurrentExecution，对齐官方「同一会话不并发执行」语义）。
+	if rt.hasActiveRun(sessionID) {
+		return nil, fmt.Errorf("%w: session %s", ErrConcurrentExecution, sessionID)
+	}
+
 	prep, err := rt.prepare(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-
-	// 登记可取消的在途回合：用户经 CancelSession 取消时，把 history 回滚到
+	// 票 07 #16：会话启动触发 SessionStart hook（对齐官方语义，旁路事件）。
+	rt.emitSessionStartHook(sessionID, prep.recorder)
 	// 回合开始前（含本轮用户消息），并把结果报告为 context.Canceled。
+	// 票 07 #53：Options.Timeout > 0 时消费为单回合 deadline（对齐官方回合
+	// 超时语义），到点按 ctx 取消路径收尾。
 	runCtx, cancel := context.WithCancel(prep.ctx)
+	if rt.opts.Timeout > 0 {
+		var cancelTimeout context.CancelFunc
+		runCtx, cancelTimeout = context.WithTimeout(runCtx, rt.opts.Timeout)
+		defer cancelTimeout()
+	}
 	defer cancel()
 	prep.ctx = runCtx
 	run := rt.beginActiveRun(sessionID, cancel, prep.history.All())
 	defer rt.endActiveRun(run)
 
+	// 票 T31 #82：sync Run 与 RunStream 收尾同语义——退出路径补发 SessionEnd
+	// hook（reason 按 completed/canceled/error，旁路事件，失败仅记日志）。
+	// 此前仅 async 路径发，H-05 对同步面偏宽。
+	reason := "completed"
+	defer func() {
+		if rt.hooks != nil {
+			//nolint:errcheck // session end events are non-critical notifications
+			rt.hooks.Publish(hooks.Event{
+				Type:      hooks.SessionEnd,
+				SessionID: sessionID,
+				Payload:   hooks.SessionEndPayload{SessionID: sessionID, Reason: reason},
+			})
+		}
+	}()
+
 	result, err := rt.runAgent(prep)
-	if run.rollbackRequested() && errors.Is(err, context.Canceled) {
-		prep.history.Replace(run.snapshot)
-		return nil, context.Canceled
-	}
 	if err != nil {
+		if run.rollbackRequested() && errors.Is(err, context.Canceled) {
+			prep.history.Replace(run.snapshot)
+			reason = "canceled"
+			return nil, context.Canceled
+		}
+		reason = "error"
 		return nil, err
 	}
 	// 回合正常完成：触发后台记忆抽取（canceled/error 路径不经过此处）。
@@ -565,6 +643,11 @@ func (rt *Runtime) RunStream(ctx context.Context, req Request) (<-chan StreamEve
 	}
 	req.SessionID = sessionID
 
+	// 票 07 #53：同会话互斥（与 Run 同口径）。
+	if rt.hasActiveRun(sessionID) {
+		return nil, fmt.Errorf("%w: session %s", ErrConcurrentExecution, sessionID)
+	}
+
 	if err := rt.beginRun(); err != nil {
 		return nil, err
 	}
@@ -576,7 +659,10 @@ func (rt *Runtime) RunStream(ctx context.Context, req Request) (<-chan StreamEve
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	progressMW := newProgressMiddleware(progressChan)
+	// GAP #81：ctx 取消（StreamCancel 等）后 progress 事件丢弃不再静默——
+	// 计入 dropStats，回合收尾时打点日志，宿主可感知 SSE 缺口。
+	dropStats := &progressDropStats{}
+	progressMW := newProgressMiddlewareWithStats(progressChan, dropStats)
 	ctxWithEmit := withStreamEmit(baseCtx, progressMW.streamEmit())
 	// 注入真 delta 透传状态：BeforeAgent 重置、回调透传 delta 时置位、AfterAgent 据此跳过假重放。
 	ctxWithEmit = context.WithValue(ctxWithEmit, streamForwardStateCtxKey, &streamForwardState{})
@@ -590,9 +676,17 @@ func (rt *Runtime) RunStream(ctx context.Context, req Request) (<-chan StreamEve
 			out <- StreamEvent{Type: EventError, Output: err.Error(), IsError: &isErr}
 			return
 		}
+		// 票 07 #16：会话启动触发 SessionStart hook（与 Run 同口径，旁路事件）。
+		rt.emitSessionStartHook(req.SessionID, prep.recorder)
 
 		// 登记可取消的在途回合：用户经 CancelSession 取消时回滚本轮写入的 history。
+		// 票 07 #53：Options.Timeout > 0 时消费为单回合 deadline（与 Run 同口径）。
 		runCtx, cancel := context.WithCancel(prep.ctx)
+		if rt.opts.Timeout > 0 {
+			var cancelTimeout context.CancelFunc
+			runCtx, cancelTimeout = context.WithTimeout(runCtx, rt.opts.Timeout)
+			defer cancelTimeout()
+		}
 		prep.ctx = runCtx
 		run := rt.beginActiveRun(req.SessionID, cancel, prep.history.All())
 		defer rt.endActiveRun(run)
@@ -636,6 +730,12 @@ func (rt *Runtime) RunStream(ctx context.Context, req Request) (<-chan StreamEve
 		result, runErr = rt.runAgentWithMiddleware(prep, progressMW)
 		close(progressChan)
 		<-done
+		// GAP #81：丢弃记账在收尾时暴露——非零即打日志，说明本回合有
+		// progress 事件因 ctx 取消未送达。
+		if dropped := dropStats.dropped.Load(); dropped > 0 {
+			runtimeLogger.warnf("[api:RunStream] session=%s progress events dropped after cancel: %d",
+				req.SessionID, dropped)
+		}
 
 		if run.rollbackRequested() && errors.Is(runErr, context.Canceled) {
 			prep.history.Replace(run.snapshot)
@@ -844,9 +944,9 @@ func (rt *Runtime) UpdateSettings(s *config.Settings) {
 // "sse" (URL), or "http" (URL).
 //
 // 票14 幂等语义：同名 server（按 serverID=spec 判定）已注册时直接返回 nil
-//（重复注册不重建连接、不报错），宿主 Admin 端点的重复下发天然收敛。
+// （重复注册不重建连接、不报错），宿主 Admin 端点的重复下发天然收敛。
 // deferred 面联动：server 标记 Deferred 时其工具在注册后并入 deferredToolState
-//——下发过滤、<available-deferred-tools> 清单段与 ToolSearch 发现面（注册表现读）
+// ——下发过滤、<available-deferred-tools> 清单段与 ToolSearch 发现面（注册表现读）
 // 当回合即生效，修复票11 注记的「动态注册后下发过滤不生效」边界。
 func (rt *Runtime) AddMCPServer(ctx context.Context, name string, cfg config.MCPServerConfig) error {
 	if rt == nil {

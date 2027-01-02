@@ -124,15 +124,23 @@ func (exitPlanModeTool) Execute(_ context.Context, _ map[string]interface{}) (*t
 }
 
 // effectivePermMode 返回当前会话的生效权限模式：plan 态覆盖为 plan；
-// 批准退出后恢复记录值；无 plan 态时回落会话回调（sessionPermModeFor，
-// 审批档位票 03 前置）再回落配置模式。
+// 退出 plan 后不回放进入时快照（票 06 #22：plan 期间宿主经 SessionPermMode
+// 改档收权，回放旧快照会绕过新档），回落现解析 sessionPermModeFor()。
+// settings plan 起步的会话（restoreMode=""）例外：其"执行模式"是非 plan
+// ——批准退出后须能执行计划（票 09 验收语义）；现解析值仍为静态 plan
+//（无会话回调覆盖改档）时回落为未配置 ""，否则会被重新拉回 plan 只读态。
 func (t *runtimeToolExecutor) effectivePermMode() string {
 	if t.planModes != nil {
 		if st, ok := t.planModes.get(t.sessionID); ok {
 			if st.active {
 				return "plan"
 			}
-			return st.restoreMode
+			if st.restoreMode == "" {
+				if resolved := t.sessionPermModeFor(); resolved != "plan" {
+					return resolved
+				}
+				return ""
+			}
 		}
 	}
 	return t.sessionPermModeFor()

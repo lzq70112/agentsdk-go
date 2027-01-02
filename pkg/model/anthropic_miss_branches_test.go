@@ -74,7 +74,8 @@ func TestAnthropicDoWithRetry_CtxDoneDuringBackoff(t *testing.T) {
 		if attempts == 1 {
 			time.AfterFunc(5*time.Millisecond, cancel)
 		}
-		return errors.New("retry")
+		// 票 19 / #100：未知错误不再重试，改用 5xx 保持「backoff 期间取消」意图。
+		return &anthropicsdk.Error{StatusCode: 500}
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context canceled, got %v", err)
@@ -96,8 +97,8 @@ func TestAnthropicConvertMessages_FallbackUserMessage(t *testing.T) {
 	if len(params) != 1 {
 		t.Fatalf("expected fallback message, got %d", len(params))
 	}
-	if got := params[0].Content[0].GetText(); got == nil || *got != "." {
-		t.Fatalf("expected '.' fallback, got %v", got)
+	if got := params[0].Content[0].GetText(); got == nil || *got != emptyUserPlaceholder {
+		t.Fatalf("expected zero-width-space fallback, got %v", got)
 	}
 }
 
@@ -148,11 +149,11 @@ func TestAnthropicConvertContentBlocks_UnknownTypeFallsBack(t *testing.T) {
 		t.Fatalf("expected fallback block, got %d", len(out))
 	}
 	text := out[0].GetText()
-	if text == nil || *text != "." {
+	if text == nil || *text != emptyUserPlaceholder {
 		b, err := json.Marshal(out[0])
 		if err != nil {
 			t.Fatalf("marshal output: %v", err)
 		}
-		t.Fatalf("expected '.' fallback, got %v (%s)", text, string(b))
+		t.Fatalf("expected zero-width-space fallback, got %v (%s)", text, string(b))
 	}
 }

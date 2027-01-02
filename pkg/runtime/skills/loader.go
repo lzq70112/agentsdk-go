@@ -81,6 +81,11 @@ func (t *ToolList) UnmarshalYAML(value *yaml.Node) error {
 	var tools []string
 	switch value.Kind {
 	case yaml.ScalarNode:
+		// 票 T28/#91：非字符串标量（int/bool/float）拒绝——静默收进清单会让
+		// 数字/布尔字面量变成工具名，零收窄还无告警。
+		if value.Tag != "!!str" {
+			return fmt.Errorf("allowed-tools: expected string, got %s (%q)", value.Tag, value.Value)
+		}
 		for _, entry := range strings.Split(value.Value, ",") {
 			tool := strings.TrimSpace(entry)
 			if tool != "" {
@@ -89,7 +94,7 @@ func (t *ToolList) UnmarshalYAML(value *yaml.Node) error {
 		}
 	case yaml.SequenceNode:
 		for i, entry := range value.Content {
-			if entry.Kind != yaml.ScalarNode {
+			if entry.Kind != yaml.ScalarNode || entry.Tag != "!!str" {
 				return fmt.Errorf("allowed-tools[%d]: expected string", i)
 			}
 			tool := strings.TrimSpace(entry.Value)
@@ -129,7 +134,7 @@ type SkillMetadata struct {
 	AllowedTools          ToolList          `yaml:"allowed-tools,omitempty"`
 	Paths                 []string          `yaml:"paths,omitempty"`
 	// DisableAutoActivation 是指针以区分「未写」与「显式 false」：
-	// 未写时默认禁用自动激活（见 skillFileToRegistration 的推导）。
+	// 未写时默认参与自动激活（false，对齐官方；见 skillFileToRegistration）。
 	DisableAutoActivation *bool `yaml:"disable-auto-activation,omitempty"`
 }
 
@@ -161,10 +166,23 @@ func LoadFromFS(opts LoaderOptions) ([]SkillRegistration, []error) {
 		projectFS = config.NewFS(opts.ProjectRoot, nil)
 	}
 
+	userDir := ""
+	if opts.EnableUser && strings.TrimSpace(opts.UserHome) != "" {
+		userDir = filepath.Join(opts.UserHome, ".agents", "skills")
+	}
+
 	agentsDir := filepath.Join(opts.ProjectRoot, ".agents", "skills")
 	files, loadErrs := loadSkillDirFn(agentsDir, projectFS)
 	errs = append(errs, loadErrs...)
 	allFiles = append(allFiles, files...)
+	// 用户级技能源（对齐 Claude Code ~/.claude/skills）：EnableUser=true 且
+	// UserHome 非空时生效。先扫用户级再扫项目级，同名去重时后到者（项目级）
+	// 胜出且不算 duplicate 错误——覆盖是官方优先级语义。
+	if userDir != "" {
+		userFiles, userErrs := loadSkillDirFn(userDir, projectFS)
+		errs = append(errs, userErrs...)
+		allFiles = append(allFiles, userFiles...)
+	}
 	if opts.EmbedFS != nil {
 		embedFiles, embedErrs := loadEmbeddedSkillDir(opts.ProjectRoot, opts.EmbedFS)
 		errs = append(errs, embedErrs...)
@@ -175,13 +193,26 @@ func LoadFromFS(opts LoaderOptions) ([]SkillRegistration, []error) {
 		return nil, errs
 	}
 
-	seen := map[string]string{}
+	seen := map[string]SkillFile{}
+	// 先到者优先：用户级（先扫）→ embed → 项目级（后扫）。同名覆盖时记 debug
+	// 级提示进 errs 无现成通道，静默覆盖对齐官方语义（项目级压用户级）；
+	// 同级（项目级内部/embed 内部）重复仍报 duplicate。
 	for _, file := range allFiles {
 		if prev, ok := seen[file.Metadata.Name]; ok {
-			errs = append(errs, fmt.Errorf("skills: duplicate skill %q at %s (already from %s)", file.Metadata.Name, file.Path, prev))
+			prevIsUser := userDir != "" && strings.HasPrefix(prev.Path, userDir)
+			fileIsUser := userDir != "" && strings.HasPrefix(file.Path, userDir)
+			if prevIsUser != fileIsUser {
+				// 用户级与项目级/embed 同名：项目级覆盖用户级，不算 duplicate。
+				if prevIsUser {
+					seen[file.Metadata.Name] = file
+					registrations = append(registrations, skillFileToRegistration(file))
+				}
+				continue
+			}
+			errs = append(errs, fmt.Errorf("skills: duplicate skill %q at %s (already from %s)", file.Metadata.Name, file.Path, prev.Path))
 			continue
 		}
-		seen[file.Metadata.Name] = file.Path
+		seen[file.Metadata.Name] = file
 
 		registrations = append(registrations, skillFileToRegistration(file))
 	}
@@ -201,12 +232,11 @@ func skillFileToRegistration(file SkillFile) SkillRegistration {
 		Description: skillDisplayDescription(file.Metadata),
 		Metadata:    buildDefinitionMetadata(file),
 	}
-	// 默认禁用自动激活：技能只经清单/点名进入上下文；显式写
-	// disable-auto-activation: false 的技能才参与 Match 自动触发。
+	// 默认对齐官方语义（票 T28/#76）：未写 disable-auto-activation 时技能
+	// 参与自动激活（false）；显式写 true 才禁用（只经清单/点名进入上下文）。
+	// 历史默认 true 与官方相反，属早期保守取值，本票纠正。
 	if file.Metadata.DisableAutoActivation != nil {
 		def.DisableAutoActivation = *file.Metadata.DisableAutoActivation
-	} else {
-		def.DisableAutoActivation = true
 	}
 	if len(file.Metadata.Paths) > 0 {
 		def.Matchers = append(def.Matchers, PathMatcher{Patterns: append([]string(nil), file.Metadata.Paths...)})
@@ -706,6 +736,22 @@ type lazySkillHandler struct {
 	loadErr error
 	loaded  bool
 	modTime time.Time
+	size    int64
+}
+
+// cachedBodyBytes 返回缓存 body 字节数（size 比对兜底用，避免 FAT/2s 粒度
+// FS 上 mtime 未变但内容被同尺寸外覆盖的漏检——同刻覆盖写且 size 变化时
+// 强制重载）。
+func (h *lazySkillHandler) cachedBodyBytes() []byte {
+	if output, ok := h.cached.Output.(map[string]any); ok {
+		if body, ok := output["body"].(string); ok {
+			return []byte(body)
+		}
+		if raw, ok := output["body"].([]byte); ok {
+			return raw
+		}
+	}
+	return nil
 }
 
 func (h *lazySkillHandler) Execute(_ context.Context, _ ActivationContext) (Result, error) {
@@ -721,7 +767,7 @@ func (h *lazySkillHandler) Execute(_ context.Context, _ ActivationContext) (Resu
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.loaded && !info.ModTime().After(h.modTime) {
+	if h.loaded && !info.ModTime().After(h.modTime) && int64(len(h.cachedBodyBytes())) == info.Size() {
 		if h.loadErr != nil {
 			return Result{}, h.loadErr
 		}
@@ -731,6 +777,7 @@ func (h *lazySkillHandler) Execute(_ context.Context, _ ActivationContext) (Resu
 	h.cached, h.loadErr = loadSkillContent(h.file)
 	h.loaded = true
 	h.modTime = info.ModTime()
+	h.size = info.Size()
 
 	if h.loadErr != nil {
 		return Result{}, h.loadErr

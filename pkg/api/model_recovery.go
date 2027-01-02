@@ -35,7 +35,11 @@ func (rt *Runtime) completeWithRecovery(ctx context.Context, mdl model.Model, re
 				reactiveRetried = true
 				if comp := rt.reactiveCompactor(); comp != nil && hist != nil {
 					if _, compactErr := comp.reactiveCompact(ctx, hist, mdl, strings.TrimSpace(normalized.SessionID)); compactErr != nil {
-						return nil, compactErr
+						// 票 08 #28：空摘要降级路径（errPromptTooLongDegraded）
+						// 已完成裁头回收，不算失败——历史已缩，重试一次。
+						if !errors.Is(compactErr, errPromptTooLongDegraded) {
+							return nil, compactErr
+						}
 					}
 					// 重试请求与 runLoop 同源：经请求组装层产出（摘要段 + 水位线
 					// 后按修剪状态过滤），三条压缩路径共用同一组装点。

@@ -1,16 +1,21 @@
 package toolbuiltin
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/ianaindex"
 
 	"github.com/lzq70112/agentsdk-go/pkg/sandbox"
 	"github.com/lzq70112/agentsdk-go/pkg/tool"
@@ -500,6 +505,11 @@ func (w *WebFetchTool) fetch(ctx context.Context, fetchURL string) (string, stri
 		}
 	}
 	finalURL := resp.Request.URL.String()
+	// 票 24 #69：编码防护 —— 非文本 Content-Type 或含 NUL 判二进制拒绝；
+	// UTF-8 校验失败尝试按 charset 解码，仍失败则明确拒绝，不把乱码注入上下文。
+	if msg, ok := webFetchEncodingGuard(&body, resp.Header.Get("Content-Type")); !ok {
+		return "", finalURL, false, errors.New("webfetch: " + msg)
+	}
 	content := webFetchBodyToText(body, resp.Header.Get("Content-Type"))
 
 	if resp.StatusCode >= 400 {
@@ -559,6 +569,47 @@ func upgradeToHTTPS(rawURL string) string {
 		return rawURL
 	}
 	return "https://" + rest
+}
+
+// webFetchEncodingGuard 实现票 24 #69 的编码防护，body 可能被就地替换为解码
+// 后的字节。返回 (msg, ok)：ok=true 放行；ok=false 时 msg 是给模型的拒绝说明。
+// 规则：
+//  1. 非 text/*、application/json、XML 类 Content-Type → 判二进制拒绝；
+//  2. body 含 NUL 字节 → 二进制拒绝；
+//  3. utf8.Valid 失败 → 尝试按 Content-Type charset 解码；无 charset 或解码
+//     失败 → 乱码拒绝（不注入乱码）。
+func webFetchEncodingGuard(body *[]byte, contentType string) (string, bool) {
+	ct := strings.ToLower(contentType)
+	isText := strings.HasPrefix(ct, "text/") ||
+		strings.Contains(ct, "application/json") ||
+		strings.Contains(ct, "+xml") ||
+		strings.Contains(ct, "application/xml") ||
+		strings.Contains(ct, "application/javascript") ||
+		ct == ""
+	if !isText {
+		return fmt.Sprintf("response is binary/non-text content (Content-Type: %s); refusing to include it in context", contentType), false
+	}
+	if bytes.IndexByte(*body, 0) >= 0 {
+		return "response body contains NUL bytes and looks binary; refusing to include it in context", false
+	}
+	if utf8.Valid(*body) {
+		return "", true
+	}
+	_, params, err := mime.ParseMediaType(contentType)
+	if err == nil {
+		if cs := strings.TrimSpace(params["charset"]); cs != "" {
+			enc, encErr := ianaindex.MIME.Encoding(cs)
+			if encErr == nil && enc != nil {
+				decoded, decErr := enc.NewDecoder().Bytes(*body)
+				if decErr != nil {
+					return fmt.Sprintf("response body is not valid UTF-8 and charset decoding failed (charset: %s); refusing to include garbled content", cs), false
+				}
+				*body = decoded
+				return "", true
+			}
+		}
+	}
+	return "response body is not valid UTF-8 and no decodable charset was declared; refusing to include garbled content", false
 }
 
 // webFetchBodyToText 把响应体转纯文本：HTML 剥 script/style 后去标签换行，

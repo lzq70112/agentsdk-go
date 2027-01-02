@@ -19,9 +19,10 @@ func registryPaths(root string) (string, string) {
 	return filepath.Join(root, registryFileName), filepath.Join(root, knownMarketplacesFileNm)
 }
 
-// loadRegistry reads installed_plugins.json. A missing or corrupted file is
-// treated as an empty registry (re-install restores it), matching the
-// tolerant-recovery pattern used elsewhere in the SDK.
+// loadRegistry reads installed_plugins.json. A missing file is an empty
+// registry (re-install restores it); a corrupted file returns an error instead
+// of silently degrading to empty (票 35 #118: silent empty table made every
+// installed plugin vanish without a trace — callers surface the error).
 func loadRegistry(root string) ([]InstalledEntry, error) {
 	path, _ := registryPaths(root)
 	data, err := os.ReadFile(path)
@@ -33,7 +34,7 @@ func loadRegistry(root string) ([]InstalledEntry, error) {
 	}
 	var reg installedRegistry
 	if err := json.Unmarshal(data, &reg); err != nil {
-		return nil, nil // corrupted: treated as empty
+		return nil, fmt.Errorf("plugin: decode %s (corrupted registry): %w", path, err)
 	}
 	return reg.Plugins, nil
 }
@@ -49,8 +50,8 @@ func saveRegistry(root string, entries []InstalledEntry) error {
 	return atomicWrite(path, data)
 }
 
-// loadKnownMarketplaces reads known_marketplaces.json; missing or corrupted
-// yields an empty list.
+// loadKnownMarketplaces reads known_marketplaces.json; missing yields an empty
+// list, corrupted returns an error (票 35 #118, same rationale as loadRegistry).
 func loadKnownMarketplaces(root string) ([]KnownMarketplace, error) {
 	_, path := registryPaths(root)
 	data, err := os.ReadFile(path)
@@ -62,7 +63,7 @@ func loadKnownMarketplaces(root string) ([]KnownMarketplace, error) {
 	}
 	var mps []KnownMarketplace
 	if err := json.Unmarshal(data, &mps); err != nil {
-		return nil, nil // corrupted: treated as empty
+		return nil, fmt.Errorf("plugin: decode %s (corrupted marketplaces registry): %w", path, err)
 	}
 	return mps, nil
 }

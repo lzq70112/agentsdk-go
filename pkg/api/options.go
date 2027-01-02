@@ -82,8 +82,17 @@ type SandboxOptions struct {
 }
 
 type StreamStallConfig struct {
-	Timeout         time.Duration `json:"timeout"`
-	FallbackEnabled bool          `json:"fallback_enabled"`
+	Timeout time.Duration `json:"timeout"`
+	// FallbackEnabled 是 fallback 的生效值（默认 true）。编程式配置请用
+	// FallbackSet 三态指针：bool 无法区分「未设置」与「显式 false」（票 T31
+	// #82：显式配 Timeout 而未配 fallback 时曾被零值静默关闭）。FallbackSet
+	// 非 nil 时 it 覆盖默认；JSON 载荷的 fallback_enabled 仍落 FallbackEnabled。
+	FallbackEnabled bool `json:"fallback_enabled"`
+	// FallbackSet 三态显式配置（票 T31 #82）：nil=未配置（默认启用）；
+	// 非 nil=显式 true/false。JSON 反序列化不填充此字段——settings 面
+	// 经 *config.StreamStallConfig.FallbackEnabled *bool 三态在
+	// applyStreamStallFromSettings 处映射到这里。
+	FallbackSet *bool `json:"-"`
 }
 
 // MemoryOptions 配置 auto memory 子系统（spec docs/spec/2026-10-31-auto-memory.md）。
@@ -234,7 +243,12 @@ func (c StreamStallConfig) withDefaults() StreamStallConfig {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultStreamStallTimeout
 	}
-	if !cfg.FallbackEnabled && c.Timeout <= 0 {
+	// 票 T31 #82：三态语义——FallbackSet 未配置时 fallback 保持默认启用；
+	// 仅显式 false 才关闭。此前 bool 零值被误读为「显式关闭」，显式配置
+	// Timeout 而未配 fallback 的宿主 fallback 被静默关。
+	if cfg.FallbackSet != nil {
+		cfg.FallbackEnabled = *cfg.FallbackSet
+	} else if !cfg.FallbackEnabled {
 		cfg.FallbackEnabled = true
 	}
 	return cfg
@@ -983,17 +997,15 @@ func freezeSandboxOptions(in SandboxOptions) SandboxOptions {
 	return out
 }
 
-// defaultNetworkAllowList 默认允许本地网络；访问外网需显式配置
+// defaultNetworkAllowList 默认仅放行本机回环（票 30 #79 定案）：私网段
+// （192.168.*、10.*、172.16.* 等）默认不放行，访问内网/外网均需显式配置
+// Sandbox.NetworkAllow——默认面收窄后误放行内网服务的风险由配置显式化兜住。
+// EntryPoint 参数保留以维持调用点形态（默认策略不再按入口区分）。
 func defaultNetworkAllowList(_ EntryPoint) []string {
 	return []string{
 		"localhost",
 		"127.0.0.1",
-		"::1",       // IPv6 localhost
-		"0.0.0.0",   // 本机所有接口
-		"*.local",   // 本地域名
-		"192.168.*", // 私有网段
-		"10.*",      // 私有网段
-		"172.16.*",  // 私有网段
+		"::1", // IPv6 localhost
 	}
 }
 

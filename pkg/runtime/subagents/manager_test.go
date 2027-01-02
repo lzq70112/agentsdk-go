@@ -130,6 +130,14 @@ func TestManagerListAndDefinitionClone(t *testing.T) {
 	if err := m.Register(Definition{Name: "mutex-b", Priority: 1, MutexKey: "env"}, handler); err != nil {
 		t.Fatalf("register mutex-b: %v", err)
 	}
+	// 票 T28/#77：无 Matchers 不再默认全命中——补一个带 matcher 的 agent
+	// 供 matching 验证 mutex 过滤路径。
+	if err := m.Register(Definition{Name: "matched", Priority: 1,
+		Matchers: []skills.Matcher{skills.MatcherFunc(func(skills.ActivationContext) skills.MatchResult {
+			return skills.MatchResult{Matched: true, Score: 0.8}
+		})}}, handler); err != nil {
+		t.Fatalf("register matched: %v", err)
+	}
 	match := m.matching(skills.ActivationContext{})
 	if len(match) == 0 {
 		t.Fatalf("expected at least one match")

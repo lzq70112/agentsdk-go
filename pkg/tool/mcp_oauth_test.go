@@ -52,6 +52,35 @@ func TestOAuth401ErrorNamesServer(t *testing.T) {
 	}
 }
 
+// statusCarrier 是 #39 测试用的结构化状态码错误载体（模拟 SDK *apierror.Error
+// 的 StatusCode() 面）。
+type statusCarrier struct {
+	code int
+	msg  string
+}
+
+func (e *statusCarrier) Error() string   { return e.msg }
+func (e *statusCarrier) StatusCode() int { return e.code }
+
+// TestWrapMCPAuthErrorStructuredStatus 固化 #39：结构化 status 401/403 → 包装
+// 为认证错误；普通错误（含 "14013" 数字）不误标。
+func TestWrapMCPAuthErrorStructuredStatus(t *testing.T) {
+	t.Parallel()
+	if err := wrapMCPAuthError("srv", &statusCarrier{code: 401, msg: "post failed"}); err == nil || !strings.Contains(err.Error(), "srv") {
+		t.Fatalf("structured 401 must be wrapped as auth error, got %v", err)
+	}
+	if err := wrapMCPAuthError("srv", &statusCarrier{code: 403, msg: "post failed"}); err == nil || !strings.Contains(err.Error(), "authentication failed") {
+		t.Fatalf("structured 403 must be wrapped as auth error, got %v", err)
+	}
+	plain := fmt.Errorf("mcp call failed: error 14013: quota exceeded")
+	if err := wrapMCPAuthError("srv", plain); err != plain {
+		t.Fatalf("non-auth error with numeric 401/403 substring must pass through, got %v", err)
+	}
+	if err := wrapMCPAuthError("srv", &statusCarrier{code: 500, msg: "boom"}); err == nil || strings.Contains(err.Error(), "authentication failed") {
+		t.Fatalf("structured non-401/403 must not be mislabeled, got %v", err)
+	}
+}
+
 func TestMCPServerOptionsTokenConfig(t *testing.T) {
 	// settings 侧 per-server headers/token 已由 MCPServerConfig.Headers 承载；
 	// 此处验证 options 克隆保留 token（会话池签名一致性——token 变化必须换连接）。

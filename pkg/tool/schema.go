@@ -5,11 +5,15 @@ type JSONSchema struct {
 	Type       string                 `json:"type"`
 	Properties map[string]interface{} `json:"properties"`
 	Required   []string               `json:"required"`
-	Enum       []interface{}          `json:"enum,omitempty"`
-	Pattern    string                 `json:"pattern,omitempty"`
-	Minimum    *float64               `json:"minimum,omitempty"`
-	Maximum    *float64               `json:"maximum,omitempty"`
-	Items      *JSONSchema            `json:"items,omitempty"`
+	// AdditionalProperties 是官方 strict MCP 的双轨语义键（票 16 #44）：
+	// 显式 false 时未知参数在校验层被拒；缺省（未设）不拒——与 JSON Schema
+	// 缺省行为（允许）一致。
+	AdditionalProperties *bool         `json:"additionalProperties,omitempty"`
+	Enum                 []interface{} `json:"enum,omitempty"`
+	Pattern              string        `json:"pattern,omitempty"`
+	Minimum              *float64      `json:"minimum,omitempty"`
+	Maximum              *float64      `json:"maximum,omitempty"`
+	Items                *JSONSchema   `json:"items,omitempty"`
 
 	// 下方约束键不在校验子集内（GA-S4-05），仅在验证时用于告警留痕。
 	MinLength int `json:"minLength,omitempty"`

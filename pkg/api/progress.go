@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/lzq70112/agentsdk-go/pkg/middleware"
@@ -19,7 +20,13 @@ type streamEmitFunc func(context.Context, StreamEvent)
 // each middleware interception point. The event ordering mirrors Anthropic's
 // streaming payloads while adding agent/tool lifecycle markers.
 func newProgressMiddleware(events chan<- StreamEvent) *progressMiddleware {
-	return &progressMiddleware{emitter: progressEmitter{ch: events}}
+	return newProgressMiddlewareWithStats(events, nil)
+}
+
+// newProgressMiddlewareWithStats 构造带丢弃记账的 progress middleware（GAP #81）：
+// stats 非 nil 时，ctx 取消后丢弃的 progress 事件累计进 stats.dropped，供宿主查询。
+func newProgressMiddlewareWithStats(events chan<- StreamEvent, stats *progressDropStats) *progressMiddleware {
+	return &progressMiddleware{emitter: progressEmitter{ch: events, stats: stats}}
 }
 
 // progressMiddleware centralises guarded writes to the event channel so the
@@ -185,7 +192,19 @@ func (p *progressMiddleware) toolBlock(ctx context.Context, idx int, call model.
 
 type progressEmitter struct {
 	ch chan<- StreamEvent
+	// stats 记录 ctx 取消（StreamCancel/回合终止）后被丢弃的 progress 事件数：
+	// 丢弃路径此前完全静默，宿主无从感知 SSE 缺口（GAP #81）。可为 nil。
+	stats *progressDropStats
 }
+
+// progressDropStats 以原子计数累计因 ctx 取消而丢弃的事件数，无锁读取，
+// 供宿主查询与日志。
+type progressDropStats struct {
+	dropped atomic.Int64
+}
+
+// Dropped 返回累计丢弃的事件数。
+func (s *progressDropStats) Dropped() int64 { return s.dropped.Load() }
 
 func (e progressEmitter) emit(ctx context.Context, evt StreamEvent) {
 	if e.ch == nil {
@@ -197,6 +216,9 @@ func (e progressEmitter) emit(ctx context.Context, evt StreamEvent) {
 	// 阻塞发送保证事件不会静默丢失；在 context 取消时优雅返回。
 	select {
 	case <-ctx.Done():
+		if e.stats != nil {
+			e.stats.dropped.Add(1)
+		}
 		return
 	case e.ch <- evt:
 	}

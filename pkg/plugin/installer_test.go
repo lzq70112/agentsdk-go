@@ -139,15 +139,16 @@ func TestRegistryCorruptedTolerated(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := loadRegistry(root)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("corrupted registry must read as empty, got %v %v", entries, err)
+	if err == nil {
+		t.Fatalf("corrupted registry must error (票 35 #118), got entries=%v", entries)
 	}
-	plugins, errs := Discover(root)
-	if len(plugins) != 0 || len(errs) != 0 {
-		t.Fatalf("discover over corrupted registry must be a no-op, got %+v %v", plugins, errs)
+	_, errs := Discover(root)
+	if len(errs) == 0 {
+		t.Fatalf("discover over corrupted registry must surface the error, got errs=%v", errs)
 	}
-	if err := Enable(root, "ghost"); err == nil || !strings.Contains(err.Error(), ErrNotFound.Error()) {
-		t.Fatalf("enable on missing plugin must return ErrNotFound, got %v", err)
+	_ = entries
+	if err := Enable(root, "ghost"); err == nil || (!strings.Contains(err.Error(), ErrNotFound.Error()) && !strings.Contains(err.Error(), "corrupted")) {
+		t.Fatalf("enable on corrupted/missing plugin must error, got %v", err)
 	}
 }
 

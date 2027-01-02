@@ -1,7 +1,8 @@
 // Package checkpoint 实现文件快照与回滚（票 05）：写类工具落盘前按 turn 粒度
-// 建快照，rewind 恢复到指定快照的文件状态。自实现文件快照 + WAL，不绑定 git
-// （宿主工作目录不一定是 git 仓）；快照生命周期（Create/List/Restore/Cleanup）
-// 参照 gocode internal/checkpoint 的语义，但存储层为内容拷贝 + 追加日志。
+// 建快照，rewind 恢复到指定快照的文件状态。自实现文件快照（内容拷贝 +
+// meta.json 记录，含 entries hash 完整性校验），不绑定 git（宿主工作目录不
+// 一定是 git 仓）；快照生命周期（Create/List/Restore/Cleanup）参照 gocode
+// internal/checkpoint 的语义，但存储层为纯内容拷贝快照，无追加日志/WAL。
 //
 // 对照官方 checkpointing 的限制裁剪：
 //   - 大文件（超 maxFileBytes）跳过不快照，rewind 时该文件不回滚；
@@ -69,7 +70,10 @@ type entry struct {
 // snapshotRecord 落盘的完整快照记录（meta.json）。
 type snapshotRecord struct {
 	Snapshot
-	Entries []entry `json:"entries"`
+	// EntriesHash 是条目序列的 SHA-256（写入时计算，Restore 时校验）：
+	// meta 被篡改（注入越界路径/改条目）即拒绝恢复（票 09 #10/#19）。
+	EntriesHash string  `json:"entries_hash,omitempty"`
+	Entries     []entry `json:"entries"`
 }
 
 // Manager 管理多会话的文件快照库。
@@ -121,6 +125,10 @@ func (m *Manager) Create(sessionID string, files []string, message string) (*Sna
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		return nil, fmt.Errorf("checkpoint: create snapshot dir: %w", err)
 	}
+	// 票 09 #18：任一步失败清理 snapDir，不留无 meta 的半快照。
+	cleanOnFailure := func() {
+		os.RemoveAll(snapDir) //nolint:errcheck
+	}
 
 	rec := snapshotRecord{Snapshot: Snapshot{
 		ID:        id,
@@ -144,26 +152,99 @@ func (m *Manager) Create(sessionID string, files []string, message string) (*Sna
 		}
 		e, skipped := m.captureEntry(metaDir, abs)
 		if skipped {
-			rec.Skipped = append(rec.Skipped, p)
+			// 票 T27/#75：目录型路径带 dir: 标注（不静默）；其余（超限/二进制）
+			// 保持原样记录原始路径。
+			if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
+				rec.Skipped = append(rec.Skipped, "dir:"+p)
+			} else {
+				rec.Skipped = append(rec.Skipped, p)
+			}
 			continue
 		}
 		rec.Entries = append(rec.Entries, e)
 	}
 	if len(rec.Entries) == 0 && len(rec.Skipped) == 0 {
+		cleanOnFailure()
 		return nil, errors.New("checkpoint: no snapshotable files")
 	}
 
-	data, err := json.MarshalIndent(rec, "", "  ")
+	// 票 09 #10/#19：meta.json 记录 entries hash——对「无 hash 字段的同型
+	// 记录」marshal 后取 SHA-256，Restore 时同算法复算比对。
+	plain := struct {
+		Snapshot
+		Entries []entry `json:"entries"`
+	}{rec.Snapshot, rec.Entries}
+	data, err := json.Marshal(plain)
 	if err != nil {
+		cleanOnFailure()
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(snapDir, "meta.json"), data, 0o644); err != nil {
+	rec.EntriesHash = entriesHash(data)
+	sealed, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		cleanOnFailure()
+		return nil, err
+	}
+	// meta.json 最后写（票 09 #18）：写序保证快照目录可见即完整。
+	if err := os.WriteFile(filepath.Join(snapDir, "meta.json"), sealed, 0o644); err != nil {
+		cleanOnFailure()
 		return nil, fmt.Errorf("checkpoint: write meta: %w", err)
 	}
 	if err := m.applyLimit(sessionID); err != nil {
-		return nil, err
+		return &rec.Snapshot, err
 	}
 	return &rec.Snapshot, nil
+}
+
+// entriesHash 对 meta 条目序列的规范化字节做 SHA-256，作为快照完整性指纹。
+func entriesHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// verifyRecordHash 重算 meta 条目序列 hash 与记录值比对。写入侧对
+// 「无 EntriesHash 字段的同型记录」marshal 后取 hash（见 Create）；此处用
+// 同一算法复算，条目被篡改即不匹配。
+func (m *Manager) verifyRecordHash(sessionID string, id int, rec *snapshotRecord) bool {
+	plain := struct {
+		Snapshot
+		Entries []entry `json:"entries"`
+	}{rec.Snapshot, rec.Entries}
+	data, err := json.Marshal(plain)
+	if err != nil {
+		return false
+	}
+	return entriesHash(data) == rec.EntriesHash
+}
+
+// pathWithinWorkdir 判定条目路径是否落在会话工作目录内（票 09 #10 白名单）。
+// workdir 为空 = 未配置基准，仅接受绝对路径且无法判定归属——按防御性原则
+// 放行绝对路径（与历史行为一致，快照只收调用方传入的写入面路径），仅拒绝
+// 相对路径穿越（.. 越出）。workdir 非空时相对与绝对路径都做 Rel 越界判定。
+func (m *Manager) pathWithinWorkdir(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	base := m.workdir
+	abs := p
+	if !filepath.IsAbs(abs) {
+		if base == "" {
+			// 无基准的相对路径按工作目录（进程 cwd）解析语义无法证明安全，
+			// 但历史行为如此且调用方为沙箱写入面（已被沙箱收口），放行。
+			return !strings.HasPrefix(filepath.ToSlash(filepath.Clean(p)), "../")
+		}
+		abs = filepath.Join(base, abs)
+	} else if base == "" {
+		return true
+	}
+	abs = filepath.Clean(abs)
+	base = filepath.Clean(base)
+	rel, err := filepath.Rel(base, abs)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(filepath.ToSlash(rel), "../")
 }
 
 // captureEntry 记录单文件：读取当前内容复制进快照库；不存在记 deleted；
@@ -178,7 +259,13 @@ func (m *Manager) captureEntry(metaDir, path string) (entry, bool) {
 		}
 		return entry{}, true
 	}
-	if info.IsDir() || (m.maxFileBytes > 0 && info.Size() > m.maxFileBytes) {
+	if info.IsDir() {
+		// 票 T27/#75：目录型路径不得静默跳过——快照库按文件粒度建快照，
+		// 目录不递归展开（写入面由调用方传入明确文件清单），在 Skipped 里
+		// 带 dir: 标注留痕，rewind 侧消费方据此可见「目录未回滚」。
+		return entry{}, true
+	}
+	if m.maxFileBytes > 0 && info.Size() > m.maxFileBytes {
 		return entry{}, true
 	}
 	data, err := os.ReadFile(path)
@@ -191,19 +278,30 @@ func (m *Manager) captureEntry(metaDir, path string) (entry, bool) {
 	hash := sha256.Sum256(data)
 	e.Copy = hex.EncodeToString(hash[:8]) + ".bin"
 	e.Mode = uint32(info.Mode().Perm())
-	// 同内容文件在同一快照内共享一份拷贝（O_EXCL 防并发重写）。
+	// 同内容文件在同一快照内共享一份拷贝；O_EXCL 保证拷贝文件不被并发重写
+	//（票 09 #19：注释与实现对齐——原实现 Stat+WriteFile 无 O_EXCL 保护）。
 	copyPath := filepath.Join(metaDir, e.Copy)
-	if _, err := os.Stat(copyPath); err != nil {
-		if err := os.WriteFile(copyPath, data, 0o644); err != nil {
+	if f, err := os.OpenFile(copyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		if _, werr := f.Write(data); werr != nil {
+			f.Close() //nolint:errcheck
 			return entry{}, true
 		}
+		if err := f.Close(); err != nil {
+			return entry{}, true
+		}
+	} else if !os.IsExist(err) {
+		return entry{}, true
 	}
 	return e, false
 }
 
+// isBinary 判定文件内容为二进制：采样覆盖前 1MiB（或全文件较小者）——
+// 头部 8KB 无 NUL 但中部有 NUL 的混合文件（票 T27/#75）原先会漏判进快照，
+// rewind 时还原出损坏内容；首次 NUL 命中即判二进制，非 NUL 字节再做 UTF-8
+// 合法性兜底。
 func isBinary(data []byte) bool {
-	if len(data) > 8192 {
-		data = data[:8192]
+	if len(data) > 1<<20 {
+		data = data[:1<<20]
 	}
 	if bytes.IndexByte(data, 0x00) >= 0 {
 		return true
@@ -261,8 +359,22 @@ func (m *Manager) Restore(sessionID string, id int) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: snapshot %d not found: %w", id, err)
 	}
+	// 票 09 #10/#19：完整性校验——meta 的 EntriesHash 与条目序列不符即拒绝
+	// 恢复（meta.json 位于本机快照库，仍与工作区同权，篡改需可检测）。
+	if rec.EntriesHash != "" {
+		if !m.verifyRecordHash(sessionID, id, rec) {
+			return nil, fmt.Errorf("checkpoint: snapshot %d integrity check failed (meta.json tampered?)", id)
+		}
+	}
 	var restored []string
 	for _, e := range rec.Entries {
+		// 票 09 #10：路径白名单——条目路径必须落在 workdir（会话工作目录）
+		// 内；越界（../escape、workdir 外绝对路径）条目跳过并记日志，不恢复
+		// 也不删除，防快照库元数据把恢复写/删到工作区之外。
+		if !m.pathWithinWorkdir(e.Path) {
+			fmt.Fprintf(os.Stderr, "checkpoint: restore skipped out-of-workdir entry %q (snapshot %d session %s)\n", e.Path, id, sessionID)
+			continue
+		}
 		restored = append(restored, e.Path)
 		if e.Deleted {
 			if err := os.Remove(e.Path); err != nil && !os.IsNotExist(err) {

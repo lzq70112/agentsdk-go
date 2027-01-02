@@ -239,6 +239,9 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 		ctx = context.Background()
 	}
 
+	// 票 06 #20：回合起点快照。MaxIterations（无 final assistant 的半回合）
+	// 失败时回滚到此处，避免本轮 user/tool 消息污染下一轮上下文。
+	turnStartSnapshot := prep.history.All()
 	if strings.TrimSpace(prep.prompt) != "" || len(prep.contentBlocks) > 0 {
 		userMsg := message.Message{
 			Role:     "user",
@@ -337,6 +340,26 @@ func (rt *Runtime) runLoop(prep preparedRun, mdl model.Model, hookAdapter *runti
 			runtimeLogger.printf("[api:runLoop] session=%s request=%s max iterations reached: limit=%d",
 				strings.TrimSpace(prep.normalized.SessionID), strings.TrimSpace(prep.normalized.RequestID), rt.opts.MaxIterations)
 			runErr = ErrMaxIterations
+	// 票 06 #20：MaxIterations 路径没有 final assistant，剥离本轮写入的
+	// assistant tool_use 与 tool 结果（无收尾的半回合），但保留本轮 user
+	// 消息——子会话 delegation 消息（[Subtask] 指令）在其中，max_turns
+	// 到限后凭 sub_session_id 续跑正依赖它（subagent_tool 缓存的
+	// SessionHistory 快照同步生效）；整回合回滚会把续跑凭据一并清掉。
+	turnStart := len(turnStartSnapshot)
+	msgs := prep.history.All()
+	trimmed := make([]message.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if turnStart > 0 && m.Role != "user" {
+			turnStart--
+			trimmed = append(trimmed, m)
+			continue
+		}
+		if turnStart == 0 && (m.Role == "tool" || (m.Role == "assistant" && len(m.ToolCalls) > 0)) {
+			continue
+		}
+		trimmed = append(trimmed, m)
+	}
+	prep.history.Replace(trimmed)
 			return last, ErrMaxIterations
 		}
 

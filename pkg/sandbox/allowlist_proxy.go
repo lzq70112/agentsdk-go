@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -8,6 +9,9 @@ import (
 	"strings"
 	"sync"
 )
+
+// resolveTCPAddr 由测试注入覆盖（生产恒 net.ResolveTCPAddr）。
+var resolveTCPAddr = net.ResolveTCPAddr
 
 // AllowlistProxy 是宿主内嵌的出网白名单代理（票 07）：受限 bash 子进程经
 // HTTP(S)_PROXY 指向它，所有出网请求先过 NetworkPolicy 域名白名单判定。
@@ -94,7 +98,14 @@ func (p *AllowlistProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	transport := &http.Transport{Proxy: nil}
+	// 票 17 / #5：每次拨号时对解析出的 IP 做白名单复核（与 CONNECT 面
+	// dialValidated 同口径），防止白名单域名被 rebinding 解析到内网。
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return p.dialValidated(addr)
+		},
+	}
 	outURL := *r.URL
 	outURL.Scheme = "http" // 服务端请求的 URL 无 scheme，统一按明文 HTTP 转发
 	if outURL.Host == "" {
@@ -175,7 +186,7 @@ func (p *AllowlistProxy) dialValidated(hostport string) (net.Conn, error) {
 	if ra, ok := p.policy.(interface {
 		ValidateResolvedAddress(host, addr string) error
 	}); ok {
-		addr, err := net.ResolveTCPAddr("tcp", hostport)
+		addr, err := resolveTCPAddr("tcp", hostport)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: resolve %s: %w", hostport, err)
 		}

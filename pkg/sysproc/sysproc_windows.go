@@ -18,11 +18,13 @@ import (
 
 // HideConsole 标记子进程不创建可见控制台窗口。仅 Windows 生效（其他平台空
 // 实现）；不适用于需要向用户展示窗口的子进程（如 explorer.exe /select）。
-// 直接整体赋值 SysProcAttr：SDK 内各调用点此前均未设置该字段，若有调用点
-// 需要叠加其他标志，须改为填充式而不是覆盖。
+// 票 40 #115：改为填充式——保留 cmd.SysProcAttr 既有字段（如 Files、
+// Setpgid、其他 CreationFlags），只叠加隐藏控制台标志；此前整体覆盖会静默
+// 丢掉调用点已设的标志（埋雷式 API）。
 func HideConsole(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NO_WINDOW,
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }

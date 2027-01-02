@@ -20,6 +20,13 @@ func NewPathResolver() *PathResolver {
 }
 
 // Resolve canonicalises a path and rejects symlinks along the way.
+//
+// Deprecated（票 32 / GAP #86）：字符串级校验天然是「校验→使用」两段式
+// TOCTOU——Resolve 返回后、调用方以路径打开前，路径任一段可被替换为
+// symlink/junction，本函数无法关闭该窗口（窗口不随实现收窄，属接口形态
+// 固有缺陷）。主要消费面已迁移到句柄化的 OpenValidated/OpenResolve（fs_policy.go，
+// 「校验对象=使用对象」同一句柄）；新代码禁止调用本函数，既有调用方应
+// 逐步迁移。保留仅为兼容第三方实现与 FileSystemAllowList.Validate 兼容面。
 func (r *PathResolver) Resolve(path string) (string, error) {
 	cleanInput := strings.TrimSpace(path)
 	if cleanInput == "" {
@@ -144,6 +151,9 @@ func ensureNoSymlink(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// 票 32 / GAP #86：不存在段放行保留（缺失由后续段或最终使用报错），
+			// 但本函数与调用方「以路径二次打开」之间仍是两段式 TOCTOU——见
+			// Resolve 的 Deprecated 说明，句柄化路径不走这里。
 			return nil
 		}
 		return fmt.Errorf("sandbox: lstat failed for %s: %w", path, err)

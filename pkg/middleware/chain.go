@@ -100,7 +100,8 @@ func (c *Chain) runWithTimeout(ctx context.Context, fn func(context.Context) err
 	select {
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("middleware %s timed out", middlewareName(mw))
+			// 票 40 #112：错误信息带上超时值，超时不可观测问题修复。
+			return fmt.Errorf("middleware %s timed out after %s", middlewareName(mw), c.timeout)
 		}
 		return ctx.Err()
 	case err := <-done:

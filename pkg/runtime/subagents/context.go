@@ -15,11 +15,15 @@ type Context struct {
 	Metadata      map[string]any
 	ToolWhitelist []string
 	Model         string
+	// IgnorePermissionMode 标记该 subagent 以 ignore 权限模式加载
+	//（票 T28/#77）：(loader 识别 permissionMode=ignore 置位) 派发层消费——
+	// ignore 型 agent 只登记不派发（不进入自动匹配与显式派发）。
+	IgnorePermissionMode bool
 }
 
 // Clone produces a deep copy to maintain isolation between runs.
 func (c Context) Clone() Context {
-	cloned := Context{SessionID: c.SessionID, Model: c.Model}
+	cloned := Context{SessionID: c.SessionID, Model: c.Model, IgnorePermissionMode: c.IgnorePermissionMode}
 	if len(c.Metadata) > 0 {
 		cloned.Metadata = maps.Clone(c.Metadata)
 	}
@@ -56,8 +60,12 @@ func (c Context) WithSession(id string) Context {
 }
 
 // RestrictTools narrows the tool whitelist to the provided names.
-// 不定参为 nil（如 RestrictTools()）视为未配置调用，保持原样；显式空清单
-// 或与现有清单无交集时，结果落在「显式空 = 全禁」一侧，绝不退回 nil。
+// 三态语义（票 T28/#92，文档化既有行为）：
+//   - 不定参为 nil（如 RestrictTools()）：视为未配置调用，保持原样——
+//     未配置 = 不限制（Allows 对 nil 白名单全放行）；
+//   - 显式空清单：与现有清单无交集，结果落在「显式空 = 全禁」一侧，
+//     绝不退回 nil；
+//   - 非空清单：按白名单交集收窄。
 func (c Context) RestrictTools(tools ...string) Context {
 	cleaned := normalizeTools(tools)
 	if tools == nil {

@@ -5,6 +5,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -19,8 +20,12 @@ import (
 // 本身**再发一次 FSCTL_GET_REPARSE_POINT（票 13）——把「校验对象」与「使用
 // 对象」绑定为同一句柄，关闭「复检→打开」之间的毫秒级 TOCTOU 中段窗口。
 // SECURITY_SQOS_PRESENT(SECURITY_ANONYMOUS) 抑制句柄上的命名管道 SQOS 欺骗。
-// Windows 无 openat-by-handle，下钻按「前缀路径逐段拼接 + 每段 CreateFile +
-// reparse 拒绝」等价实现；句柄以 os.NewFile 交付，调用方经句柄读写。
+// 票 32 / GAP #86：中段句柄不再「打开即关闭」——中间段目录句柄保持打开，
+// 最终段 CreateFile 前以 GetFinalPathNameByHandle 对最末中段句柄回读真实
+// 路径复核前缀未被替换（中段被换成 junction 后回读路径与本段预期前缀失配
+// 即拒绝），把逐段下钻的 TOCTOU 窗口从「校验→关闭→…→最终段打开」收窄为
+// 「最终段 CreateFile 附近的毫秒级残窗」，与设计 §4.2 对 RenameValidated
+// 声明的可接受残窗同级。句柄以 os.NewFile 交付，调用方经句柄读写。
 func openResolveWindows(clean string, dir bool) (*os.File, error) {
 	root := volumeRoot(clean)
 	parts := splitComponentsWindows(clean, root)
@@ -41,6 +46,13 @@ func openResolveWindows(clean string, dir bool) (*os.File, error) {
 	}
 
 	current := root
+	// 票 32 / GAP #86：最末中段句柄持有到最终段打开完成后关闭。
+	var lastMidHandle *os.File
+	defer func() {
+		if lastMidHandle != nil {
+			lastMidHandle.Close()
+		}
+	}()
 	for i, part := range parts {
 		current = joinWin(current, part)
 		isLast := i == len(parts)-1
@@ -49,19 +61,64 @@ func openResolveWindows(clean string, dir bool) (*os.File, error) {
 			return nil, err
 		}
 		if !isLast {
-			// 中间段：打开目录句柄并立即校验（存在性与目录语义），
-			// 校验后关闭——Windows 侧以「每段先拒 reparse + 打开目录
-			// 语义验证」逼近原子，最终段持句柄交付。
+			// 中间段：打开目录句柄并校验（存在性与目录语义）。最末中段
+			// 句柄保持打开（前一个最末中段句柄此时才关闭），供最终段
+			// 打开前回读真实路径复核——Windows 无 openat-by-handle，以
+			// 「句柄持有 + 路径回读复核」收窄中段 TOCTOU 窗口。
 			f, err := openReparseHandle(current, true, true)
 			if err != nil {
 				return nil, err
 			}
-			f.Close()
+			if lastMidHandle != nil {
+				lastMidHandle.Close()
+			}
+			lastMidHandle = f
 			continue
+		}
+		if lastMidHandle != nil {
+			// 最终段打开前对持有中的最末中段句柄回读真实路径：若该目录
+			// 在校验后被替换为 junction/符号链接，回读路径将偏离本段预期
+			// 路径（GetFinalPathNameByHandle 返回真实目标），失配即拒绝。
+			// 回读失败 fail-closed。
+			readback, err := finalPathByHandle(lastMidHandle)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: mid-handle path readback failed for %s: %w", current, err)
+			}
+			if !strings.HasPrefix(foldWinPath(current)+`\`, foldWinPath(readback)+`\`) {
+				return nil, fmt.Errorf("sandbox: symlink rejected %s (mid-handle swapped, resolves to %s): %w", current, readback, ErrSymlinkDetected)
+			}
 		}
 		return openReparseHandle(current, isDir, isDir)
 	}
 	return nil, fmt.Errorf("sandbox: unreachable createfile walk for %s", clean)
+}
+
+// finalPathByHandle 以 GetFinalPathNameByHandle 回读句柄的真实路径
+// （VOLUME_NAME_DOS = 0x0，x/sys/windows 未暴露常量），返回形如 \\?\C:\... 的路径。
+const volumeNameDOS = 0x0
+
+func finalPathByHandle(f *os.File) (string, error) {
+	var buf [1024]uint16
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &buf[0], uint32(len(buf)), volumeNameDOS)
+	if err != nil {
+		return "", err
+	}
+	if n > uint32(len(buf)) {
+		big := make([]uint16, n)
+		if _, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &big[0], uint32(n), volumeNameDOS); err != nil {
+			return "", err
+		}
+		return windows.UTF16ToString(big), nil
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+// foldWinPath 规整路径做等值比较：去 \\?\ 前缀、统一分隔符、折叠大小写
+// （Windows 路径不敏感，与 sandbox 侧 foldPath 口径一致）。
+func foldWinPath(p string) string {
+	p = strings.TrimPrefix(p, `\\?\`)
+	p = strings.ReplaceAll(p, `/`, `\`)
+	return strings.ToLower(p)
 }
 
 func splitComponentsWindows(clean, root string) []string {
@@ -83,7 +140,29 @@ func splitComponentsWindows(clean, root string) []string {
 	return out
 }
 
+// volumeRoot 计算 clean 的卷根：盘符（C:\）、\\?\ 盘符前缀（票 32 / GAP #87，
+// 剥前缀后按盘符判定——不识别时根计算错误 → CreateFile 必失败，长路径前缀
+// fail-closed 静默变拒绝）、\\server\share UNC 与 \\?\UNC\server\share。
 func volumeRoot(clean string) string {
+	if strings.HasPrefix(clean, `\\?\UNC\`) {
+		rest := clean[len(`\\?\UNC\`):]
+		if idx := strings.Index(rest, `\`); idx >= 0 {
+			if end := strings.Index(rest[idx+1:], `\`); end >= 0 {
+				return clean[:len(`\\?\UNC\`)+idx+1+end+1]
+			}
+			return clean + `\`
+		}
+		return clean
+	}
+	if strings.HasPrefix(clean, `\\?\`) {
+		rest := clean[4:]
+		// \\?\C:\... 盘符形态：根为 \\?\C:\。其余（\\?\Volume{...} 等设备
+		// 形态）不展开支持，按整体为根 fail-closed。
+		if len(rest) >= 2 && rest[1] == ':' {
+			return clean[:4+2] + `\`
+		}
+		return clean
+	}
 	if len(clean) >= 2 && clean[1] == ':' {
 		return clean[:2] + `\`
 	}
@@ -185,6 +264,7 @@ func checkNotReparseByHandle(h windows.Handle, path string) error {
 //   - create=true：CREATE_NEW 排他创建（等价 O_EXCL），杜绝路径级 Create
 //     跟随 symlink；已存在报 ERROR_FILE_EXISTS → ErrPathDenied。
 //   - create=false：OPEN_EXISTING + GENERIC_WRITE 打开既有文件（覆盖写）。
+//
 // 打开前最终组件再做一次 reparse 属性复检，命中即 ErrSymlinkDetected。
 func openResolvedCreateWindows(clean string, create bool) (*os.File, error) {
 	root := volumeRoot(clean)
@@ -227,7 +307,10 @@ func openResolvedCreateWindows(clean string, create bool) (*os.File, error) {
 		switch {
 		case errors.Is(err, windows.ERROR_FILE_EXISTS), errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
 			if create && errors.Is(err, windows.ERROR_FILE_EXISTS) {
-				return nil, fmt.Errorf("sandbox: create target %q already exists: %w", current, ErrPathDenied)
+				// 票 17 / #48：接口契约（interface.go CreateValidatedPolicy）
+				// 要求调用方能 errors.Is(err, fs.ErrExist) 判定目标已存在，
+				// 双 %w 保住 ErrPathDenied 与 fs.ErrExist 两层语义。
+				return nil, fmt.Errorf("sandbox: create target %q already exists: %w (%w)", current, ErrPathDenied, fs.ErrExist)
 			}
 			return nil, fmt.Errorf("sandbox: path component %q missing: %w", current, ErrPathDenied)
 		default:

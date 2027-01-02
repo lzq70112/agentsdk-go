@@ -1,9 +1,37 @@
 package api
 
 import (
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
 )
+
+// allowRuleCanonicalKey 返回一条已编译 allow 规则的归一化键（票 04 #23）：
+// tool + kind + 语义模式（shellmatch 归一化，Windows 下 Fold 折叠斜杠与
+// 大小写；文件路径模式经 ToSlash/Clean/小写折叠）。raw 拼写不同但语义等价
+// 的规则产出同一键，restrict 交集不再误剔。
+func allowRuleCanonicalKey(r allowRule) string {
+	key := r.tool + "|" + strconv.Itoa(int(r.kind))
+	switch r.kind {
+	case allowBare:
+		// 裸工具名无模式段。
+	case allowPrefix, allowExact, allowWildcard:
+		key += "|" + shellmatch.Fold(shellmatch.Normalize(r.pattern.Raw()))
+	case allowDomain:
+		key += "|" + strings.ToLower(shellmatch.Normalize(allowSelectorTarget(r.raw)))
+	case allowFilePath:
+		key += "|" + strings.ToLower(filepath.ToSlash(filepath.Clean(r.filePath.pattern)))
+		if r.filePath.negate {
+			key += "|!"
+		}
+	case allowMCPParam:
+		key += "|" + r.mcpParam + "|" + shellmatch.Fold(shellmatch.Normalize(r.mcpValue.Raw()))
+	}
+	return key
+}
 
 // 审批档位票 03 前置（SDK 侧）：会话权限档位与 allowRules 的按会话解析回调。
 // 宿主（im-robot）单 runtime 承载多会话，静态 permissionMode /
@@ -78,14 +106,25 @@ type sessionAllowMemoState struct {
 // 函数评估（execute 先 matchDeny），任何档位都不影响 deny——allow 信号永不
 // 收窄 deny。线程继承快照约束（restrict/replace 不得宽于 InheritedAllowRules
 // 快照）由宿主在合成会话规则时保证，SDK 层不做快照语义。
+// sessionAllowMemoInitMu 保护 sessionAllowRulesFor 的惰性初始化：并行工具
+// 批次经 withoutHistory 克隆出的共享 executor 会被多 goroutine 并发调到此处
+//（gap-fix 回归修复，预存 data race——克隆共享的是 memo 指针字段本身，字段
+// 声明在 runtime_tool_executor.go 票外域，锁只能落本文件）。锁只覆盖 nil
+// 检查 + 建状态两行；once.Do 自带 happens-before，compiled/unenf 后续读写
+// 无需持锁。包级锁仅串行化微小的初始化检查，无热点。
+var sessionAllowMemoInitMu sync.Mutex
+
 func (t *runtimeToolExecutor) sessionAllowRulesFor() (compiled []allowRule, unenforceable []string) {
+	sessionAllowMemoInitMu.Lock()
 	if t.sessionAllowMemo == nil {
 		t.sessionAllowMemo = &sessionAllowMemoState{}
 	}
-	t.sessionAllowMemo.once.Do(func() {
-		t.sessionAllowMemo.compiled, t.sessionAllowMemo.unenf = t.computeSessionAllowRules()
+	memo := t.sessionAllowMemo
+	sessionAllowMemoInitMu.Unlock()
+	memo.once.Do(func() {
+		memo.compiled, memo.unenf = t.computeSessionAllowRules()
 	})
-	return t.sessionAllowMemo.compiled, t.sessionAllowMemo.unenf
+	return memo.compiled, memo.unenf
 }
 
 // computeSessionAllowRules 是回合首次解析的现算路径（memo 载荷）。
@@ -118,16 +157,20 @@ func (t *runtimeToolExecutor) computeSessionAllowRules() (compiled []allowRule, 
 	case sessionAllowOverrideRestrict:
 		// 会话规则 ∩ 静态面（含磁盘面）：以会话规则为基，剔除静态面没有的；
 		// 无会话回调时交集为空集（全转审批）——restrict 的收权语义。
+		// 票 04 #23：交集键用编译产物的归一化形式（canonical key）而非 raw
+		// 字符串——书写不同但语义等价的规则（空白差异、大小写、~ 展开等）
+		// 不再被误剔出收权面。归一化键来自编译面已有的结构化字段（工具 +
+		// kind + shellmatch.Compile/Fold 归一后的模式），与匹配层同一口径。
 		if t.sessionAllowRulesFn == nil {
 			return nil, unenforceable
 		}
 		static := make(map[string]struct{}, len(compiled))
 		for _, r := range compiled {
-			static[strings.TrimSpace(r.raw)] = struct{}{}
+			static[allowRuleCanonicalKey(r)] = struct{}{}
 		}
 		inter := make([]allowRule, 0, len(sessionCompiled))
 		for _, r := range sessionCompiled {
-			if _, ok := static[strings.TrimSpace(r.raw)]; ok {
+			if _, ok := static[allowRuleCanonicalKey(r)]; ok {
 				inter = append(inter, r)
 			}
 		}

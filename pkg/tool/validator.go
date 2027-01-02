@@ -101,6 +101,15 @@ func (v DefaultValidator) validateValue(value any, schema *JSONSchema, path stri
 				return wrapFieldError(path, fmt.Errorf("missing required field: %s", field))
 			}
 		}
+		// 票 16 #44：additionalProperties=false 时未知参数拒（strict MCP 双轨
+		// 语义的校验侧）；缺省（nil）不拒，与 JSON Schema 缺省行为一致。
+		if schema.AdditionalProperties != nil && !*schema.AdditionalProperties {
+			for key := range obj {
+				if _, defined := schema.Properties[key]; !defined {
+					return wrapFieldError(path, fmt.Errorf("unknown field: %s (additionalProperties is false)", key))
+				}
+			}
+		}
 		for key, child := range obj {
 			propDef, ok := schema.Properties[key]
 			if !ok {

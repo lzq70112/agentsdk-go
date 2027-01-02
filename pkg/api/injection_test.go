@@ -60,12 +60,14 @@ func TestInjectDeferQueuesUntilRoundEnd(t *testing.T) {
 	run := rt.beginActiveRun("sess", func() {}, nil)
 
 	for _, content := range []string{"queued-1", "queued-2"} {
+		// 票 08 #52：忙时 DEFER 返回可区分哨兵 ErrInjectionQueued（不再是 nil），
+		// 调用方能识别"已排队、未 commit"。
 		if err := rt.Inject("sess", Injection{
 			Kind:    InjectionKindReminder,
 			Policy:  BarrierDefer,
 			Message: message.Message{Role: "user", Content: content},
-		}); err != nil {
-			t.Fatalf("Inject defer: %v", err)
+		}); !errors.Is(err, ErrInjectionQueued) {
+			t.Fatalf("Inject defer must return ErrInjectionQueued, err = %v", err)
 		}
 	}
 	if got := history.Len(); got != 0 {

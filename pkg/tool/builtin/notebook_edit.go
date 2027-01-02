@@ -60,7 +60,9 @@ var notebookEditSchema = &tool.JSONSchema{
 			"description": "The edit operation (default replace).",
 		},
 	},
-	Required: []string{"notebook_path", "new_source"},
+	// 票 T14/#37：new_source 只对 replace/insert 必填（delete 可省），schema
+	// Required 不再静态含 new_source，按模式校验在 Execute 内分支完成。
+	Required: []string{"notebook_path"},
 }
 
 // NotebookEditTool applies cell-level edits to .ipynb notebooks.
@@ -116,10 +118,18 @@ func (n *NotebookEditTool) Execute(ctx context.Context, params map[string]interf
 	if err != nil {
 		return nil, err
 	}
-	cellID := paramStringOrEmpty(params, "cell_id")
-	newSource, err := n.parseRequiredString(params, "new_source")
+	cellID, err := parseCellID(params)
 	if err != nil {
 		return nil, err
+	}
+	// 票 T14/#37：new_source 仅 replace/insert 必填（官方 delete 可省，带了
+	// 忽略）；delete 分支不再走 required 校验。
+	var newSource string
+	if editMode != notebookEditDelete {
+		newSource, err = n.parseRequiredString(params, "new_source")
+		if err != nil {
+			return nil, err
+		}
 	}
 	cellType := ""
 	if editMode == notebookEditInsert {
@@ -288,6 +298,11 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 		}
 	}
 	output := fmt.Sprintf("applied %s to notebook cell", editMode)
+	if editMode == notebookEditInsert && cellID == "" {
+		// 票 T14/#37：insert 缺 cell_id 按官方语义插到开头，行为保留但在结果
+		// 中注明位置，模型可感知而非静默。
+		output += " (no cell_id given: new cell inserted at the beginning of the notebook)"
+	}
 	if n.warnDuplicates != "" {
 		// 重复 cell id 告警（票 18 GA-S4-13）：显式列出，模型可改用精确
 		// 手段定位目标 cell。
@@ -466,8 +481,7 @@ func (n *NotebookEditTool) parseCellType(params map[string]interface{}) (string,
 	return value, nil
 }
 
-func (n *NotebookEditTool) parseRequiredString(params map[string]interface{}, key string) (string, error) {
-	if params == nil {
+func (n *NotebookEditTool) parseRequiredString(params map[string]interface{}, key string) (string, error) {	if params == nil {
 		return "", errors.New("params is nil")
 	}
 	raw, ok := params[key]
@@ -477,6 +491,21 @@ func (n *NotebookEditTool) parseRequiredString(params map[string]interface{}, ke
 	value, err := coerceString(raw)
 	if err != nil {
 		return "", fmt.Errorf("%s must be string: %w", key, err)
+	}
+	return value, nil
+}
+
+// parseCellID 解析 cell_id（票 T14/#37）：缺参/nil 返回空串（insert 无 cell_id
+// 官方语义为插到开头），但类型非字符串（数字、对象等）时显式报错——修复前
+// paramStringOrEmpty 静默 coerce 失败为空串，非法 cell_id 被误当省参无从察觉。
+func parseCellID(params map[string]interface{}) (string, error) {
+	raw, ok := params["cell_id"]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	value, err := coerceString(raw)
+	if err != nil {
+		return "", fmt.Errorf("cell_id must be string: %w", err)
 	}
 	return value, nil
 }

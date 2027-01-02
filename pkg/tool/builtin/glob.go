@@ -303,9 +303,10 @@ func (g *GlobTool) collectMatches(dir, relPattern string) ([]string, int, error)
 	return matches, hidden, nil
 }
 
-// sortGlobMatches 按修改时间升序排列（rg --sort=modified 语义），同刻按路径
-// 稳定。stat 失败视作 0（最旧），与 Comate 的 _glob_sort_key 一致；失败记日志
-// 留痕（GA-S4-06），避免排序异常完全不可见。条目超限时跳过 stat 直接按 0 排序。
+// sortGlobMatches 按修改时间降序排列（最新在前，对齐官方「最近修改优先」；
+// 旧升序 + 取前 N 截断会截丢最新文件，票 #7 修复）。同刻按路径稳定。stat
+// 失败视作 0（最旧），与 Comate 的 _glob_sort_key 一致；失败记日志留痕
+//（GA-S4-06）。条目超限时跳过 stat 直接按 0 排序。
 func sortGlobMatches(matches []string) {
 	const statBudget = 1000
 	mtimes := make(map[string]int64, len(matches))
@@ -325,7 +326,7 @@ func sortGlobMatches(matches []string) {
 	sort.SliceStable(matches, func(i, j int) bool {
 		mi, mj := mtimes[matches[i]], mtimes[matches[j]]
 		if mi != mj {
-			return mi < mj
+			return mi > mj
 		}
 		return matches[i] < matches[j]
 	})

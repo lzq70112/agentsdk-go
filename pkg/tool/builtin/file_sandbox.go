@@ -23,6 +23,9 @@ type fileSandbox struct {
 	policy   sandbox.FileSystemPolicy
 	root     string
 	maxBytes int64
+	// writeExemptMaxBytes 票 23 #66：写路径豁免 maxBytes 上限（官方 Write 无
+	// 1MiB 限；读路径上限不受影响）。仅 Write 工具置位。
+	writeExemptMaxBytes bool
 	// workdirOverride 是会话工作目录覆盖层（票 08，nil = 未接线）：
 	// EnterWorktree 进树后相对路径基准切到树根（绝对路径不受影响）。
 	workdirOverride *SessionWorkdirOverrides
@@ -39,6 +42,14 @@ func newFileSandboxWithSandbox(root string, policy sandbox.FileSystemPolicy) *fi
 		root:     resolveRoot(root),
 		maxBytes: defaultMaxFileBytes,
 	}
+}
+
+// newWriteFileSandbox 构造 Write 工具专用 fileSandbox（票 23 #66）：写路径
+// 豁免 maxBytes 上限（官方 Write 无 1MiB 限；读路径上限保留）。
+func newWriteFileSandbox(root string) *fileSandbox {
+	base := newFileSandbox(root)
+	base.writeExemptMaxBytes = true
+	return base
 }
 
 // SandboxPolicy 返回内置 FS 策略（票 02：api 层把 additionalDirectories
@@ -148,8 +159,10 @@ func (f *fileSandbox) readFileHandle(op sandbox.OpenValidatedPolicy, path string
 }
 
 // postProcessRead 二进制扩展名黑名单与 NUL/图片嗅探（票 05 子项 4，读取路径
-// 两分支共用）。
+// 两分支共用）。开头 UTF-8 BOM 剥离（票 #30）：BOM 不属于文件内容，残留会污
+// 染首行与 JSON 解析；只剥文件开头 EF BB BF，中段字节不动。
 func (f *fileSandbox) postProcessRead(path string, data []byte) (string, error) {
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	// 票 05 子项 4：官方显式二进制扩展名黑名单（与下方内容探测取并集，
 	// 宁严）——扩展名命中即拒，不做内容校验（伪装成文本的二进制也不进
 	// 文本管道）。多模态直读扩展名（图片/PDF）不在黑名单，由 read 分支处理。
@@ -179,7 +192,8 @@ var binaryDenylistExts = map[string]struct{}{
 	".o": {}, ".ogg": {}, ".psd": {}, ".pyc": {}, ".rar": {}, ".rpm": {},
 	".so": {}, ".sqlite": {}, ".sqlite3": {}, ".tar": {}, ".tif": {},
 	".tiff": {}, ".ttf": {}, ".wav": {}, ".webm": {}, ".woff": {},
-	".woff2": {}, ".xz": {}, ".zip": {},
+	// 票 23 #68：OOXML 三件套补入黑名单（内容 NUL 嗅探原本可兜底，显式列出）。
+	".woff2": {}, ".xlsx": {}, ".docx": {}, ".pptx": {}, ".xz": {}, ".zip": {},
 }
 
 // isBinaryExtension 判定路径扩展名是否命中黑名单（大小写不敏感）。
@@ -198,7 +212,12 @@ func (f *fileSandbox) writeFile(path string, content string, mode os.FileMode) e
 	}
 	data := []byte(content)
 	if f.maxBytes > 0 && int64(len(data)) > f.maxBytes {
-		return fmt.Errorf("content exceeds %d bytes limit", f.maxBytes)
+		// 票 23 #66：Write 路径豁免上限（官方 Write 无 1MiB 限；读路径上限保留
+		// ——fileSandbox.readFile 的 maxBytes 检查不动）。Edit/notebook_edit 沿用
+		// 上限由各自调用点的 maxBytes 检查承担，写底层不再拦截。
+		if !f.writeExemptMaxBytes {
+			return fmt.Errorf("content exceeds %d bytes limit", f.maxBytes)
+		}
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

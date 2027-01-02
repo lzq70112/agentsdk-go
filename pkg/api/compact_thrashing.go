@@ -14,9 +14,23 @@ import (
 // CompactSession 不受熔断限制。表随 compactor 生命周期存在，不做跨重启
 // 持久化——熔断是「本进程内连续失败」的运行时保护，重启后重新计数。
 type sessionThrashingStates struct {
-	mu     sync.Mutex
-	state  map[string]*thrashingState
+	mu       sync.Mutex
+	state    map[string]*thrashingState
 	notified map[string]bool
+}
+
+// maxTrackedSessions 是 thrashing/idle 记账 map 的条目上限（票 30 #79）：
+// 长寿宿主会话 ID 无限增长会把 map 撑爆，超限后整体重置（熔断/空闲记账是
+// 运行时保护态，重置代价只是重新计数，远小于内存泄漏）。
+const maxTrackedSessions = 4096
+
+// capTracked 当 map 超过 maxTrackedSessions 时整体清空。调用方必须已持 s.mu。
+func capTracked[T any](m map[string]T) {
+	if len(m) >= maxTrackedSessions {
+		for k := range m {
+			delete(m, k)
+		}
+	}
 }
 
 type thrashingState struct {
@@ -48,13 +62,14 @@ func (s *sessionThrashingStates) recordFailure(sessionID string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	capTracked(s.state)
 	st := s.state[sessionID]
 	if st == nil {
 		st = &thrashingState{}
 		s.state[sessionID] = st
 	}
 	st.failures++
+	s.mu.Unlock()
 }
 
 // notifyOnce 在熔断生效后发一次用户可见反馈（重复触发不再发）。是否通知与
@@ -73,6 +88,7 @@ func (s *sessionThrashingStates) notifyOnce(sessionID string, h *runtimeHookAdap
 	}
 	already := s.notified[sessionID]
 	s.notified[sessionID] = true
+	capTracked(s.notified)
 	s.mu.Unlock()
 	if already {
 		return

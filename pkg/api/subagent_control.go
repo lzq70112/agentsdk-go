@@ -43,7 +43,9 @@ type asyncTask struct {
 }
 
 // registerTask 登记一个刚派发的后台任务。主 Runtime 已关闭时（tasks 为 nil）
-// 仍可写入，因为派发前已由 dispatchAsync 校验过 asyncCtx。
+// 仍可写入，因为派发前已由 dispatchAsync 校验过 asyncCtx。同 id 已存在时拒绝
+// 覆盖（GAP #78）：覆盖会丢失旧任务的 cancel 句柄使其不可停止；正常派发路径
+// 的 id 带随机后缀不会碰撞，重复 id 属异常状态。
 func (t *subagentTool) registerTask(task *asyncTask) {
 	if t == nil || task == nil || task.id == "" {
 		return
@@ -52,6 +54,10 @@ func (t *subagentTool) registerTask(task *asyncTask) {
 	defer t.taskMu.Unlock()
 	if t.tasks == nil {
 		t.tasks = make(map[string]*asyncTask)
+	}
+	if _, exists := t.tasks[task.id]; exists {
+		runtimeLogger.warnf("[subagent] registerTask 拒绝重复任务 id=%s（已存在，不覆盖）", task.id)
+		return
 	}
 	t.tasks[task.id] = task
 }
@@ -487,10 +493,17 @@ func (t *subagentOutputTool) Execute(ctx context.Context, params map[string]any)
 	if err != nil {
 		return &tool.ToolResult{Success: false, Output: err.Error()}, nil
 	}
+	// 票 06 #21：最终 assistant 恰为历史末条 = 回合正常收尾，原样返回；
+	// 其后还有消息（tool 结果/系统注入未获回复）= 半成品回合，结果带
+	// partial 标注，防止中断/截断的中间输出冒充最终回复。
 	for i := len(entry.History) - 1; i >= 0; i-- {
 		msg := entry.History[i]
 		if msg.Role == "assistant" && strings.TrimSpace(msg.Content) != "" {
-			return &tool.ToolResult{Success: true, Output: fmt.Sprintf("子会话 %s 最终回复（%d 字符）：\n%s", id, len([]rune(msg.Content)), msg.Content)}, nil
+			output := fmt.Sprintf("子会话 %s 最终回复（%d 字符）：\n%s", id, len([]rune(msg.Content)), msg.Content)
+			if i != len(entry.History)-1 {
+				output = fmt.Sprintf("子会话 %s 未正常收尾（partial）：以下为最后一条助手输出，可能不完整，可携带 sub_session_id 追问续跑。\n%s", id, msg.Content)
+			}
+			return &tool.ToolResult{Success: true, Output: output}, nil
 		}
 	}
 	return &tool.ToolResult{Success: false, Output: fmt.Sprintf("子会话 %s 的历史中没有可用的助手回复。", id)}, nil

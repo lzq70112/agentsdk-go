@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -231,12 +232,22 @@ func within(path, root string) bool {
 	}
 	path = filepath.Clean(path)
 	root = filepath.Clean(root)
-	if path == root {
+	if foldPath(path) == foldPath(root) {
 		return true
 	}
 	sep := string(filepath.Separator)
 	if !strings.HasSuffix(root, sep) {
 		root += sep
 	}
-	return strings.HasPrefix(path+sep, root)
+	return strings.HasPrefix(foldPath(path+sep), foldPath(root))
+}
+
+// foldPath 票 17 / #50：Windows 文件系统大小写不敏感，allowlist 前缀比对
+// 统一折叠大小写，与 shellmatch.Fold 的 Windows 折叠口径一致；非 Windows
+// 恒等返回，行为不变。
+func foldPath(s string) string {
+	if runtime.GOOS != "windows" {
+		return s
+	}
+	return strings.ToLower(s)
 }

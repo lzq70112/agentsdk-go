@@ -20,3 +20,4 @@ func fileFingerprintFromInfo(info os.FileInfo) FileFingerprint {
 	}
 	return fp
 }
+

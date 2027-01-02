@@ -214,10 +214,9 @@ func (c *compactor) shouldCompact(msgCount, tokenCount, overheadTokens int) bool
 }
 
 func estimateStringTokens(s string) int {
-	if s == "" {
-		return 0
-	}
-	return len(s) / 3
+	// 票 08 #27：统一走 pkg/message 的单一估算实现（NaiveCounter len/4 口径），
+	// 消除 len/3 与 len/4 双源驱动同一压缩水位的系统性偏移。
+	return message.EstimateStringTokens(s)
 }
 
 func estimateToolTokens(tools []model.ToolDefinition) int {

@@ -49,6 +49,11 @@ func AddMarketplace(root, url string) (MarketplaceManifest, error) {
 	if manifest.Name == "" {
 		manifest.Name = provisionedName(url)
 	}
+	// 票 35 #117：marketplace Name 来自仓库 JSON，未消毒直拼 marketplaces/<name>
+	// 存在目录逃逸写（../ 与路径分隔符）；消毒不通过改用 provisionedName。
+	if !sanitizeMarketplaceName(manifest.Name) {
+		manifest.Name = provisionedName(url)
+	}
 	final := filepath.Join(root, "marketplaces", manifest.Name)
 	if _, err := os.Stat(final); err == nil {
 		return MarketplaceManifest{}, fmt.Errorf("plugin: marketplace %q already exists", manifest.Name)
@@ -396,8 +401,36 @@ func hashShort(s string) string {
 	return hex.EncodeToString(sum[:])[:8]
 }
 
+// downloadTimeout 对齐同包 bashExecTimeout（票 35 #106）：无超时的 http.Get
+// 会被慢服务器挂死整个安装流程。
+const downloadTimeout = 30 * time.Second
+
+// sanitizeMarketplaceName 校验 marketplace 名单可安全拼进文件路径（票 35 #117）：
+// 仅 [A-Za-z0-9._-]，拒绝 ..、路径分隔符——对齐 zip 侧 zip-slip 防护等级。
+func sanitizeMarketplaceName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func download(url string) ([]byte, error) {
-	resp, err := http.Get(url) //nolint:gosec // url comes from admin-authenticated configuration
+	client := &http.Client{Timeout: downloadTimeout}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("plugin: download %s: %w", url, err)
+	}
+	resp, err := client.Do(req) //nolint:gosec // url comes from admin-authenticated configuration
 	if err != nil {
 		return nil, fmt.Errorf("plugin: download %s: %w", url, err)
 	}

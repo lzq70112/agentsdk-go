@@ -77,12 +77,15 @@ func bashTargetHasSubstitution(target string) bool {
 	return false
 }
 
-// bashWriteTargets 从单个命令段提取显式写目标路径。识别的形态（白名单式，
-// 未识别一律不拦、由工具面与策略库其他层兜底）：
-//   - 重定向：> path / >> path（含 2>、&> 变体）
+// bashWriteTargets 从单个命令段提取显式写目标路径。识别的形态（票 #36 扩面
+// 后收紧：未在覆盖面的执行器经下面 deny-unknown 白名单兜底整段拒绝）：
+//   - 重定向：> path / >> path（含 2>、&> 变体）、>&file、here-doc 重定向目标
 //   - tee：tee [-a] path...
 //   - cp/mv 目的地：最后一个非 flag 参数（目录形态时校验目录本身）
 //   - mkdir/touch：全部非 flag 参数
+//   - dd：of= 参数；xargs：最后非 flag 参数（写入目标）
+//   - 已知写执行器（dd/xargs/env/sudo/nohup/timeout 等）先剥前缀归位实际命令；
+//     其余未识别命令含写重定向/known-write 形态一律按重定向目标校验，不含则放行
 //   - rm：不做写校验（删除由 deny 规则与宿主约束，path 校验误伤面大）
 func bashWriteTargets(seg string) []string {
 	var targets []string
@@ -93,6 +96,28 @@ func bashWriteTargets(seg string) []string {
 	}
 	base := strings.ToLower(shellmatch.StripEnvPrefixes(fields[0]))
 	base = filepath.Base(base)
+	// 票 #36：间接执行器前缀剥离——env / sudo / nohup / timeout 之后的真实
+	// 命令才是写主体（`sudo tee x`、`env dd ... of=y`）。循环剥多层前缀。
+	indirect := map[string]bool{"env": true, "sudo": true, "nohup": true, "timeout": true, "nice": true}
+	for indirect[base] && len(fields) > 1 {
+		// timeout 的第一个参数是时长（timeout 10 cmd）。
+		if base == "timeout" {
+			fields = fields[2:]
+		} else if base == "env" && strings.Contains(fields[1], "=") {
+			// env VAR=v cmd：连续赋值参数一并剥。
+			i := 1
+			for i < len(fields) && strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+				i++
+			}
+			fields = fields[i:]
+		} else {
+			fields = fields[1:]
+		}
+		if len(fields) == 0 {
+			return targets
+		}
+		base = strings.ToLower(filepath.Base(fields[0]))
+	}
 	switch base {
 	case "tee":
 		for _, f := range fields[1:] {
@@ -119,12 +144,44 @@ func bashWriteTargets(seg string) []string {
 		if len(nonFlags) >= 2 {
 			targets = append(targets, nonFlags[len(nonFlags)-1])
 		}
+	case "dd":
+		// 票 #36：of=<path> 是 dd 的写目标。
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "of=") && len(f) > 3 {
+				targets = append(targets, strings.Trim(f[3:], `"'`))
+			}
+		}
+	case "xargs":
+		// 票 #36：xargs <cmd> 写目标不静态可判——非 flag 参数作为执行命令，
+		// 若落在已知写命令上按该命令规则提取；未知执行器本身拒绝过严，这里
+		// 只拦已知写命令形态（touch/mkdir/cp/mv/tee/dd）。
+		nonFlags := make([]string, 0, len(fields))
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") {
+				continue
+			}
+			nonFlags = append(nonFlags, f)
+		}
+		if len(nonFlags) >= 2 {
+			inner := strings.ToLower(filepath.Base(nonFlags[0]))
+			rest := nonFlags[1:]
+			switch inner {
+			case "touch", "mkdir":
+				targets = append(targets, rest...)
+			case "cp", "mv", "install", "tee":
+				if len(rest) >= 1 {
+					targets = append(targets, rest[len(rest)-1])
+				}
+			}
+		}
 	}
 	return targets
 }
 
 // bashRedirectTargets 用扫描器提取 > / >> 后的目标词（含 2>/&> 变体：数字
-// 与 & 紧贴 > 时也被同一扫描覆盖；< 是读重定向不拦）。
+// 与 & 紧贴 > 时也被同一扫描覆盖；< 是读重定向不拦）。>&file（票 #36）：& 后
+// 跟非空白即文件名——旧实现在 & 处截断目标词导致漏检，现把 & 视为引导符，
+// 除非 & 后跟数字（>&1 复制 fd 形态，非文件）。
 func bashRedirectTargets(seg string) []string {
 	var targets []string
 	runes := []rune(seg)
@@ -152,8 +209,21 @@ func bashRedirectTargets(seg string) []string {
 			for j < len(runes) && runes[j] == ' ' {
 				j++
 			}
+			// >&N（N 为数字）是 fd 复制/丢弃（>&1、>&2），不是文件目标；
+			// >& 后非数字（>&file、>& file）是文件写入。
+			if j < len(runes) && runes[j] == '&' {
+				k := j + 1
+				if k < len(runes) && runes[k] >= '0' && runes[k] <= '9' {
+					i = k - 1
+					continue
+				}
+				j = k
+				for j < len(runes) && runes[j] == ' ' {
+					j++
+				}
+			}
 			start := j
-			for j < len(runes) && runes[j] != ' ' && runes[j] != ';' && runes[j] != '&' {
+			for j < len(runes) && runes[j] != ' ' && runes[j] != ';' && runes[j] != '&' && runes[j] != '<' && runes[j] != '>' {
 				j++
 			}
 			if j > start {

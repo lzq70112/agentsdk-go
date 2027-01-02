@@ -359,7 +359,8 @@ func TestDoWithRetry(t *testing.T) {
 	if err := model.doWithRetry(context.Background(), func(context.Context) error {
 		attempts++
 		if attempts < 2 {
-			return errors.New("retry")
+			// 票 19 / #100：未知错误不再重试，用 5xx 表达「可重试瞬时错误」。
+			return &anthropicsdk.Error{StatusCode: 500}
 		}
 		return nil
 	}); err != nil {

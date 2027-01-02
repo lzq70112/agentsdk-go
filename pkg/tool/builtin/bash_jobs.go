@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -126,6 +127,11 @@ type bashJobRegistry struct {
 	jobs map[string]*bashJob
 }
 
+// bashJobRegistryMaxSize 终态 job 在注册表中的保留上限（票 #33）：终态 job
+// 永久驻留 map 会无界增长；LRU 封顶，超限淘汰最旧的终态条目。运行中 job
+// 永不淘汰。
+const bashJobRegistryMaxSize = 256
+
 func newBashJobRegistry() *bashJobRegistry {
 	return &bashJobRegistry{jobs: map[string]*bashJob{}}
 }
@@ -134,6 +140,32 @@ func (r *bashJobRegistry) add(job *bashJob) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.jobs[job.id] = job
+	r.evictTerminalLocked()
+}
+
+// evictTerminalLocked LRU 封顶（票 #33）：终态条目超限淘汰最旧（按 startedAt）；
+// 只淘汰终态（done 已关），运行中 job 永不淘汰。调用方持 r.mu。
+func (r *bashJobRegistry) evictTerminalLocked() {
+	if len(r.jobs) <= bashJobRegistryMaxSize {
+		return
+	}
+	var victims []*bashJob
+	for _, j := range r.jobs {
+		select {
+		case <-j.done:
+			victims = append(victims, j)
+		default:
+		}
+	}
+	if len(victims) == 0 {
+		return
+	}
+	// 最旧优先淘汰；一次最多淘汰到上限以内。
+	sort.Slice(victims, func(i, k int) bool { return victims[i].startedAt.Before(victims[k].startedAt) })
+	excess := len(r.jobs) - bashJobRegistryMaxSize
+	for i := 0; i < excess && i < len(victims); i++ {
+		delete(r.jobs, victims[i].id)
+	}
 }
 
 func (r *bashJobRegistry) get(id string) (*bashJob, bool) {
@@ -223,9 +255,14 @@ func bashJobID() string {
 func (b *BashTool) executeBackground(ctx context.Context, command, workdir string, params map[string]interface{}) (*tool.ToolResult, error) {
 	var jobTimeout time.Duration
 	if raw, ok := params["timeout"]; ok && raw != nil {
-		dur, err := b.resolveTimeout(params)
+		// 票 22 #65：后台 job 显式传 timeout:"0" 语义为无限制（对齐 schema
+		// 描述），不回落默认 600s；非零值沿用前台换算与 3600s 上限。
+		dur, err := durationFromParam(raw)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid timeout: %w", err)
+		}
+		if dur > maxBashTimeout {
+			dur = maxBashTimeout
 		}
 		jobTimeout = dur
 	}

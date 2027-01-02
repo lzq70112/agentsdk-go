@@ -17,7 +17,7 @@ import (
 // 背景：此前每个 Runtime 各自连接全部 MCP server——子代理每 spawn 一次就把
 // settings/技能/MCP 握手整套重付一遍（stdio 型 npx 冷启动秒级，HTTP 型也有
 // 握手成本），密集派发时线性放大。池化后主 Runtime 的常驻连接是天然锚点
-//（refcnt 恒 ≥1），子 spawn 短暂 +1 归还，acquire 永远命中，连接成本 ≈ 0。
+// （refcnt 恒 ≥1），子 spawn 短暂 +1 归还，acquire 永远命中，连接成本 ≈ 0。
 //
 // 并发语义：mcp.ClientSession 支持多 goroutine 并发 CallTool（内部请求串行化
 // + 响应按 request id 配对），多个 Registry 的工具 wrapper 共享同一条会话是
@@ -54,9 +54,19 @@ func mcpPoolKey(spec string, opts MCPServerOptions) string {
 		}
 		return strings.Join(parts, ",")
 	}
+	// 票 15 #41：工具集与 Headers/Env 同口径排序——map 遍历无序，数组工具集
+	// 顺序无关，排序后入签名，同集合不同顺序不再拆双连接。
+	formatList := func(list []string) string {
+		if len(list) == 0 {
+			return "-"
+		}
+		sorted := append([]string(nil), list...)
+		sort.Strings(sorted)
+		return strings.Join(sorted, ",")
+	}
 	return fmt.Sprintf("%s|h:%s|e:%s|t:%s|tt:%s|en:%s|dis:%s",
 		spec, formatMap(opts.Headers), formatMap(opts.Env),
-		opts.Timeout, opts.ToolTimeout, opts.EnabledTools, opts.DisabledTools)
+		opts.Timeout, opts.ToolTimeout, formatList(opts.EnabledTools), formatList(opts.DisabledTools))
 }
 
 // acquireMCPSession 从池获取（或新建）一条 MCP 会话，返回会话与其池 key。

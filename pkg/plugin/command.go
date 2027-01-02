@@ -130,7 +130,21 @@ func expandBashRefs(template, projectRoot, cwd string) string {
 
 func itoa(n int) string {
 	return fmt.Sprint(n)
-}// execBashCommand 运行一条内联命令取 stdout：先过 hooks.SafetyCheck（危险
+}
+
+// maxInlineStdout 限制 !{cmd} 内联执行取回 prompt 的 stdout 大小（票 35 #105/#116）：
+// 无上限的命令输出会无限膨胀进 prompt；超限截断并附标记保留纠因信息。
+const maxInlineStdout = 256 << 10 // 256 KiB
+
+// truncateInlineStdout 把超限 stdout 截到 maxInlineStdout 并追加截断标记。
+func truncateInlineStdout(s string) string {
+	if len(s) <= maxInlineStdout {
+		return s
+	}
+	return s[:maxInlineStdout] + "\n[stdout 截断: 超过 256KiB 上限]"
+}
+
+// execBashCommand 运行一条内联命令取 stdout：先过 hooks.SafetyCheck（危险
 // 命令拒绝，复用既有守卫不另造轮子），30s 超时，工作目录优先 cwd（会话 cwd）
 // 回落 projectRoot。平台 shell 选择复用 hooks.newShellCommand 的口径。
 func execBashCommand(command, projectRoot, cwd string) (string, error) {
@@ -151,13 +165,17 @@ func execBashCommand(command, projectRoot, cwd string) (string, error) {
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = nil
+	cmd.Stderr = &stderr // 票 35 #105：失败时并入 stderr，丢 stderr 会让失败无纠因信息
 	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("%v: %s", err, truncateInlineStdout(msg))
+		}
 		return "", err
 	}
-	return strings.TrimRight(stdout.String(), "\n"), nil
+	return truncateInlineStdout(strings.TrimRight(stdout.String(), "\n")), nil
 }
 
 // expandFileRefs replaces @path references with file contents read relative to
@@ -167,7 +185,15 @@ func expandFileRefs(template, projectRoot string) string {
 	if !strings.Contains(template, "@") {
 		return template
 	}
-	return fileRefRe.ReplaceAllStringFunc(template, func(m string) string {
+	// 票 35 #116：email 形态先摘为占位符，防止其含点段被 fileRefRe 误当
+	// 文件引用读取（与 escapedBashRefRe 同款摘出-还原机制）。
+	var restore []struct{ ph, lit string }
+	out := emailRefRe.ReplaceAllStringFunc(template, func(m string) string {
+		ph := "\x00escEmailRef" + itoa(len(restore)) + "\x00"
+		restore = append(restore, struct{ ph, lit string }{ph, m})
+		return ph
+	})
+	out = fileRefRe.ReplaceAllStringFunc(out, func(m string) string {
 		path := strings.TrimSpace(fileRefRe.FindStringSubmatch(m)[1])
 		if path == "" {
 			return m
@@ -178,9 +204,20 @@ func expandFileRefs(template, projectRoot string) string {
 		}
 		return content
 	})
+	for _, r := range restore {
+		out = strings.ReplaceAll(out, r.ph, r.lit)
+	}
+	return out
 }
 
+// fileRefRe 按票面口径要求路径形 token（含 / 或 .，或以 ./ 开头）；纯 @word
+// 不当文件引用。email 地址（user@example.com）的 @ 后 token 含点无法与
+// @README.md 形态区分，由 expandFileRefs 先摘出为占位符保护（票 35 #116）。
 var fileRefRe = regexp.MustCompile(`@([^\s@]+)`)
+
+// emailRefRe 识别 email 形态：@ 前紧邻 word/./+- 字符。命中处不作文件引用，
+// 展开期摘为占位符，展开后原样还原。
+var emailRefRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[^\s@]+`)
 
 // readCommandFileRef reads one @file reference: relative to projectRoot,
 // absolute paths and any resolution escaping the root are rejected so a command

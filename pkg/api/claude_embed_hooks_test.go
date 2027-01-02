@@ -28,9 +28,11 @@ func TestMaterializeEmbeddedClaudeHooks(t *testing.T) {
 		t.Fatalf("unexpected hook content %q err=%v", data, err)
 	}
 
-	// existing file should not be overwritten
+	// existing identical file should be skipped untouched（票 33 #88：内容
+	// 一致跳过、不一致重写——此处写一致内容验证「跳过」半边；不一致重写由
+	// gap_fix_wave2_t33_test.go TestMaterializeEmbeddedHooksRewritesStaleDest 覆盖）
 	dest := filepath.Join(root, ".agents/hooks/pre.sh")
-	if err := os.WriteFile(dest, []byte("local"), 0o600); err != nil {
+	if err := os.WriteFile(dest, []byte("echo pre"), 0o600); err != nil {
 		t.Fatalf("write dest: %v", err)
 	}
 	if err := materializeEmbeddedClaudeHooks(root, fs); err != nil {
@@ -40,8 +42,8 @@ func TestMaterializeEmbeddedClaudeHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read dest: %v", err)
 	}
-	if string(data) != "local" {
-		t.Fatalf("expected local file preserved")
+	if string(data) != "echo pre" {
+		t.Fatalf("expected identical local file preserved")
 	}
 }
 

@@ -36,7 +36,7 @@ func TestCreateToolOutputFileWithTimestamp_ErrExistThenCreate(t *testing.T) {
 	dir := t.TempDir()
 	ts := int64(1000)
 
-	if err := os.WriteFile(filepath.Join(dir, "1000.output"), []byte("x"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "1000.output.tmp"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("seed file: %v", err)
 	}
 
@@ -45,7 +45,7 @@ func TestCreateToolOutputFileWithTimestamp_ErrExistThenCreate(t *testing.T) {
 		t.Fatalf("create file: %v", err)
 	}
 	_ = f.Close()
-	if !strings.HasSuffix(path, "1001.output") {
+	if !strings.HasSuffix(path, "1001.output.tmp") {
 		t.Fatalf("expected next filename, got %q", path)
 	}
 }
@@ -55,7 +55,7 @@ func TestCreateToolOutputFileWithTimestamp_Collision(t *testing.T) {
 	ts := int64(2000)
 
 	for i := 0; i < 16; i++ {
-		name := filepath.Join(dir, strconv.FormatInt(ts+int64(i), 10)+".output")
+		name := filepath.Join(dir, strconv.FormatInt(ts+int64(i), 10)+".output.tmp")
 		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
 			t.Fatalf("seed collision file: %v", err)
 		}
@@ -82,7 +82,7 @@ func TestFinalizeToolOutputFile_RemovesOnError(t *testing.T) {
 		t.Fatalf("seed file: %v", err)
 	}
 
-	err := finalizeToolOutputFile(failingToolOutputFile{writeErr: errors.New("write")}, path, "out")
+	_, err := finalizeToolOutputFile(failingToolOutputFile{writeErr: errors.New("write")}, path, "out")
 	if err == nil || !strings.Contains(err.Error(), "write") {
 		t.Fatalf("expected write error, got %v", err)
 	}
@@ -94,7 +94,7 @@ func TestFinalizeToolOutputFile_RemovesOnError(t *testing.T) {
 		t.Fatalf("seed file: %v", err)
 	}
 
-	err = finalizeToolOutputFile(failingToolOutputFile{closeErr: errors.New("close")}, path, "out")
+	_, err = finalizeToolOutputFile(failingToolOutputFile{closeErr: errors.New("close")}, path, "out")
 	if err == nil || !strings.Contains(err.Error(), "close") {
 		t.Fatalf("expected close error, got %v", err)
 	}

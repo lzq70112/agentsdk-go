@@ -24,20 +24,29 @@ func (m *TraceMiddleware) trackDuration(stage Stage, st *State, now time.Time) i
 	if st == nil {
 		return 0
 	}
+	// 票 40 #113：Values 裸读写加锁，消除与 Set/Get 之间的 data race。
+	stateValuesMu.Lock()
+	defer stateValuesMu.Unlock()
 	switch stage {
 	case StageBeforeAgent:
+		if st.Values == nil {
+			st.Values = map[string]any{}
+		}
 		st.Values[traceAgentStartKey] = now
 	case StageBeforeTool:
+		if st.Values == nil {
+			st.Values = map[string]any{}
+		}
 		st.Values[traceToolStartKey] = now
 	case StageAfterTool:
-		return durationSince(st.Values, traceToolStartKey, now)
+		return durationSinceLocked(st.Values, traceToolStartKey, now)
 	case StageAfterAgent:
-		return durationSince(st.Values, traceAgentStartKey, now)
+		return durationSinceLocked(st.Values, traceAgentStartKey, now)
 	}
 	return 0
 }
 
-func durationSince(values map[string]any, key string, now time.Time) int64 {
+func durationSinceLocked(values map[string]any, key string, now time.Time) int64 {
 	if values == nil {
 		return 0
 	}

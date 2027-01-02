@@ -13,8 +13,9 @@ import (
 // `~` 家目录展开、`**` 递归 glob（doublestar，与 Glob 工具同一实现）。
 
 // filePathTools 是支持路径模式规则的文件工具（canonical 小写）。read/write/
-// edit 主参数 file_path；notebookedit 参数 notebook_path；glob/grep 参数 path
-// 为目标目录。
+// edit 主参数 file_path；notebookedit 参数 notebook_path；glob/grep/view_image
+// 参数 path（view_image schema 键为 "path"——票 04 #1，此前误写 file_path
+// 导致规则永不命中）。
 var filePathTools = map[string]string{
 	"read":         "file_path",
 	"write":        "file_path",
@@ -22,7 +23,7 @@ var filePathTools = map[string]string{
 	"notebookedit": "notebook_path",
 	"glob":         "path",
 	"grep":         "path",
-	"view_image":   "file_path",
+	"view_image":   "path",
 }
 
 // isFilePathTool 报告工具是否支持 file-path selector 规则。

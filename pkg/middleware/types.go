@@ -1,6 +1,10 @@
 package middleware
 
-import "context"
+import (
+	"context"
+	"strings"
+	"sync"
+)
 
 // Stage enumerates the interception points supported by the chain.
 type Stage int
@@ -22,7 +26,48 @@ type State struct {
 	ModelOutput any
 	ToolCall    any
 	ToolResult  any
-	Values      map[string]any
+	// Values 是跨 middleware 共享的可变元数据。票 40 #113：直接 map 读写
+	// 存在并发 data race，新代码用 Set/Get/Delete；Values 字段保留供既有
+	// 同步调用方使用（如 api 侧串行赋值）。
+	Values map[string]any
+}
+
+// valuesMu 保护 Values 的并发访问（票 40 #113）。middleware 各阶段串行执行，
+// 锁主要兜底 trace_helpers 与异步面的交叉读写。
+var stateValuesMu sync.RWMutex
+
+// Set 存一个 Values 元数据，并发安全。
+func (st *State) Set(key string, value any) {
+	if st == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	stateValuesMu.Lock()
+	defer stateValuesMu.Unlock()
+	if st.Values == nil {
+		st.Values = map[string]any{}
+	}
+	st.Values[key] = value
+}
+
+// Get 取一个 Values 元数据，并发安全；不存在返回 (nil, false)。
+func (st *State) Get(key string) (any, bool) {
+	if st == nil {
+		return nil, false
+	}
+	stateValuesMu.RLock()
+	defer stateValuesMu.RUnlock()
+	v, ok := st.Values[key]
+	return v, ok
+}
+
+// Delete 删除一个 Values 元数据，并发安全。
+func (st *State) Delete(key string) {
+	if st == nil {
+		return
+	}
+	stateValuesMu.Lock()
+	defer stateValuesMu.Unlock()
+	delete(st.Values, key)
 }
 
 // Middleware defines all four interception points. Implementations may

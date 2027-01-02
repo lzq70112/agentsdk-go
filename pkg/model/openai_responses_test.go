@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/openai/openai-go"
@@ -145,9 +146,9 @@ func TestBuildResponsesInput(t *testing.T) {
 		wantContent string
 	}{
 		{
-			name:        "empty messages returns placeholder",
+			name:        "empty messages returns placeholder (string fallback)",
 			msgs:        []Message{},
-			wantContent: ".",
+			wantContent: emptyUserPlaceholder,
 		},
 		{
 			name: "single user message",
@@ -173,28 +174,30 @@ func TestBuildResponsesInput(t *testing.T) {
 			wantContent: "Hello",
 		},
 		{
-			name: "assistant messages ignored",
+			// 票 37 / #109：assistant 轮不再被静默丢弃，按结构化 items 回放。
+			name: "assistant messages replayed as items",
 			msgs: []Message{
 				{Role: "user", Content: "Hello"},
 				{Role: "assistant", Content: "Hi there"},
 				{Role: "user", Content: "How are you?"},
 			},
-			wantContent: "Hello\n\nHow are you?",
+			wantContent: "Hello\n\nHi there\n\nHow are you?",
 		},
 		{
 			name: "whitespace only content returns placeholder",
 			msgs: []Message{
 				{Role: "user", Content: "   "},
 			},
-			wantContent: ".",
+			wantContent: emptyUserPlaceholder,
 		},
 		{
-			name: "tool messages ignored",
+			// 票 37 / #109：tool 轮映射为 user 轮回放，不再丢弃。
+			name: "tool messages replayed as user items",
 			msgs: []Message{
 				{Role: "user", Content: "Call tool"},
 				{Role: "tool", Content: "tool result"},
 			},
-			wantContent: "Call tool",
+			wantContent: "Call tool\n\ntool result",
 		},
 		{
 			name: "mixed case roles",
@@ -208,8 +211,25 @@ func TestBuildResponsesInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// 票 37 / #109：非多模态输入改为结构化 items，旧「压平单字符串」
+			// 断言改为校验 items 中各轮文本；空输入仍走 OfString 占位。
 			result := buildResponsesInput(tt.msgs)
-			assert.Equal(t, tt.wantContent, result.OfString.Value)
+			if len(result.OfInputItemList) == 0 {
+				assert.Equal(t, tt.wantContent, result.OfString.Value)
+				return
+			}
+			var texts []string
+			for _, item := range result.OfInputItemList {
+				if item.OfMessage == nil {
+					continue
+				}
+				for _, part := range item.OfMessage.Content.OfInputItemContentList {
+					if part.OfInputText != nil {
+						texts = append(texts, part.OfInputText.Text)
+					}
+				}
+			}
+			assert.Equal(t, tt.wantContent, strings.Join(texts, "\n\n"))
 		})
 	}
 }

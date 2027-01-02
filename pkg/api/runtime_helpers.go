@@ -217,16 +217,9 @@ func buildSkillsRegistry(opts Options) (*skills.Registry, []error) {
 		EmbedFS:     opts.EmbedFS,
 	})
 
-	// 插件 skills 并入文件系统来源：优先级 项目 .agents/skills < 插件 < 宿主
-	// 显式 Options.Skills（merge 函数后到者优先，宿主优先对齐 comate 语义）。
-	fromFS := fsRegs
-	if pluginRegs := pluginSkillRegistrations(opts.plugins); len(pluginRegs) > 0 {
-		fromFS = make([]skills.SkillRegistration, 0, len(fsRegs)+len(pluginRegs))
-		fromFS = append(fromFS, fsRegs...)
-		fromFS = append(fromFS, pluginRegs...)
-	}
-
-	merged := mergeSkillRegistrations(fromFS, opts.Skills, &errs)
+	// 插件 skills 作为独立来源传入 merge：优先级 项目 .agents/skills < 插件 <
+	// 宿主显式 Options.Skills（plugin spec §5，宿主优先对齐 comate 语义）。
+	merged := mergeSkillRegistrations(pluginSkillRegistrations(opts.plugins), fsRegs, opts.Skills, &errs)
 
 	disabled := disabledNameSet(opts.DisabledSkills)
 	reg := skills.NewRegistry()
@@ -334,9 +327,22 @@ func normalizeDisabledNames(names []string) []string {
 	return out
 }
 
-func mergeSkillRegistrations(fsRegs []skills.SkillRegistration, manual []SkillRegistration, errs *[]error) []skills.SkillRegistration {
-	merged := make([]skills.SkillRegistration, 0, len(fsRegs)+len(manual))
+// skillSourceRank 注册来源优先级（plugin spec §5）：项目文件 < 插件 < 宿主显式。
+func skillSourceRank(source string) int {
+	switch source {
+	case "plugin":
+		return 1
+	case "manual":
+		return 2
+	default:
+		return 0
+	}
+}
+
+func mergeSkillRegistrations(plugin, fsRegs []skills.SkillRegistration, manual []SkillRegistration, errs *[]error) []skills.SkillRegistration {
+	merged := make([]skills.SkillRegistration, 0, len(plugin)+len(fsRegs)+len(manual))
 	index := map[string]int{}
+	sourceOf := map[string]string{}
 
 	add := func(def skills.Definition, handler skills.Handler, source string) {
 		key := strings.ToLower(strings.TrimSpace(def.Name))
@@ -350,15 +356,31 @@ func mergeSkillRegistrations(fsRegs []skills.SkillRegistration, manual []SkillRe
 		}
 		reg := skills.SkillRegistration{Definition: def, Handler: handler}
 		if idx, ok := index[key]; ok {
-			merged[idx] = reg
+			existRank, newRank := skillSourceRank(sourceOf[key]), skillSourceRank(source)
+			if sourceOf[key] == "plugin" || source == "plugin" {
+				// 插件相关冲突沿用 plugin spec §5 优先级静默裁决（plugins_test
+				// 锁定语义）：宿主显式压过插件、插件压过项目文件。
+				if newRank > existRank {
+					merged[idx] = reg
+					sourceOf[key] = source
+				}
+				return
+			}
+			// 票 T28/#77：同名覆盖统一为报错丢弃并提示来源（与 subagents
+			// mergeSubagentRegistrations 一致），不再静默后到者胜。
+			*errs = append(*errs, fmt.Errorf("api: skill %q duplicate: dropping %s registration (existing kept)", key, source))
 			return
 		}
 		index[key] = len(merged)
+		sourceOf[key] = source
 		merged = append(merged, reg)
 	}
 
 	for _, reg := range fsRegs {
 		add(reg.Definition, reg.Handler, "loader")
+	}
+	for _, reg := range plugin {
+		add(reg.Definition, reg.Handler, "plugin")
 	}
 	for _, reg := range manual {
 		add(reg.Definition, reg.Handler, "manual")
@@ -375,19 +397,14 @@ func buildSubagentsManager(opts Options) (*subagents.Manager, []error) {
 		FS:          loader.fs,
 	})
 
-	// 插件 agents 前插到宿主手动清单之前：merge 函数后到者优先，因此优先级
-	// 插件 < 宿主显式 Options.Subagents < 项目 .agents/agents，宿主定义始终
-	// 压过插件（对齐 comate 语义）。
-	manual := opts.Subagents
-	if pluginRegs := pluginAgentRegistrations(opts.plugins); len(pluginRegs) > 0 {
-		manual = make([]SubagentRegistration, 0, len(pluginRegs)+len(opts.Subagents))
-		for _, reg := range pluginRegs {
-			manual = append(manual, SubagentRegistration{Definition: reg.Definition, Handler: reg.Handler})
-		}
-		manual = append(manual, opts.Subagents...)
+	// 插件 agents 作为独立来源传入 merge：优先级 插件 < 宿主显式
+	// Options.Subagents < 项目 .agents/agents（plugin spec §5，宿主优先
+	// 对齐 comate 语义）。
+	var pluginRegs []SubagentRegistration
+	for _, reg := range pluginAgentRegistrations(opts.plugins) {
+		pluginRegs = append(pluginRegs, SubagentRegistration{Definition: reg.Definition, Handler: reg.Handler})
 	}
-
-	merged := mergeSubagentRegistrations(manual, projectRegs, &errs)
+	merged := mergeSubagentRegistrations(pluginRegs, opts.Subagents, projectRegs, &errs)
 	if len(merged) == 0 {
 		return nil, errs
 	}
@@ -401,9 +418,10 @@ func buildSubagentsManager(opts Options) (*subagents.Manager, []error) {
 	return mgr, errs
 }
 
-func mergeSubagentRegistrations(manual []SubagentRegistration, project []subagents.SubagentRegistration, errs *[]error) []subagents.SubagentRegistration {
-	merged := make([]subagents.SubagentRegistration, 0, len(manual)+len(project))
+func mergeSubagentRegistrations(plugin, manual []SubagentRegistration, project []subagents.SubagentRegistration, errs *[]error) []subagents.SubagentRegistration {
+	merged := make([]subagents.SubagentRegistration, 0, len(plugin)+len(manual)+len(project))
 	index := map[string]int{}
+	sourceOf := map[string]string{}
 
 	add := func(def subagents.Definition, handler subagents.Handler, source string) {
 		key := strings.ToLower(strings.TrimSpace(def.Name))
@@ -416,14 +434,29 @@ func mergeSubagentRegistrations(manual []SubagentRegistration, project []subagen
 			return
 		}
 		entry := subagents.SubagentRegistration{Definition: def, Handler: handler}
-		if idx, ok := index[key]; ok {
-			merged[idx] = entry
+		if _, ok := index[key]; ok {
+			if sourceOf[key] == "plugin" || source == "plugin" {
+				// 插件相关冲突沿用 plugin spec §5 优先级静默裁决（plugins_test
+				// 锁定语义）：项目文件压过插件、宿主显式压过插件。
+				if subagentSourceRank(sourceOf[key]) < subagentSourceRank(source) {
+					merged[index[key]] = entry
+					sourceOf[key] = source
+				}
+				return
+			}
+			// 票 T28/#77：同名覆盖报错丢弃并提示来源（与 skills
+			// mergeSkillRegistrations 统一语义），不再静默后到者胜。
+			*errs = append(*errs, fmt.Errorf("api: subagent %q duplicate: dropping %s registration (existing kept)", key, source))
 			return
 		}
 		index[key] = len(merged)
+		sourceOf[key] = source
 		merged = append(merged, entry)
 	}
 
+	for _, reg := range plugin {
+		add(reg.Definition, reg.Handler, "plugin")
+	}
 	for _, reg := range manual {
 		add(reg.Definition, reg.Handler, "manual")
 	}
@@ -431,6 +464,18 @@ func mergeSubagentRegistrations(manual []SubagentRegistration, project []subagen
 		add(reg.Definition, reg.Handler, "project")
 	}
 	return merged
+}
+
+// subagentSourceRank 注册来源优先级（plugin spec §5）：插件 < 宿主显式 < 项目文件。
+func subagentSourceRank(source string) int {
+	switch source {
+	case "plugin":
+		return 0
+	case "manual":
+		return 1
+	default:
+		return 2
+	}
 }
 
 type historyStore struct {
@@ -624,9 +669,15 @@ func (s *historyStore) Fork(source, newID string, keep int) (n int, ok bool, err
 	if getErr != nil {
 		return 0, false, getErr
 	}
+	// 票 T31 #83：快照读取与注册在同一锁窗口完成——否则并发 Clear 可在
+	// src.All() 与注册之间抽走缓存条目，fork 出空历史的新会话。同一窗口内
+	// 快照锁定的消息必被注册（Clear 只能删缓存 map 条目，销不了已持有引用）。
+	s.mu.Lock()
 	msgs := src.All()
 	if !cachedBefore && len(msgs) == 0 {
-		s.Clear(source) // Get 刚为未知会话创建的空历史，清掉避免污染缓存
+		delete(s.data, source) // Get 刚为未知会话创建的空历史，清掉避免污染缓存
+		delete(s.lastUsed, source)
+		s.mu.Unlock()
 		return 0, false, nil
 	}
 	if keep > 0 && keep < len(msgs) {
@@ -635,7 +686,6 @@ func (s *historyStore) Fork(source, newID string, keep int) (n int, ok bool, err
 	hist := message.NewHistory()
 	hist.Replace(msgs)
 
-	s.mu.Lock()
 	now := time.Now()
 	s.data[newID] = hist
 	s.lastUsed[newID] = now

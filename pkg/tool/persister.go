@@ -17,7 +17,12 @@ const defaultToolOutputThresholdBytes = 64 * 1024
 //
 // The persisted file layout is:
 //
-//	/tmp/agentsdk/tool-output/{session_id}/{tool_name}/{timestamp}.output
+//	{os.TempDir()}/agentsdk/tool-output/{session_id}/{tool_name}/{timestamp}.output
+//
+// Windows 上 os.TempDir() 即 %TEMP%（此前注释误写为 /tmp 布局）；Unix 上为
+// $TMPDIR（缺省 /tmp）。票 26 / GAP #72：写盘为原子发布——先写同目录
+// {timestamp}.output.tmp，写完 close 后 rename 到最终名，崩溃不留半成品、
+// 不损坏旧文件。
 //
 // Callers may override BaseDir and thresholds for tests or custom deployments.
 type OutputPersister struct {
@@ -62,17 +67,18 @@ func (p *OutputPersister) MaybePersist(call Call, result *ToolResult) error {
 		return err
 	}
 
-	f, path, err := createToolOutputFile(dir)
+	f, tmpPath, err := createToolOutputFile(dir)
 	if err != nil {
 		return err
 	}
-	if err := finalizeToolOutputFile(f, path, output); err != nil {
+	finalPath, err := finalizeToolOutputFile(f, tmpPath, output)
+	if err != nil {
 		return err
 	}
 
-	result.Output = formatToolOutputReference(path)
+	result.Output = formatToolOutputReference(finalPath)
 	result.OutputRef = &OutputRef{
-		Path:      path,
+		Path:      finalPath,
 		SizeBytes: int64(len(output)),
 		Truncated: false,
 	}
@@ -105,7 +111,11 @@ func createToolOutputFile(dir string) (*os.File, string, error) {
 
 func createToolOutputFileWithTimestamp(dir string, ts int64) (*os.File, string, error) {
 	for attempts := 0; attempts < 16; attempts++ {
-		filename := strconv.FormatInt(ts, 10) + ".output"
+		// 票 26 / GAP #72：先写 .tmp 侧文件，close 后由调用方 rename 到最终
+		// 名——原子发布，写中途失败不损坏同名旧文件、成功路径无 .tmp 残留。
+		// 0o600 在 Windows 无 ACL 一一对应（只影响只读位），语义差异见
+		// persister_windows.go 注释。
+		filename := strconv.FormatInt(ts, 10) + ".output.tmp"
 		path := filepath.Join(dir, filename)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
@@ -125,14 +135,24 @@ type toolOutputFile interface {
 	Close() error
 }
 
-func finalizeToolOutputFile(f toolOutputFile, path string, output string) error {
+// finalizeToolOutputFile 写入全部内容并关闭；成功后把 .tmp 侧文件原子
+// rename 到最终 .output 名并返回最终路径（票 26 / GAP #72）。
+func finalizeToolOutputFile(f toolOutputFile, path string, output string) (string, error) {
 	_, writeErr := f.WriteString(output)
 	closeErr := f.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.Remove(path)
-		return errors.Join(writeErr, closeErr)
+		return "", errors.Join(writeErr, closeErr)
 	}
-	return nil
+	final := strings.TrimSuffix(path, ".tmp")
+	if final == path {
+		return path, nil
+	}
+	if err := os.Rename(path, final); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return final, nil
 }
 
 func formatToolOutputReference(path string) string {

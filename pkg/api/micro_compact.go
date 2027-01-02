@@ -48,6 +48,7 @@ func (s *sessionIdleTimes) touch(sessionID string) {
 		return
 	}
 	s.mu.Lock()
+	capTracked(s.last)
 	s.last[sessionID] = time.Now()
 	s.mu.Unlock()
 }
