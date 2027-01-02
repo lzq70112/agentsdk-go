@@ -684,12 +684,12 @@ func (g *Guard) isCriticalPath(path string) bool {
 	if strings.HasPrefix(path, "~") {
 		return true // ~user 树：其他用户家目录，整棵从严
 	}
+	// 票 12 / GB-307：卷相对形态（盘符冒号后无分隔符）语义根在盘根，
+	// C:Users\foo\bar 与 C:Windows 同级——不分段数一律按盘根整树从严，
+	// 不允许因段数多被 Join 进 workdir 降级为 workdir 相对。
 	if vol := filepath.VolumeName(path); vol != "" && len(path) > len(vol) &&
 		path[len(vol)] != '\\' && path[len(vol)] != '/' {
-		rest := path[len(vol):]
-		if !strings.Contains(rest, "\\") && !strings.Contains(rest, "/") {
-			return true // C:Windows 卷相对盘一级，从严
-		}
+		return true
 	}
 	if !filepath.IsAbs(path) && !strings.HasPrefix(path, "/") {
 		if g.workdir == "" {
