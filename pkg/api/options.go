@@ -632,6 +632,15 @@ type Options struct {
 	// 编译层去重）；nil 函数或返回 nil = 未配置（零行为变化）。
 	SessionAllowRulesResolver SessionAllowRulesResolver
 
+	// SessionAllowOverrideResolver 是会话 allow 覆盖档位回调（残留收口票 06
+	// / B-DEF-20）：宿主按 sessionID 返回 ""（并集现状）、"restrict"（生效
+	// allow 面 = 会话规则 ∩ 静态面，含磁盘 settings 面）或 "replace"（生效
+	// allow 面 = 仅会话规则，静态与磁盘面全部失效）。deny 面在任何档位下都
+	// 不受影响（deny 独立评估、恒先于 allow）。线程继承快照约束（不得宽于
+	// InheritedAllowRules 快照）由宿主合成会话规则时保证。nil 函数或返回
+	// 其他值 = 并集现状（零行为变化，未知值告警回落）。
+	SessionAllowOverrideResolver func(sessionID string) string
+
 	// permissionMode 是 New() 时从 settings.Permissions.DefaultMode 提取的
 	// 运行期权限模式（见 permission_mode.go），由 runtimeToolExecutor 在
 	// deny 之后、PreToolUse 之前拦截。仅 New() 内部设置，宿主不可见。

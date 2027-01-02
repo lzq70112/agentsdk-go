@@ -165,6 +165,12 @@ func (rt *Runtime) runAgentWithMiddleware(prep preparedRun, extras ...middleware
 		permMode:            rt.opts.permissionMode,
 		sessionPermMode:     rt.opts.SessionPermMode,
 		sessionAllowRulesFn: rt.opts.SessionAllowRulesResolver,
+		sessionAllowOverride: func(sessionID string) string {
+			if rt.opts.SessionAllowOverrideResolver == nil {
+				return ""
+			}
+			return rt.opts.SessionAllowOverrideResolver(sessionID)
+		},
 		settingsAllowReload: rt.settingsAllowReload,
 		registry:            rt.registry,
 		approval:            rt.opts.ToolApprovalBridge,

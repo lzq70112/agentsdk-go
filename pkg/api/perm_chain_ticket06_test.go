@@ -70,7 +70,16 @@ func TestHookUpdatedInputRecheckedAgainstDeny(t *testing.T) {
 
 // GB-207 guard 侧：hook 覆参改写到 guard 保护路径后必须重跑 guard.Evaluate，
 // 走 heldDecision（强制审批）通道。用无审批桥的场景断言调用未直通执行。
+// 残留收口票 07 补强：错误文案必须引用覆参后输入（.env，hook 输出的
+// file_path）——若实现退回「用原参复检」，原参 notes.md 不命中保护面，
+// 错误文案不会出现 .env，测试必挂；audit 日志该 tool call 的 guard held
+// 记录恰一条（覆参复检命中不再重复落原参那条）。原参未命中保护面时原参
+// 侧本就不落 audit，这里锁「一次事件一条记录」的审计计数语义。
 func TestHookUpdatedInputRecheckedAgainstGuard(t *testing.T) {
+	var lines []string
+	restore := captureRuntimeLogger(t, &lines)
+	defer restore()
+
 	script := hookEchoCommand(t, `{"hookSpecificOutput":{"updatedInput":{"file_path":".env"}}}`)
 
 	reg := tool.NewRegistry()
@@ -100,6 +109,18 @@ func TestHookUpdatedInputRecheckedAgainstGuard(t *testing.T) {
 	_, err := rtExec.Execute(context.Background(), call)
 	if err == nil {
 		t.Fatal("hook覆参把file_path改到保护路径后必须触发guard强制审批（无审批桥即拒），不能直通执行")
+	}
+	if !strings.Contains(err.Error(), ".env") {
+		t.Fatalf("guard拒绝文案必须引用覆参后输入路径.env（锁「复检用覆参而非原参」的意图），got err=%v", err)
+	}
+	held := 0
+	for _, l := range lines {
+		if strings.Contains(l, "safety guard held") {
+			held++
+		}
+	}
+	if held != 1 {
+		t.Fatalf("audit是安全审计面，一次guard命中事件必须恰落一条held记录（重复记录污染审计计数），got %d: %v", held, lines)
 	}
 }
 

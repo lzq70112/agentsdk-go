@@ -155,6 +155,19 @@ type runtimeToolExecutor struct {
 	// settings.json 的 Permissions.Allow 并编译，promote / 删规则不重启、
 	// 下一回合即生效（对齐官方「规则改动即时生效」）。
 	settingsAllowReload *settingsAllowReloader
+	// settingsAllowReloadFn 是 reloader 的函数形（残留收口票 06，可注入计数
+	// 桩做 memo 断言）：nil = 无 re-loadable 磁盘源。装配时与 settingsAllowReload
+	// 二选一（直连 Executor 的测试用函数形）。
+	settingsAllowReloadFn func() (compiled []allowRule, unenforceable []string)
+	// sessionAllowOverride 是会话 allow 覆盖档位回调（残留收口票 06 /
+	// B-DEF-20，nil = 未配置 = 并集现状）："" 并集、"restrict" 会话∩静态、
+	// "replace" 仅会话；deny 面不受影响（sessionAllowRulesFor）。
+	sessionAllowOverride func(sessionID string) string
+	// sessionAllowMemo 是回合级 memo（残留收口票 06 / GB-402）：executor 每
+	// Run 重建（nil 起步），首调惰性建 State 并缓存，同回合多次工具调用共享
+	// 一次解析（磁盘读+宿主回调+编译各恰一次）；用指针规避 struct 拷贝锁
+	//（withoutHistory 克隆同回合共享 memo，语义不变）。
+	sessionAllowMemo *sessionAllowMemoState
 	// registry 用于查工具只读元数据（mode 判定的事实源）；直连 Executor 的
 	// 调用方可能为 nil（按非只读从严处理）。
 	registry *tool.Registry
@@ -345,19 +358,6 @@ func (t *runtimeToolExecutor) emitNotification(ctx context.Context, message stri
 	}
 }
 
-// measureUsage 返回工具调用的资源用量（票 14 / GB-309 选型：移除虚假限流面）。
-// 旧实现填进程 runtime.MemStats.Alloc——它是本进程堆分配而非工具子进程的
-// 真实用量，CPU/Disk 恒 0：填进 sandbox.Enforce 后 MaxMemoryBytes 限流对
-// 「进程堆恰好超限」误判、对其余真实子进程资源完全无效，限流面形同虚设且
-// 语义误导。工具侧真实可执行的资源约束只有 bash 并发进程上限（bash.go
-// acquireCommandSlot，由 Sandbox.ResourceLimit.MaxProcesses 接线），保留；
-// usage 面返回零值（Enforce 对零值 usage 的资源判定恒通过，行为=无资源限流，
-// 与虚设面等价但不再撒谎）。CPU/内存/磁盘的真实采样需跨平台 cgroup/job
-// object 接线，超出本票范围，TODO(GB-309): 有真实采样源时回填 usage 面。
-func (t *runtimeToolExecutor) measureUsage() sandbox.ResourceUsage {
-	return sandbox.ResourceUsage{}
-}
-
 func (t *runtimeToolExecutor) isAllowed(ctx context.Context, name string) bool {
 	canon := canonicalToolName(name)
 	if canon == "" {
@@ -488,10 +488,17 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	// 不豁免（强制 permissionNeedApproval）；plan 只读门的 denyMode 恒更严，
 	// 保持原判定不放宽。
 	heldDecision := permissionPass
+	// guardAuditLogged 是本调用的 guard 命中 audit 记账（残留收口票 07）：
+	// 覆参复检再次命中时不再落第二条 "safety guard held"——一次 guard 命中
+	// 事件一条审计记录，重复记录会污染审计计数。
+	guardAuditLogged := false
+	guardHeldReason := ""
 	if t.guardPaths != nil {
 		if reason, hit := t.guardPaths.Evaluate(call.Name, call.Arguments); hit {
 			allowHit = false
 			runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q (session=%s reason=%s)", call.Name, t.sessionID, reason)
+			guardAuditLogged = true
+			guardHeldReason = reason
 			if decision := modeDecisionForCommand(t.registry, t.effectivePermMode(), call.Name, bashCommandArg(call.Arguments)); decision != permissionDenyMode {
 				heldDecision = permissionNeedApproval
 			}
@@ -595,10 +602,17 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		if t.guardPaths != nil {
 			if reason, hit := t.guardPaths.Evaluate(call.Name, call.Arguments); hit {
 				allowHit = false
-				runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q after hook parameter override (session=%s reason=%s)", call.Name, t.sessionID, reason)
+				// 残留收口票 07：audit 去重——原参已命中并落过 audit 时复检
+				// 不再落第二条（一次 guard 命中事件一条审计记录）；原参未命中
+				// 时本条即首条，照常落（含 after hook parameter override 标记）。
+				if !guardAuditLogged {
+					runtimeLogger.printf("[api:toolExec] audit: safety guard held tool %q after hook parameter override (session=%s reason=%s)", call.Name, t.sessionID, reason)
+					guardAuditLogged = true
+				}
 				if heldDecision == permissionPass {
 					heldDecision = permissionNeedApproval
 				}
+				guardHeldReason = reason
 			}
 		}
 	}
@@ -676,7 +690,14 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 		} else {
 			t.recordApprovalDenial()
 			t.emitPermissionDenied(ctx, call, effectiveMode, "mode_hold")
-			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, modeHoldError(effectiveMode, call.Name)))
+			holdErr := modeHoldError(effectiveMode, call.Name)
+			// 残留收口票 07：guard 强制审批无桥被拒时，拒绝文案附 guard 命中
+			// 原因（含覆参后的目标路径）——模型与审计侧能直接看到是哪个参数
+			// 触发了安全兜底，而不是只有笼统的 mode 名。
+			if guardHeldReason != "" {
+				holdErr = fmt.Errorf("%v (safety guard: %s)", holdErr, guardHeldReason)
+			}
+			return deniedCallResult(fmt.Errorf("%w: %v", ErrToolUseDenied, holdErr))
 		}
 	}
 
@@ -698,11 +719,14 @@ func (t *runtimeToolExecutor) execute(ctx context.Context, call model.ToolCall, 
 	t.snapshotBeforeWrite(call.Name, call.Arguments)
 
 	callSpec := tool.Call{
-		Name:      call.Name,
-		Params:    call.Arguments,
-		Path:      t.root,
-		Host:      t.host,
-		Usage:     t.measureUsage(),
+		Name:   call.Name,
+		Params: call.Arguments,
+		Path:   t.root,
+		Host:   t.host,
+		// TODO(GB-309): 无资源限流——CPU/内存/磁盘的 usage 面恒零值（票 14
+		// 已移除进程堆假采样，Enforce 对零值 usage 恒通过；真实可执行约束仅
+		// 剩 bash 并发进程上限，由 Sandbox.ResourceLimit.MaxProcesses 接线）。
+		// 真实采样需跨平台 cgroup/job object 接线，另立票回填。
 		SessionID: t.sessionID,
 	}
 	if emit := streamEmitFromContext(ctx); emit != nil {
