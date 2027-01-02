@@ -14,6 +14,23 @@ import (
 // 凭 sub_session_id 读取全文——截断是延迟加载，不是信息丢失。
 const subagentOutputLimit = 50000
 
+// subagentInstructionLimit 限制完成通知回显派发指令的长度（rune 数）。指令是
+// 过程元数据而非汇报主体，协调者长单（数千字符级）全文回显会无谓放大父会话
+// 上下文；头部任务主题足以让主 agent 关联结果与任务。截断的是派发文本的回显，
+// 不影响结果本体（formatTruncatedOutput）。先定值观察，后续再考虑配置化。
+const subagentInstructionLimit = 512
+
+// truncateInstruction 收敛完成通知中的派发指令回显：超限时保留头部并追加
+// 截断标记。按 rune 截断（与 subagentOutputLimit 同口径），不切多字节字符。
+func truncateInstruction(instruction string) string {
+	runes := []rune(strings.TrimSpace(instruction))
+	if len(runes) <= subagentInstructionLimit {
+		return string(runes)
+	}
+	return fmt.Sprintf("%s[已截断：派发指令共 %d 字符，以上为前 %d 字符]",
+		string(runes[:subagentInstructionLimit]), len(runes), subagentInstructionLimit)
+}
+
 func (rt *Runtime) bindSubagentCallbacks() {
 	if rt == nil || rt.opts.subMgr == nil {
 		return
@@ -74,7 +91,7 @@ func formatSubagentResultMessage(name, instruction, status, output, errText, sub
 	builder.WriteString("[Subagent Result: ")
 	builder.WriteString(strings.TrimSpace(name))
 	builder.WriteString("]\nTask: ")
-	builder.WriteString(strings.TrimSpace(instruction))
+	builder.WriteString(truncateInstruction(instruction))
 	builder.WriteString("\nStatus: ")
 	builder.WriteString(status)
 	builder.WriteString("\nOutput: ")
