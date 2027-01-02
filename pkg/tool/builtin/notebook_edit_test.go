@@ -391,3 +391,43 @@ func TestReadNotebookReturnsSummary(t *testing.T) {
 		t.Fatalf("notebook read did not grant write guard: %v", err)
 	}
 }
+
+// 票 15：warnDuplicates 标记的生命周期不越过本次调用的终点——失败不改变
+// 下一次调用的输出语义。触发重复告警后走失败路径（超 maxBytes），残留标记
+// 不得泄漏进下一次无关成功编辑的 Output。
+func TestNotebookEditWarnDuplicatesNotLeakAcrossFailureTicket15(t *testing.T) {
+	dir := cleanTempDir(t)
+	dupNb := `{
+ "cells": [
+  {"cell_type": "code", "id": "dup", "metadata": {}, "source": ["a\n"]},
+  {"cell_type": "code", "id": "dup", "metadata": {}, "source": ["b\n"]}
+ ],
+ "metadata": {}, "nbformat": 4, "nbformat_minor": 5
+}`
+	dupPath := filepath.Join(dir, "dup.ipynb")
+	if err := os.WriteFile(dupPath, []byte(dupNb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plainPath := writeTestNotebook(t, dir, "plain.ipynb")
+	tool := NewNotebookEditToolWithRoot(dir)
+
+	// 第一次：命中重复告警但走失败路径（超 maxBytes）。
+	tool.base.maxBytes = 1
+	if _, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": dupPath, "cell_id": "dup", "new_source": "x",
+	}); err == nil {
+		t.Fatal("expected failure (maxBytes exceeded)")
+	}
+
+	// 第二次：完全无关的成功编辑，Output 不得含上一次的 duplicate 警告。
+	tool.base.maxBytes = 0
+	res, err := tool.Execute(context.Background(), map[string]any{
+		"notebook_path": plainPath, "cell_id": "cell-a", "new_source": "print('ok')",
+	})
+	if err != nil {
+		t.Fatalf("second edit should succeed: %v", err)
+	}
+	if strings.Contains(res.Output, "duplicate cell ids") {
+		t.Fatalf("warning leaked across calls: %q", res.Output)
+	}
+}

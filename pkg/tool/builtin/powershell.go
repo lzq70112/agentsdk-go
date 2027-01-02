@@ -149,6 +149,9 @@ var powershellResolver = resolvePowerShellExecutable
 // powershellEnvOverride 允许部署方显式指定 pwsh 路径，优先级最高。
 const powershellEnvOverride = "AGENTSDK_PWSH_EXECUTABLE"
 
+// powerShellExtraCandidates 供测试注入额外候选，生产代码不使用。
+var powerShellExtraCandidates []string
+
 // resolvePowerShellExecutable 解析 PowerShell 解释器（票 08 / GA-S4-16）：
 // 绝不做 PATH 搜索——PATH 下被投放的同名 exe 会被 LookPath 命中（与 bash
 // 解析器同一条铁律）。候选固定为 Windows 已知安装位置（Program Files 下
@@ -170,12 +173,19 @@ func resolvePowerShellExecutable() (string, error) {
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
 		candidates = append(candidates, filepath.Join(local, "Microsoft", "WindowsApps", "pwsh.exe"))
 	}
+	// 测试注入候选排在固定候选之前（生产为空，不影响实际候选顺序）。
+	candidates = append(candidates, powerShellExtraCandidates...)
 	candidates = append(candidates,
 		`C:\Program Files\PowerShell\7\pwsh.exe`,
 		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
 	)
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			// 票 16：MSIX AppExecutionAlias stub 是 0 字节 reparse 点，
+			// Stat 成功但执行必败——跳过占位候选，继续尝试下一个。
+			if fileIsExecutablePlaceholder(c, info.Size()) {
+				continue
+			}
 			return c, nil
 		}
 	}

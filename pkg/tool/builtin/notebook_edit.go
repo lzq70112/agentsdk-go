@@ -215,6 +215,9 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 	// 编辑结果可能与模型意图不符——操作前显式列出重复项。
 	if dups := duplicateCellIDs(cells); len(dups) > 0 {
 		n.warnDuplicates = strings.Join(dups, ", ")
+		// 票 15：标记的生命周期只到本次调用终点——错误 return（超 maxBytes、
+		// 写盘失败等）不清理会泄漏进下一次无关成功编辑的 Output。
+		defer func() { n.warnDuplicates = "" }()
 	}
 
 	switch editMode {
@@ -289,7 +292,6 @@ func (n *NotebookEditTool) applyEdit(path, editMode, cellID, cellType, newSource
 		// 重复 cell id 告警（票 18 GA-S4-13）：显式列出，模型可改用精确
 		// 手段定位目标 cell。
 		output += fmt.Sprintf("\n[warning] duplicate cell ids detected: %s (first match was edited)", n.warnDuplicates)
-		n.warnDuplicates = ""
 	}
 	return &tool.ToolResult{
 		Success: true,
