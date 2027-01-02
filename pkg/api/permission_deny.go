@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 
 	"github.com/lzq70112/agentsdk-go/pkg/shellmatch"
@@ -284,8 +285,14 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 				}
 			}
 		}
+		// 票 05（GB-211）：显式 path 解析为受管 workdir 本身时，工具实际枚举
+		// 的就是 workdir（等价缺省不传 path），按缺省路径口径从严评估，关闭
+		// 「显式目录锚点」对缺省从严语义的等价逃逸。比较大小写不敏感（宁多拒）。
+		pathAtWorkdir := path != "" && workdir != "" &&
+			strings.EqualFold(filepath.ToSlash(filepath.Clean(path)), filepath.ToSlash(filepath.Clean(workdir)))
 		if len(patterns) > 0 {
-			if path == "" {
+			switch {
+			case path == "":
 				if hasPositive && workdir != "" {
 					for _, rule := range rules {
 						if rule.tool == canon && rule.kind == denyFilePath && !rule.filePath.negate {
@@ -293,10 +300,20 @@ func matchDeny(rules []denyRule, toolName string, params map[string]any, workdir
 						}
 					}
 				}
-			} else if filePathMatchesRules(workdir, patterns, path) {
-				for _, rule := range rules {
-					if rule.tool == canon && rule.kind == denyFilePath {
-						return rule.raw, true
+			case pathAtWorkdir:
+				if hasPositive {
+					for _, rule := range rules {
+						if rule.tool == canon && rule.kind == denyFilePath && !rule.filePath.negate {
+							return rule.raw, true
+						}
+					}
+				}
+			default:
+				if filePathMatchesRules(workdir, patterns, path) {
+					for _, rule := range rules {
+						if rule.tool == canon && rule.kind == denyFilePath {
+							return rule.raw, true
+						}
 					}
 				}
 			}

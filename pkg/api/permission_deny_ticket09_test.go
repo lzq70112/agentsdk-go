@@ -50,10 +50,11 @@ func TestMatchDenyDefaultPathParamHits(t *testing.T) {
 	if _, ok := matchDeny(rules, "glob", map[string]any{"pattern": "**"}, root); !ok {
 		t.Error("missing path param must hit deny Glob(.env) (default root is scanned)")
 	}
-	// 显式非 .env 路径（目录锚点，路径文本本身非 .env）不受影响（无过拦，
-	// 票 09 验收口径 ②）。
-	if _, ok := matchDeny(rules, "glob", map[string]any{"pattern": "**", "path": root}, root); ok {
-		t.Error("explicit non-.env path must not hit")
+	// 票 05（GB-211）：显式 path=workdir 与缺省等价（工具枚举的就是 workdir），
+	// 按缺省口径从严命中 deny Glob(.env)；票 09 原「显式非 .env 路径不受影响」
+	// 断言针对的逃逸通道由本票关闭。
+	if _, ok := matchDeny(rules, "glob", map[string]any{"pattern": "**", "path": root}, root); !ok {
+		t.Error("explicit path=workdir must hit deny Glob(.env) like default (GB-211)")
 	}
 	if _, ok := matchDeny(rules, "glob", map[string]any{"pattern": "**", "path": t.TempDir()}, root); ok {
 		t.Error("explicit non-workdir path without .env must not hit")
