@@ -271,13 +271,8 @@ func deferredNamesFromMessages(msgs []message.Message) []string {
 			continue
 		}
 		rest := msg.Content[idx+len(deferredActivationTag):]
-		start := strings.Index(rest, "[")
-		end := strings.LastIndex(rest, "]")
-		if start < 0 || end <= start {
-			continue
-		}
-		var payload []deferredToolDefinition
-		if err := json.Unmarshal([]byte(rest[start:end+1]), &payload); err != nil {
+		payload, ok := parseDeferredActivationPayload(rest)
+		if !ok {
 			continue
 		}
 		for _, entry := range payload {
@@ -287,4 +282,47 @@ func deferredNamesFromMessages(msgs []message.Message) []string {
 		}
 	}
 	return names
+}
+
+// parseDeferredActivationPayload 解析激活标记之后的 JSON 数组：从首个 "["
+// 起按括号配对（字符串字面量感知）取首个平衡数组——不再用 LastIndex("]")
+// 取结尾，历史消息中标记后追加的任意 "]" 文本不再破坏解析（票 39）。
+// 无配对 "]" 或 unmarshal 失败按解析失败跳过（推导尽力而为）。
+func parseDeferredActivationPayload(rest string) ([]deferredToolDefinition, bool) {
+	start := strings.Index(rest, "[")
+	if start < 0 {
+		return nil, false
+	}
+	body := rest[start:]
+	depth := 0
+	inStr := false
+	esc := false
+	for i, r := range body {
+		if inStr {
+			if esc {
+				esc = false
+			} else if r == '\\' {
+				esc = true
+			} else if r == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch r {
+		case '"':
+			inStr = true
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				var payload []deferredToolDefinition
+				if err := json.Unmarshal([]byte(body[:i+1]), &payload); err != nil {
+					return nil, false
+				}
+				return payload, true
+			}
+		}
+	}
+	return nil, false
 }

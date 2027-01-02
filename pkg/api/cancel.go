@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 
@@ -121,4 +122,36 @@ func (rt *Runtime) SessionBusy(sessionID string) bool {
 	rt.activeMu.Lock()
 	defer rt.activeMu.Unlock()
 	return rt.activeRuns[sessionID] != nil
+}
+
+// tryReserveCompact 原子地完成「会话忙检查 + 手动压缩预订」（票 39）：同一把
+// activeMu 下先查 activeRuns 在途回合，再查/登记 compactReservations——并发的
+// manualCompact 只有一个能预订成功，其余收到 ErrSessionBusy，消除原
+// SessionBusy check-then-act 的 TOCTOU 窗口。
+// 返回 release 函数：调用方以 defer release() 在压缩结束（含失败路径）时释放
+// 预订；预订失败时返回 nil release。
+func (rt *Runtime) tryReserveCompact(sessionID string) (func(), error) {
+	busyErr := func() error {
+		rt.activeMu.Lock()
+		defer rt.activeMu.Unlock()
+		if rt.activeRuns[sessionID] != nil {
+			return fmt.Errorf("%w: session %s has an active run", ErrSessionBusy, sessionID)
+		}
+		if _, reserved := rt.compactReservations[sessionID]; reserved {
+			return fmt.Errorf("%w: session %s has a compact in progress", ErrSessionBusy, sessionID)
+		}
+		if rt.compactReservations == nil {
+			rt.compactReservations = make(map[string]struct{})
+		}
+		rt.compactReservations[sessionID] = struct{}{}
+		return nil
+	}()
+	if busyErr != nil {
+		return nil, busyErr
+	}
+	return func() {
+		rt.activeMu.Lock()
+		delete(rt.compactReservations, sessionID)
+		rt.activeMu.Unlock()
+	}, nil
 }

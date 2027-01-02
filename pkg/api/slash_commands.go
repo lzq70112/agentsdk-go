@@ -36,9 +36,11 @@ func (rt *Runtime) CompactSession(ctx context.Context, sessionID string) (compac
 	if sessionID == "" {
 		return false, 0, errors.New("api: session id is empty")
 	}
-	if rt.SessionBusy(sessionID) {
-		return false, 0, fmt.Errorf("%w: session %s has an active run", ErrSessionBusy, sessionID)
+	release, err := rt.tryReserveCompact(sessionID)
+	if err != nil {
+		return false, 0, err
 	}
+	defer release()
 	hist, ok := rt.histories.Loaded(sessionID)
 	if !ok {
 		return false, 0, fmt.Errorf("%w: session %s is not loaded", ErrCompactNothingToCompact, sessionID)

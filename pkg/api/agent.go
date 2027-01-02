@@ -137,6 +137,10 @@ type Runtime struct {
 	activeMu   sync.Mutex
 	activeRuns map[string]*activeRun
 
+	// compactReservations 记录手动压缩在途预订（票 39）：与 activeRuns 同锁，
+	// 使「busy 检查 + 预订」原子化，消除 manualCompact 的 check-then-act TOCTOU。
+	compactReservations map[string]struct{}
+
 	// injectMu 保护 injectQueues（会话 → DEFER 排队的注入），回合结束时 drain。
 	// injectCond 广播队列裁决完成：reminder 引擎据此在排队交付后再记触发
 	// 冷却（票 08 #52，防 busy+DEFER 把规则静默吞掉）。

@@ -143,14 +143,35 @@ func fenceToggle(line string, inFence bool, fenceMark string) (string, bool) {
 // isCompactInstructionsHeading 判断标题行是否为 "Compact Instructions" 段：
 // 官方语义为 H2（`## Compact Instructions`，井号后必须有空格分隔——
 // `##Compact` 是伪标题不命中），大小写与尾部冒号容错；其他级标题不命中。
+// 尾随注释（`// …` 或 `/* … */`）剥离后再比对（票 39：`## Compact
+// Instructions // note` 仍命中，注释不影响标题判定）。
 func isCompactInstructionsHeading(line string) bool {
 	trimmed := strings.TrimLeft(line, " ")
 	if !strings.HasPrefix(trimmed, "## ") && !strings.HasPrefix(trimmed, "##\t") {
 		return false
 	}
 	t := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "##"), " \t"))
+	t = stripTrailingComment(t)
+	// 行内 /* */ 剥除可能留下连续空白（"Compact  Instructions"），折叠后再比对。
+	t = strings.Join(strings.Fields(t), " ")
 	t = strings.TrimRight(t, ":：")
 	return strings.EqualFold(strings.TrimSpace(t), "compact instructions")
+}
+
+// stripTrailingComment 剥离标题文本中的尾随注释段：`/* … */`（含跨内容内联）
+// 与 `// …`。仅用于标题行判定，不影响段体内容。
+func stripTrailingComment(s string) string {
+	if i := strings.Index(s, "/*"); i >= 0 {
+		if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+			s = s[:i] + s[i+2+end+2:]
+		} else {
+			s = s[:i]
+		}
+	}
+	if i := strings.Index(s, "//"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
 }
 
 // CompactSessionWithFocus 是 CompactSession 的 focus 变体：focus 拼入摘要
@@ -164,9 +185,11 @@ func (rt *Runtime) CompactSessionWithFocus(ctx context.Context, sessionID, focus
 	if sessionID == "" {
 		return false, 0, errors.New("api: session id is empty")
 	}
-	if rt.SessionBusy(sessionID) {
-		return false, 0, fmt.Errorf("%w: session %s has an active run", ErrSessionBusy, sessionID)
+	release, err := rt.tryReserveCompact(sessionID)
+	if err != nil {
+		return false, 0, err
 	}
+	defer release()
 	hist, ok := rt.histories.Loaded(sessionID)
 	if !ok {
 		return false, 0, fmt.Errorf("%w: session %s is not loaded", ErrCompactNothingToCompact, sessionID)

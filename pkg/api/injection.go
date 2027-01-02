@@ -206,9 +206,11 @@ func (rt *Runtime) drainDeferredInjections(sessionID string) {
 // 消息按用户输入语义规范化：打时间戳、不打 synthetic 标记（真实用户消息，
 // 与 runLoop 落盘的用户消息一致，参与压缩）。
 //
-// 时序保证：消息永远在工具批次全部落盘之后、下一轮模型调用之前写入（轮间
-// fold），不会插进 tool_calls 与 tool result 之间破坏协议序列；每轮请求相对
-// 上一轮仍是 append-only 扩展，前缀缓存命中不受影响。
+// 时序保证：正常路径（runLoop 轮间 fold）消息在工具批次全部落盘之后、下一轮
+// 模型调用之前写入，不会插进 tool_calls 与 tool result 之间破坏协议序列；
+// 每轮请求相对上一轮仍是 append-only 扩展，前缀缓存命中不受影响。回合结束
+// 兜底 drain（endActiveRun）写在回合收尾之后，消息对模型可见的时点是下一
+// 个回合的首轮调用（票 39：注释与兜底路径对齐）。
 //
 // 取消语义：回合被 CancelSession 回滚时已写入的 steer 消息随快照回滚，未
 // 消费的队列消息在回合结束（endActiveRun）时兜底落盘——用户插话不丢。
