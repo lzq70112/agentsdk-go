@@ -511,7 +511,7 @@ func mergeContext(base Context, inherited Context) Context {
 		base.SessionID = session
 	}
 	base = base.WithMetadata(inherited.Metadata)
-	if len(inherited.ToolWhitelist) > 0 {
+	if inherited.ToolWhitelist != nil {
 		base = base.RestrictTools(inherited.ToolWhitelist...)
 	}
 	if model := strings.TrimSpace(inherited.Model); model != "" {

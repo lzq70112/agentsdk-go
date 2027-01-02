@@ -25,6 +25,8 @@ func (c Context) Clone() Context {
 	}
 	if len(c.ToolWhitelist) > 0 {
 		cloned.ToolWhitelist = append([]string(nil), c.ToolWhitelist...)
+	} else if c.ToolWhitelist != nil {
+		cloned.ToolWhitelist = []string{}
 	}
 	return cloned
 }
@@ -54,9 +56,15 @@ func (c Context) WithSession(id string) Context {
 }
 
 // RestrictTools narrows the tool whitelist to the provided names.
+// 不定参为 nil（如 RestrictTools()）视为未配置调用，保持原样；显式空清单
+// 或与现有清单无交集时，结果落在「显式空 = 全禁」一侧，绝不退回 nil。
 func (c Context) RestrictTools(tools ...string) Context {
 	cleaned := normalizeTools(tools)
-	if len(cleaned) == 0 {
+	if tools == nil {
+		return c
+	}
+	if len(c.ToolWhitelist) == 0 && c.ToolWhitelist != nil {
+		c.ToolWhitelist = []string{}
 		return c
 	}
 	if len(c.ToolWhitelist) == 0 {
@@ -74,11 +82,16 @@ func (c Context) RestrictTools(tools ...string) Context {
 	return c
 }
 
-// Allows reports whether the tool may be used under this context. Empty
-// whitelists imply full access for backward compatibility with legacy agents.
+// Allows reports whether the tool may be used under this context. A nil
+// (unconfigured) whitelist implies full access for legacy agents; an
+// explicit empty whitelist denies all tools, consistent with the main
+// evaluation surface's non-nil empty map semantics.
 func (c Context) Allows(tool string) bool {
-	if len(c.ToolWhitelist) == 0 {
+	if c.ToolWhitelist == nil {
 		return true
+	}
+	if len(c.ToolWhitelist) == 0 {
+		return false
 	}
 	_, ok := toToolSet(c.ToolWhitelist)[normalizeTool(tool)]
 	return ok
