@@ -189,31 +189,174 @@ func checkWebFetchRedirectTarget(from, to *url.URL) error {
 }
 
 // isWebFetchIntranetHost 判断 host 是否内网：loopback（含 localhost 字面量）、
-// 私网（RFC1918 / ULA）、链路本地地址。非 IP 字面量的非 localhost 域名不算。
+// 私网（RFC1918 / ULA）、链路本地地址。票 11 收严：纯数字/八进制/十六进制
+// 等价形态（2130706433=127.0.0.1、0x7f.1、0177.0.0.1）先归一化再判内网，
+// 不再因 ParseIP 失败走 fail-open；归一化失败且非合法域名形态的 host 按
+// 内网处理（fail-closed），由 dial/redirect 层拒绝。
 func isWebFetchIntranetHost(host string) bool {
 	host = strings.ToLower(strings.Trim(host, "[]"))
 	if host == "localhost" {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
+	if ip := net.ParseIP(host); ip != nil {
+		return isWebFetchIntranetIP(ip)
 	}
+	if ip, ok := normalizeWebFetchNumericHost(host); ok {
+		return isWebFetchIntranetIP(ip)
+	}
+	// 既不是 IP/数字形态也不是合法域名：从严按内网处理（fail-closed）。
+	return !isWebFetchValidHostname(host)
+}
+
+// isWebFetchIntranetIP 是内网判定本体：loopback、私网、链路本地、未指定地址。
+func isWebFetchIntranetIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 }
 
+// normalizeWebFetchNumericHost 把纯数字形态的 host 归一化为 IP（票 11）：
+// 支持 inet_aton 语义——点分二/三/四段（段可为十进制、0x 十六进制、前导 0
+// 八进制），以及整体 uint32/uint64 整数。非数字形态返回 ok=false。
+func normalizeWebFetchNumericHost(host string) (net.IP, bool) {
+	if host == "" {
+		return nil, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, 0, len(parts))
+	for _, p := range parts {
+		v, ok := parseWebFetchNumericPart(p)
+		if !ok {
+			return nil, false
+		}
+		vals = append(vals, v)
+	}
+	switch len(vals) {
+	case 4:
+		if vals[0] > 255 || vals[1] > 255 || vals[2] > 255 || vals[3] > 255 {
+			return nil, false
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]), byte(vals[2]), byte(vals[3])), true
+	case 3: // a.b.c → a.(b<<8|c)
+		if vals[0] > 255 || vals[1] > 255 || vals[2] > 65535 {
+			return nil, false
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]), byte(vals[2]>>8), byte(vals[2])), true
+	case 2: // a.b → a.(b as 24-bit)
+		if vals[0] > 255 || vals[1] > 16777215 {
+			return nil, false
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]>>16), byte(vals[1]>>8), byte(vals[1])), true
+	default: // 整体一个数：uint32 → IPv4，uint64 → IPv4-mapped IPv6
+		v := vals[0]
+		if v <= 0xffffffff {
+			return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v)), true
+		}
+		if v <= 0xffffffffffffffff {
+			ip := make(net.IP, net.IPv6len)
+			for i := 0; i < 8; i++ {
+				ip[i] = byte(v >> (8 * (7 - i)))
+			}
+			return ip, true
+		}
+		return nil, false
+	}
+}
+
+// parseWebFetchNumericPart 解析一段数字：十进制 / 0x 十六进制 / 前导 0 八进制。
+// 空段、非数字、或八进制里出现 8/9 视为非数字形态。
+func parseWebFetchNumericPart(p string) (uint64, bool) {
+	if p == "" {
+		return 0, false
+	}
+	base := 10
+	if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+		base, p = 16, p[2:]
+		if p == "" {
+			return 0, false
+		}
+	} else if len(p) > 1 && p[0] == '0' {
+		base, p = 8, p[1:]
+	}
+	var v uint64
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case base == 16 && c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case base == 16 && c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, false
+		}
+		if d >= uint64(base) {
+			return 0, false
+		}
+		if v > (1<<64-1-d)/uint64(base) {
+			return 0, false
+		}
+		v = v*uint64(base) + d
+	}
+	return v, true
+}
+
+// isWebFetchValidHostname 判断是否合法域名形态（RFC1123 标签口径，宽松允许
+// 下划线标签）：标签为字母/数字/下划线/连字符且不以连字符开头结尾，总长
+// ≤253，允许单个尾部点。非域名形态（空格、引号、控制符等）返回 false——
+// 上层按 fail-closed 拒绝（票 11）。
+func isWebFetchValidHostname(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // checkWebFetchDialAddr 票 08 / GB-205：Dial 前对「host:port」解析地址复核。
-// 目标 host 字面量本身是内网（IP 直连 / localhost）时放行——既有口径
-// （loopback 直抓豁免、内网由调用方白名单兜底）；仅拦截「非内网 host 字面
-// 量解析到内网 IP」的 rebinding 形态。
+// 目标 host 字面量本身是 canonical 内网（IP 直连 / localhost）时放行——既有
+// 口径（loopback 直抓豁免、内网由调用方白名单兜底）；仅拦截「非内网 host 字面
+// 量解析到内网 IP」的 rebinding 形态。票 11 收严：非 canonical 数字等价形态
+// （2130706433 等内网等价写法）与既非 IP 形态也非合法域名的 host 一律
+// fail-closed 拒绝——预检不存在「解析不了就放行」的路径。
 func checkWebFetchDialAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil
 	}
 	host = strings.Trim(host, "[]")
-	if isWebFetchIntranetHost(host) {
+	if strings.EqualFold(host, "localhost") {
+		// localhost 字面量是 loopback 直抓豁免面（既有口径）。
 		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		// canonical 字面量：内网放行（既有 loopback 直抓豁免），公网放行。
+		return nil
+	}
+	if nip, ok := normalizeWebFetchNumericHost(host); ok {
+		if isWebFetchIntranetIP(nip) {
+			return fmt.Errorf("webfetch: fail-closed: non-canonical intranet literal %q (=%s) rejected", host, nip.String())
+		}
+		return nil // 等价于公网 IP 的数字形态放行
+	}
+	if !isWebFetchValidHostname(host) {
+		return fmt.Errorf("webfetch: fail-closed: malformed host %q rejected", host)
 	}
 	rip := host
 	if resolved, rerr := net.ResolveIPAddr("ip", host); rerr == nil {
@@ -221,9 +364,9 @@ func checkWebFetchDialAddr(addr string) error {
 	}
 	ip := net.ParseIP(rip)
 	if ip == nil {
-		return nil
+		return fmt.Errorf("webfetch: fail-closed: cannot resolve host %q", host)
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+	if isWebFetchIntranetIP(ip) {
 		return fmt.Errorf("webfetch: dns rebinding blocked: %s resolved to intranet %s", host, rip)
 	}
 	return nil
