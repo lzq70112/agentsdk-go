@@ -217,9 +217,9 @@ func (c *compactor) shouldCompact(msgCount, tokenCount, overheadTokens int) bool
 	if c == nil || !c.cfg.Enabled {
 		return false
 	}
-	if msgCount <= c.cfg.PreserveCount {
-		return false
-	}
+	// 票 F：撤除 msgCount<=PreserveCount 纯条数短路——「有没有可切区间」的
+	// 最终仲裁是体积感知的 compactCutIndex（cut<=0），此处条数门槛会把
+	// 「条数少体积巨」的事故形态挡在阈值触发之外；条数足够的历史行为不变。
 	if tokenCount <= 0 || c.limit <= 0 {
 		return false
 	}
@@ -280,10 +280,10 @@ func (c *compactor) maybeCompact(ctx context.Context, hist *message.History, mdl
 
 	snapshot := hist.All()
 	preserve := c.cfg.PreserveCount
-	if preserve >= len(snapshot) {
-		return false, nil
-	}
-
+	// 票 F：撤除纯条数短路 preserve>=len(snapshot)——「无可压区间」的判定统一
+	// 交由体积感知的 compactCutIndex（cut<=0 即整段历史可装进保留窗口）；
+	// 纯条数门槛会把「条数少体积巨」的事故形态（coord-8eea780547b65573：
+	// 4 条 90.6 万字符、used 超限 106%）永久挡在压缩门外。
 	cut := compactCutIndex(snapshot, preserve)
 	if cut <= 0 {
 		return false, nil
@@ -389,8 +389,11 @@ func compactCutIndex(snapshot []message.Message, preserve int) int {
 			break
 		}
 	}
-	if cut <= 0 {
-		return cut
+	// 票 F：条数不足（cut 为负）时钳到 0 继续体积走查——保留窗口的体积护栏
+	// 必须对「条数少体积巨」的形态生效；走查后仍为 0 即整段历史可装进窗口，
+	// 返回 0 由调用方按幂等成功处理。
+	if cut < 0 {
+		cut = 0
 	}
 	total := 0
 	for i := len(snapshot) - 1; i >= cut; {

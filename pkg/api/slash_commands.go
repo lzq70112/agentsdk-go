@@ -84,11 +84,10 @@ func (c *compactor) manualCompactWithFocus(ctx context.Context, hist *message.Hi
 	// /compact 在此天然串行——后到者看到的已是压缩后历史（无可压区间），按
 	// 幂等成功返回（compacted=false、无错），不误报 ErrCompactNothingToCompact：
 	// 「本次已被先行请求压过」是正常成功路径，宿主不应回「没有可压缩」误导
-	// 用户，也不得对已压缩历史再压一次（双倍模型成本）。
-	if preserve >= len(snapshot) {
-		return false, 0, nil
-	}
-
+	// 用户。票 F：撤除纯条数短路 preserve>=len(snapshot)，幂等语义由体积感知
+	// 的 compactCutIndex（cut<=0）承载——纯条数门槛会把「条数少体积巨」的
+	// 事故形态（coord-8eea780547b65573：4 条 90.6 万字符）永久挡在压缩门外，
+	// 宿主据此回「没有可以压缩」而会话卡死在超限水位。
 	cut := compactCutIndex(snapshot, preserve)
 	if cut <= 0 {
 		return false, 0, nil
